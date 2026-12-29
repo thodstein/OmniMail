@@ -14,8 +14,11 @@ import {
   MailOpen,
   Mail,
   Download,
+  AlignJustify,
+  Plus,
+  X,
 } from 'lucide-react';
-import { EmailMessage, EmailCategory, Account, CustomLabel } from '../types/mail';
+import { EmailMessage, EmailCategory, Account, CustomLabel, SmartSplit } from '../types/mail';
 
 interface EmailListProps {
   emails: EmailMessage[];
@@ -38,6 +41,18 @@ interface EmailListProps {
   onToggleSelectId: (id: string) => void;
   onToggleSelectAll: () => void;
   onBulkAction: (action: 'read' | 'unread' | 'star' | 'archive' | 'delete' | 'export_mbox') => void;
+  sortBy: 'newest' | 'oldest' | 'largest' | 'priority';
+  onChangeSortBy: (s: 'newest' | 'oldest' | 'largest' | 'priority') => void;
+  density: 'compact' | 'comfortable';
+  onToggleDensity: () => void;
+  smartSplits: SmartSplit[];
+  activeSearchQuery: string;
+  onApplySplitQuery: (q: string) => void;
+  onAddSmartSplit: (split: Omit<SmartSplit, 'id'>) => void;
+  onDeleteSmartSplit: (id: string) => void;
+  onQuickArchive?: (emailId: string) => void;
+  onQuickDelete?: (emailId: string) => void;
+  onClearFilters?: () => void;
 }
 
 export const EmailList: React.FC<EmailListProps> = ({
@@ -47,6 +62,7 @@ export const EmailList: React.FC<EmailListProps> = ({
   selectedCategory,
   onSelectCategory,
   onToggleStar,
+  onToggleRead,
   accounts,
   labels,
   emailLabels,
@@ -59,7 +75,22 @@ export const EmailList: React.FC<EmailListProps> = ({
   onToggleSelectId,
   onToggleSelectAll,
   onBulkAction,
+  sortBy,
+  onChangeSortBy,
+  density,
+  onToggleDensity,
+  smartSplits,
+  activeSearchQuery,
+  onApplySplitQuery,
+  onAddSmartSplit,
+  onDeleteSmartSplit,
+  onQuickArchive,
+  onQuickDelete,
+  onClearFilters,
 }) => {
+  const [showNewSplit, setShowNewSplit] = React.useState(false);
+  const [splitName, setSplitName] = React.useState('');
+  const [splitQuery, setSplitQuery] = React.useState('');
   const categories: Array<{ id: EmailCategory; label: string }> = [
     { id: 'all', label: 'All' },
     { id: 'primary', label: 'Primary' },
@@ -144,10 +175,105 @@ export const EmailList: React.FC<EmailListProps> = ({
             </button>
           </div>
 
-          <span className="font-mono text-[10px] text-slate-500">
-            {emails.length} msg{emails.length === 1 ? '' : 's'}
-          </span>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={sortBy}
+              onChange={(e) => onChangeSortBy(e.target.value as 'newest' | 'oldest' | 'largest' | 'priority')}
+              className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[10px] font-mono text-slate-300 outline-none"
+              title="Sort order"
+            >
+              <option value="newest">Newest</option>
+              <option value="oldest">Oldest</option>
+              <option value="largest">Largest</option>
+              <option value="priority">Priority</option>
+            </select>
+            <button
+              onClick={onToggleDensity}
+              className="p-0.5 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-100"
+              title={`Density: ${density} (click to switch)`}
+            >
+              <AlignJustify className="w-3.5 h-3.5" />
+            </button>
+            <span className="font-mono text-[10px] text-slate-500">
+              {emails.length}
+            </span>
+          </div>
         </div>
+
+        {/* Smart Splits Bar (Superhuman Splits / Saved Searches) */}
+        <div className="flex items-center flex-wrap gap-1 pt-1.5 border-t border-slate-800/40">
+          {smartSplits.map((sp) => {
+            const isActive = activeSearchQuery.trim().toLowerCase() === sp.query.trim().toLowerCase();
+            return (
+              <span
+                key={sp.id}
+                className={`group inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] whitespace-nowrap border transition-colors ${
+                  isActive
+                    ? 'bg-indigo-600/30 border-indigo-400/60 text-indigo-100'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <button
+                  onClick={() => onApplySplitQuery(isActive ? '' : sp.query)}
+                  className="flex items-center gap-1"
+                  title={`Filter: ${sp.query}`}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: sp.color }} />
+                  {sp.name}
+                </button>
+                <button
+                  onClick={() => onDeleteSmartSplit(sp.id)}
+                  className="hidden group-hover:inline-flex hover:text-red-300"
+                  title="Remove split"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </span>
+            );
+          })}
+          <button
+            onClick={() => {
+              setSplitQuery(activeSearchQuery || 'has:attachment');
+              setShowNewSplit(!showNewSplit);
+            }}
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] text-indigo-400 hover:bg-indigo-950/60 whitespace-nowrap"
+            title="Save new Smart Split"
+          >
+            <Plus className="w-3 h-3" />
+            <span>Split</span>
+          </button>
+        </div>
+
+        {showNewSplit && (
+          <div className="flex items-center gap-1.5 pt-1">
+            <input
+              type="text"
+              placeholder="Name"
+              value={splitName}
+              onChange={(e) => setSplitName(e.target.value)}
+              className="w-24 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[10px] text-slate-100 outline-none"
+            />
+            <input
+              type="text"
+              placeholder="is:unread"
+              value={splitQuery}
+              onChange={(e) => setSplitQuery(e.target.value)}
+              className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[10px] font-mono text-indigo-300 outline-none"
+            />
+            <button
+              onClick={() => {
+                if (!splitName.trim() || !splitQuery.trim()) return;
+                onAddSmartSplit({ name: splitName.trim(), query: splitQuery.trim(), color: '#818cf8' });
+                setSplitName('');
+                setSplitQuery('');
+                setShowNewSplit(false);
+              }}
+              className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-semibold"
+            >
+              Save
+            </button>
+          </div>
+        )}
 
         {/* Bulk Action Sweep Toolbar */}
         {selectedIds.length > 0 && (
@@ -204,9 +330,17 @@ export const EmailList: React.FC<EmailListProps> = ({
       {/* Message List */}
       <div className="flex-1 overflow-y-auto divide-y divide-slate-800/50">
         {emails.length === 0 ? (
-          <div className="p-8 text-center text-slate-500 text-xs">
-            <p className="font-medium text-slate-400 mb-1">No messages match this filter</p>
+          <div className="p-8 text-center text-slate-500 text-xs space-y-2.5">
+            <p className="font-medium text-slate-300">No messages match this filter</p>
             <p>Try switching category, account mode, or clearing search operators.</p>
+            {onClearFilters && (
+              <button
+                onClick={onClearFilters}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs"
+              >
+                Clear All Filters
+              </button>
+            )}
           </div>
         ) : (
           emails.map((msg) => {
@@ -220,7 +354,7 @@ export const EmailList: React.FC<EmailListProps> = ({
               <div
                 key={msg.id}
                 onClick={() => onSelectEmail(msg)}
-                className={`p-3 cursor-pointer transition-colors relative group ${
+                className={`${density === 'compact' ? 'px-3 py-2' : 'p-3'} cursor-pointer transition-colors relative group ${
                   isSelected
                     ? 'bg-indigo-950/40 border-l-2 border-indigo-500'
                     : isChecked
@@ -255,8 +389,43 @@ export const EmailList: React.FC<EmailListProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[11px] font-mono text-slate-500">{formatDate(msg.date)}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="hidden group-hover:flex items-center gap-0.5 bg-slate-950/90 border border-slate-700/80 rounded px-1 py-0.5 shadow">
+                      <button
+                        onClick={(e) => onToggleRead(e, msg.id)}
+                        className="p-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-indigo-300"
+                        title={msg.isRead ? 'Mark Unread' : 'Mark Read'}
+                      >
+                        {msg.isRead ? <Mail className="w-3 h-3" /> : <MailOpen className="w-3 h-3" />}
+                      </button>
+                      {onQuickArchive && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onQuickArchive(msg.id);
+                          }}
+                          className="p-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-emerald-300"
+                          title="Archive (E)"
+                        >
+                          <Archive className="w-3 h-3" />
+                        </button>
+                      )}
+                      {onQuickDelete && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onQuickDelete(msg.id);
+                          }}
+                          className="p-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-red-400"
+                          title="Move to Trash (#)"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-500 group-hover:hidden">
+                      {formatDate(msg.date)}
+                    </span>
                     <button
                       onClick={(e) => onToggleStar(e, msg.id)}
                       className="text-slate-500 hover:text-amber-400 transition-colors p-0.5"
@@ -271,10 +440,12 @@ export const EmailList: React.FC<EmailListProps> = ({
                   {msg.subject}
                 </div>
 
-                {/* Preview */}
-                <div className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed pl-5">
-                  {msg.previewSnippet}
-                </div>
+                {/* Preview (hidden in compact density) */}
+                {density === 'comfortable' && (
+                  <div className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed pl-5">
+                    {msg.previewSnippet}
+                  </div>
+                )}
 
                 {/* Micro-badges & Custom Labels */}
                 <div className="flex items-center flex-wrap gap-1.5 mt-2 pt-1 pl-5">

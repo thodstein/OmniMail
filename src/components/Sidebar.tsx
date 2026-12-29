@@ -28,7 +28,10 @@ import {
   Shield,
   FileText,
   Download,
+  Upload,
   Layers,
+  Newspaper,
+  Plus,
 } from 'lucide-react';
 import { Account, CustomLabel, EmailFolder } from '../types/mail';
 
@@ -36,6 +39,8 @@ export type ActiveView =
   | 'folder'
   | 'screener'
   | 'ask_rag'
+  | 'briefing'
+  | 'feed'
   | 'storage_analyzer'
   | 'attachments'
   | 'contacts'
@@ -61,6 +66,8 @@ interface SidebarProps {
   pendingFollowUpsCount: number;
   labels: CustomLabel[];
   onFilterByLabel: (labelName: string) => void;
+  onAddLabel: (label: Omit<CustomLabel, 'id'>) => void;
+  onDeleteLabel: (id: string) => void;
   onOpenSecurity: () => void;
   onOpenSieve: () => void;
   onOpenP2pSync: () => void;
@@ -70,6 +77,7 @@ interface SidebarProps {
   onOpenAliases: () => void;
   onOpenSnippets: () => void;
   onExportAllMbox: () => void;
+  onImportMailFile: (file: File) => void;
   isMobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -91,6 +99,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pendingFollowUpsCount,
   labels,
   onFilterByLabel,
+  onAddLabel,
+  onDeleteLabel,
   onOpenSecurity,
   onOpenSieve,
   onOpenP2pSync,
@@ -100,10 +110,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenAliases,
   onOpenSnippets,
   onExportAllMbox,
+  onImportMailFile,
   isMobileOpen,
   onCloseMobile,
 }) => {
   const [accountMenuOpen, setAccountMenuOpen] = React.useState(false);
+  const [addingLabel, setAddingLabel] = React.useState(false);
+  const [newLabelName, setNewLabelName] = React.useState('');
+  const [newLabelColor, setNewLabelColor] = React.useState('#818cf8');
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   const folders: Array<{ id: EmailFolder; label: string; icon: React.ReactNode; count?: number }> = [
     { id: 'inbox', label: 'Inbox', icon: <Inbox className="w-4 h-4" />, count: unreadCounts['inbox'] },
@@ -246,27 +261,80 @@ export const Sidebar: React.FC<SidebarProps> = ({
             })}
           </div>
 
-          {/* Labels */}
-          {labels.length > 0 && (
-            <div className="space-y-0.5 pt-2 border-t border-slate-900">
-              <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-slate-500">Labels</div>
-              <div className="flex flex-wrap gap-1 px-2">
-                {labels.map((lbl) => (
+          {/* Labels with Create / Delete */}
+          <div className="space-y-1.5 pt-2 border-t border-slate-900">
+            <div className="px-2 flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-slate-500">
+              <span>Labels</span>
+              <button
+                onClick={() => setAddingLabel(!addingLabel)}
+                className="text-indigo-400 hover:text-indigo-300"
+                title="Create custom color label"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {addingLabel && (
+              <div className="px-2 flex items-center gap-1">
+                <input
+                  type="color"
+                  value={newLabelColor}
+                  onChange={(e) => setNewLabelColor(e.target.value)}
+                  className="w-5 h-5 rounded bg-transparent border-0 cursor-pointer shrink-0"
+                />
+                <input
+                  type="text"
+                  value={newLabelName}
+                  onChange={(e) => setNewLabelName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newLabelName.trim()) {
+                      onAddLabel({ name: newLabelName.trim(), color: newLabelColor });
+                      setNewLabelName('');
+                      setAddingLabel(false);
+                    }
+                  }}
+                  placeholder="New label..."
+                  className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-100 outline-none"
+                />
+                <button
+                  onClick={() => {
+                    if (!newLabelName.trim()) return;
+                    onAddLabel({ name: newLabelName.trim(), color: newLabelColor });
+                    setNewLabelName('');
+                    setAddingLabel(false);
+                  }}
+                  className="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-semibold"
+                >
+                  Add
+                </button>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-1 px-2">
+              {labels.map((lbl) => (
+                <span
+                  key={lbl.id}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[10px] text-slate-300 group"
+                >
                   <button
-                    key={lbl.id}
                     onClick={() => {
                       onFilterByLabel(lbl.name);
                       onCloseMobile();
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[10px] text-slate-300"
+                    className="inline-flex items-center gap-1"
                   >
                     <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: lbl.color }} />
                     {lbl.name}
                   </button>
-                ))}
-              </div>
+                  <button
+                    onClick={() => onDeleteLabel(lbl.id)}
+                    className="hidden group-hover:inline-flex hover:text-red-400"
+                    title="Delete label"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </span>
+              ))}
             </div>
-          )}
+          </div>
 
           {/* Productivity & AI Suite */}
           <div className="space-y-0.5 pt-2 border-t border-slate-900">
@@ -286,12 +354,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </button>
 
+            <button onClick={() => { onSelectView('briefing'); onCloseMobile(); }} className={navBtnClass(activeView === 'briefing')}>
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="w-4 h-4 text-indigo-400" />
+                <span>AI Daily Briefing</span>
+              </div>
+              <span className="text-[10px] font-mono text-indigo-300/80">AI</span>
+            </button>
+
             <button onClick={() => { onSelectView('ask_rag'); onCloseMobile(); }} className={navBtnClass(activeView === 'ask_rag')}>
               <div className="flex items-center gap-2.5">
                 <Sparkles className="w-4 h-4 text-amber-400" />
                 <span>Ask Your Mail (RAG)</span>
               </div>
               <span className="text-[10px] font-mono text-amber-300/80">AI</span>
+            </button>
+
+            <button onClick={() => { onSelectView('feed'); onCloseMobile(); }} className={navBtnClass(activeView === 'feed')}>
+              <div className="flex items-center gap-2.5">
+                <Newspaper className="w-4 h-4 text-sky-400" />
+                <span>The Feed (Newsletters)</span>
+              </div>
             </button>
 
             <button onClick={() => { onSelectView('tasks'); onCloseMobile(); }} className={navBtnClass(activeView === 'tasks')}>
@@ -402,6 +485,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="flex items-center gap-2.5">
                 <Cpu className="w-4 h-4 text-amber-400" />
                 <span>Watchdog &amp; DR</span>
+              </div>
+            </button>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".eml,.mbox,.txt"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onImportMailFile(file);
+                e.target.value = '';
+              }}
+            />
+            <button onClick={() => fileInputRef.current?.click()} className={navBtnClass(false)}>
+              <div className="flex items-center gap-2.5">
+                <Upload className="w-4 h-4 text-indigo-400" />
+                <span>Import .eml / .mbox</span>
               </div>
             </button>
 

@@ -24,7 +24,14 @@ export type AiTaskType =
   | 'priority_triage'
   | 'cold_email_detect'
   | 'rag_qa'
-  | 'compose_draft';
+  | 'compose_draft'
+  | 'daily_briefing'
+  | 'batch_triage'
+  | 'contact_insights'
+  | 'extract_meeting'
+  | 'suggest_labels'
+  | 'polish_subject'
+  | 'tone_coach';
 
 export interface AiTaskResponse<T = unknown> {
   data?: T;

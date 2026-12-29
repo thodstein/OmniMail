@@ -16,6 +16,8 @@ import {
   Code,
   FileText,
   CalendarClock,
+  Wand2,
+  BookmarkPlus,
 } from 'lucide-react';
 import { Account, EmailMessage, QuickSnippet } from '../types/mail';
 import {
@@ -52,6 +54,12 @@ interface ComposeModalProps {
     bodyHtml: string;
     sendAt: string;
   }) => void;
+  onSaveDraft?: (draft: {
+    accountId: string;
+    to: string[];
+    subject: string;
+    bodyPlain: string;
+  }) => void;
 }
 
 export const ComposeModal: React.FC<ComposeModalProps> = ({
@@ -66,6 +74,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   privacyMode,
   onSend,
   onScheduleSend,
+  onSaveDraft,
 }) => {
   const [selectedAccountId, setSelectedAccountId] = useState(activeAccount.id);
   const [toInput, setToInput] = useState('');
@@ -81,11 +90,23 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [showSchedulePicker, setShowSchedulePicker] = useState(false);
   const [scheduleDateTime, setScheduleDateTime] = useState('');
 
-  // AI Composer & Tone Rewriter state (AI Feature #3)
+  // AI Composer, Tone Rewriter, Subject Optimizer & Clarity Coach
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiTone, setAiTone] = useState<'professional' | 'friendly' | 'concise' | 'executive'>('professional');
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [subjectSuggestions, setSubjectSuggestions] = useState<{
+    suggestions: string[];
+    clarityScore: number;
+    tip: string;
+  } | null>(null);
+  const [toneCoachResult, setToneCoachResult] = useState<{
+    clarityScore: number;
+    detectedTone: string;
+    strengths: string[];
+    improvements: string[];
+    improvedDraft: string;
+  } | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -233,6 +254,52 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       }
     } catch (err: unknown) {
       setAiError(err instanceof Error ? err.message : 'AI draft generation failed.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handlePolishSubject = async () => {
+    if (!bodyText.trim() && !subject.trim()) {
+      setAiError('Write a subject or draft body first to generate subject line options.');
+      return;
+    }
+    setAiLoading(true);
+    setAiError(null);
+    setToneCoachResult(null);
+    try {
+      const res = await runAiTask<{ suggestions: string[]; clarityScore: number; tip: string }>(
+        'polish_subject',
+        { subject, text: bodyText },
+        privacyMode
+      );
+      if (res.data) setSubjectSuggestions(res.data);
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : 'Subject optimization failed.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleToneCoach = async () => {
+    if (!bodyText.trim()) {
+      setAiError('Write a draft body first to run the Clarity & Empathy Coach.');
+      return;
+    }
+    setAiLoading(true);
+    setAiError(null);
+    setSubjectSuggestions(null);
+    try {
+      const res = await runAiTask<{
+        clarityScore: number;
+        detectedTone: string;
+        strengths: string[];
+        improvements: string[];
+        improvedDraft: string;
+      }>('tone_coach', { subject, text: bodyText }, privacyMode);
+      if (res.data) setToneCoachResult(res.data);
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : 'Clarity coach analysis failed.');
     } finally {
       setAiLoading(false);
     }
@@ -511,7 +578,80 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                   {t}
                 </button>
               ))}
+              <button
+                disabled={aiLoading}
+                onClick={handlePolishSubject}
+                className="px-2 py-0.5 rounded bg-sky-950/70 hover:bg-sky-900/70 border border-sky-700/50 text-sky-200 disabled:opacity-50 inline-flex items-center gap-1"
+              >
+                <Wand2 className="w-3 h-3" />
+                <span>AI Subjects</span>
+              </button>
+              <button
+                disabled={aiLoading}
+                onClick={handleToneCoach}
+                className="px-2 py-0.5 rounded bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-700/50 text-emerald-200 disabled:opacity-50 inline-flex items-center gap-1"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Clarity Coach</span>
+              </button>
             </div>
+            {subjectSuggestions && (
+              <div className="p-2.5 rounded-lg bg-slate-950 border border-sky-500/30 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between text-sky-300 font-semibold">
+                  <span>Suggested Subject Lines (click to apply)</span>
+                  <span className="font-mono text-[10px]">Clarity: {subjectSuggestions.clarityScore}/100</span>
+                </div>
+                <div className="flex flex-col gap-1">
+                  {subjectSuggestions.suggestions.map((s, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => {
+                        setSubject(s);
+                        setSubjectSuggestions(null);
+                      }}
+                      className="text-left px-2 py-1 rounded bg-slate-900 hover:bg-sky-950 border border-slate-800 text-slate-200"
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+                <div className="text-[10px] text-slate-400">{subjectSuggestions.tip}</div>
+              </div>
+            )}
+            {toneCoachResult && (
+              <div className="p-2.5 rounded-lg bg-slate-950 border border-emerald-500/30 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-emerald-300">
+                    Clarity Coach · Tone: {toneCoachResult.detectedTone}
+                  </span>
+                  <span className="font-mono text-[10px] text-emerald-200">
+                    Score: {toneCoachResult.clarityScore}/100
+                  </span>
+                </div>
+                {toneCoachResult.improvements.length > 0 && (
+                  <ul className="list-disc list-inside text-slate-300 space-y-0.5">
+                    {toneCoachResult.improvements.map((tip, idx) => <li key={idx}>{tip}</li>)}
+                  </ul>
+                )}
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    onClick={() => {
+                      setBodyText(toneCoachResult.improvedDraft);
+                      setToneCoachResult(null);
+                    }}
+                    className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                  >
+                    Apply Improved Draft
+                  </button>
+                  <button
+                    onClick={() => setToneCoachResult(null)}
+                    className="px-2 py-1 rounded text-slate-400 hover:text-slate-200"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
             {aiError && <div className="text-[11px] text-red-300">{aiError}</div>}
           </div>
 
@@ -624,6 +764,25 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            {onSaveDraft && (
+              <button
+                onClick={() => {
+                  onSaveDraft({
+                    accountId: currentAccount.id,
+                    to: toInput.split(',').map((s) => s.trim()).filter(Boolean),
+                    subject: subject || '(No Subject)',
+                    bodyPlain: bodyText,
+                  });
+                  localStorage.removeItem(DRAFT_STORAGE_KEY);
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
+                title="Save to Drafts folder"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Save Draft</span>
+              </button>
+            )}
             <button
               onClick={() => {
                 localStorage.removeItem(DRAFT_STORAGE_KEY);

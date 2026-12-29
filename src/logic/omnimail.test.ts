@@ -254,3 +254,115 @@ test('emlExporter: generates RFC 822 .eml and .mbox exports with audit headers',
   assert.equal(mbox.startsWith('From alice@example.com '), true);
 });
 
+import { parseEmlToMessage, parseMboxToMessages } from './emlImporter.ts';
+
+test('emlImporter: parses .eml with auth results, OTP extraction, and spoof routing', () => {
+  const rawOtp = [
+    'From: "GitHub Security" <support@github.com>',
+    'To: alex@example.com',
+    'Subject: Verification code for GitHub',
+    'Date: Tue, 29 Dec 2026 10:00:00 GMT',
+    'Authentication-Results: spf=pass dkim=pass dmarc=pass',
+    '',
+    'Your verification code is 551920.',
+  ].join('\r\n');
+
+  const msg = parseEmlToMessage(rawOtp, 'acc_test');
+  assert.equal(msg.from.email, 'support@github.com');
+  assert.equal(msg.securityRadar.dkim, 'pass');
+  assert.equal(msg.extractedEntities?.otpCode?.code, '551920');
+  assert.equal(msg.category, 'alerts');
+  assert.equal(msg.folder, 'inbox');
+
+  const rawSpoof = [
+    'From: "PayPal" <alert@p\u0430yp\u0430l.com>',
+    'To: alex@example.com',
+    'Subject: Account suspended',
+    '',
+    'Verify now.',
+  ].join('\r\n');
+
+  const spoofMsg = parseEmlToMessage(rawSpoof, 'acc_test');
+  assert.equal(spoofMsg.securityRadar.hasHomoglyphSpoof, true);
+  assert.equal(spoofMsg.folder, 'spam');
+});
+
+test('emlImporter: splits multi-message .mbox files accurately', () => {
+  const mbox = [
+    'From alice@example.com Tue Dec 29 10:00:00 2026',
+    'From: alice@example.com',
+    'Subject: First message',
+    '',
+    'Hello one',
+    '',
+    'From bob@example.com Tue Dec 29 11:00:00 2026',
+    'From: bob@example.com',
+    'Subject: Second message',
+    '',
+    'Hello two',
+  ].join('\n');
+
+  const parsed = parseMboxToMessages(mbox, 'acc_test');
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].subject, 'First message');
+  assert.equal(parsed[1].subject, 'Second message');
+});
+
+import { parseIcsContent, buildIcsCalendar, estimateReadingTimeMinutes } from './icsParser.ts';
+
+test('icsParser: parses folded RFC 5545 .ics events with attendees and durations', () => {
+  const rawIcs = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'BEGIN:VEVENT',
+    'UID:evt_arch_review',
+    'DTSTART:20270115T140000Z',
+    'DTEND:20270115T153000Z',
+    'SUMMARY:OmniMail Architecture',
+    ' Review',
+    'LOCATION:Room 4\\, HQ',
+    'DESCRIPTION:Line one\\nLine two',
+    'ATTENDEE:mailto:alice@example.com',
+    'ATTENDEE:mailto:bob@example.com',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ].join('\r\n');
+
+  const events = parseIcsContent(rawIcs, 'invite.ics');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].id, 'evt_arch_review');
+  assert.equal(events[0].title, 'OmniMail ArchitectureReview');
+  assert.equal(events[0].durationMinutes, 90);
+  assert.equal(events[0].location, 'Room 4, HQ');
+  assert.equal(events[0].attendees?.length, 2);
+  assert.equal(events[0].source, 'invite.ics');
+});
+
+test('icsParser: generates valid RFC 5545 .ics calendar output with RSVP status', () => {
+  const ics = buildIcsCalendar([
+    {
+      id: 'ev_roundtrip',
+      title: 'Budget Sync',
+      startIso: '2027-02-01T10:00:00Z',
+      durationMinutes: 45,
+      dateLabel: 'Feb 1, 2027',
+      location: 'Meet Room',
+      source: 'OmniMail AI',
+      type: 'meeting',
+      rsvp: 'accepted',
+      attendees: ['cfo@example.com'],
+    },
+  ]);
+  assert.equal(ics.includes('BEGIN:VCALENDAR'), true);
+  assert.equal(ics.includes('SUMMARY:Budget Sync'), true);
+  assert.equal(ics.includes('STATUS:CONFIRMED'), true);
+  assert.equal(ics.includes('ATTENDEE:mailto:cfo@example.com'), true);
+  assert.equal(ics.includes('END:VCALENDAR'), true);
+});
+
+test('icsParser: estimates reading time accurately', () => {
+  assert.equal(estimateReadingTimeMinutes(''), 1);
+  assert.equal(estimateReadingTimeMinutes('hello world'), 1);
+  const longText = new Array(450).fill('word').join(' ');
+  assert.equal(estimateReadingTimeMinutes(longText), 3);
+});

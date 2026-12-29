@@ -26,9 +26,13 @@ import {
   Sun,
   Moon,
   Tag,
+  Send,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import { EmailMessage, Contact, CustomLabel, MailTask } from '../types/mail';
 import { detectAndNeutralizeTrackingPixels } from '../logic/antiTracking';
+import { CalendarEventItem, estimateReadingTimeMinutes } from '../logic/icsParser';
 import { PrivacyGateMode } from '../services/aiClient';
 import { ConversationThreadTree } from './ConversationThreadTree';
 import { SnoozeModal } from './SnoozeModal';
@@ -50,6 +54,7 @@ interface EmailReaderProps {
   onExportEml: (email: EmailMessage) => void;
   onAddTask: (task: Omit<MailTask, 'id' | 'createdAt'>) => void;
   onAddFollowUp: (email: EmailMessage) => void;
+  onAddCalendarEvent?: (event: CalendarEventItem) => void;
   onNotify: (message: string) => void;
   onTriageComplete?: (emailId: string, triage: AiPriorityTriage) => void;
   contacts: Contact[];
@@ -58,6 +63,10 @@ interface EmailReaderProps {
   onSelectEmail?: (emailId: string) => void;
   onSnoozeEmail?: (emailId: string, label: string) => void;
   onMuteThread?: (threadId: string) => void;
+  onQuickReply?: (email: EmailMessage, text: string) => void;
+  aiPanelSignal?: number;
+  zenReadMode?: boolean;
+  onToggleZenRead?: () => void;
 }
 
 export const EmailReader: React.FC<EmailReaderProps> = ({
@@ -75,6 +84,7 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   onExportEml,
   onAddTask,
   onAddFollowUp,
+  onAddCalendarEvent,
   onNotify,
   onTriageComplete,
   contacts,
@@ -83,6 +93,10 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   onSelectEmail,
   onSnoozeEmail,
   onMuteThread,
+  onQuickReply,
+  aiPanelSignal = 0,
+  zenReadMode = false,
+  onToggleZenRead,
 }) => {
   const [activeTab, setActiveTab] = useState<'rendered' | 'plain' | 'headers' | 'radar'>('rendered');
   const [copiedOtp, setCopiedOtp] = useState(false);
@@ -96,11 +110,17 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   const [paperLightMode, setPaperLightMode] = useState(false);
   const [fontScale, setFontScale] = useState<'sm' | 'base' | 'lg'>('sm');
   const [showLabelMenu, setShowLabelMenu] = useState(false);
+  const [quickReplyText, setQuickReplyText] = useState('');
 
   useEffect(() => {
     setUnsubscribed(false);
     setShowLabelMenu(false);
+    setQuickReplyText('');
   }, [email?.id]);
+
+  useEffect(() => {
+    if (aiPanelSignal > 0) setShowAiPanel((prev) => !prev);
+  }, [aiPanelSignal]);
 
   // 2FA OTP auto-erase countdown
   useEffect(() => {
@@ -153,7 +173,7 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   const bodyFontClass = fontScale === 'lg' ? 'text-base' : fontScale === 'base' ? 'text-[15px]' : 'text-sm';
 
   return (
-    <div className="flex-1 flex flex-col bg-slate-950 text-slate-200 overflow-y-auto select-text">
+    <div className="flex-1 flex flex-col min-h-0 h-full bg-slate-950 text-slate-200 overflow-hidden select-text">
       {/* Action Toolbar */}
       <div className="h-12 border-b border-slate-800/80 px-4 flex items-center justify-between gap-2 shrink-0 bg-slate-900/40 select-none overflow-x-auto no-scrollbar">
         <div className="flex items-center gap-1">
@@ -315,16 +335,35 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           >
             <Download className="w-4 h-4" />
           </button>
+
+          {onToggleZenRead && (
+            <button
+              onClick={onToggleZenRead}
+              className={`p-1.5 rounded transition-colors ${
+                zenReadMode
+                  ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/40'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+              }`}
+              title={zenReadMode ? 'Exit Zen Read Mode (W)' : 'Enter Zen Read Mode (W)'}
+            >
+              {zenReadMode ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Content Container */}
-      <div className="p-6 max-w-4xl space-y-4">
-        {/* AI Assistant Panel (6 real Gemini features) */}
+      {/* Scrollable Content Area */}
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        <div className={`p-6 space-y-4 ${zenReadMode ? 'max-w-5xl mx-auto' : 'max-w-4xl'}`}>
+        {/* AI Assistant Panel (8 in-reader real Gemini features) */}
         {showAiPanel && (
           <AiAssistantPanel
             email={email}
             privacyMode={privacyMode}
+            labels={labels}
+            assignedLabelIds={assignedLabelIds}
+            onToggleLabel={onToggleLabel}
+            onAddCalendarEvent={onAddCalendarEvent}
             onInsertReply={(replyText) => onReply(email, replyText)}
             onAddTask={onAddTask}
             onTriageComplete={onTriageComplete}
@@ -398,7 +437,7 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
               })}
             </div>
             <div className="text-slate-500">
-              {new Date(email.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              {new Date(email.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ~{estimateReadingTimeMinutes(email.bodyPlain)} min read
             </div>
           </div>
         </div>
@@ -768,7 +807,47 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
             </div>
           )}
         </div>
+        </div>
       </div>
+
+      {/* Pinned Inline Quick Reply Bar */}
+      {onQuickReply && (
+        <div className="shrink-0 px-6 py-3 bg-slate-950/95 border-t border-slate-800/80 select-none">
+          <div className="p-2 rounded-xl bg-slate-900 border border-slate-700/80 flex items-center gap-2 focus-within:border-indigo-500 transition-colors">
+            <input
+              type="text"
+              value={quickReplyText}
+              onChange={(e) => setQuickReplyText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && quickReplyText.trim()) {
+                  onQuickReply(email, quickReplyText.trim());
+                  setQuickReplyText('');
+                }
+              }}
+              placeholder={`Quick reply to ${email.from.name}... (Enter to queue Undo-Send)`}
+              className="flex-1 bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none px-1.5"
+            />
+            <button
+              onClick={() => onReply(email, quickReplyText || undefined)}
+              className="px-2 py-1 rounded text-[11px] text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+              title="Expand to full composer"
+            >
+              Expand
+            </button>
+            <button
+              disabled={!quickReplyText.trim()}
+              onClick={() => {
+                onQuickReply(email, quickReplyText.trim());
+                setQuickReplyText('');
+              }}
+              className="flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold"
+            >
+              <Send className="w-3 h-3" />
+              <span>Send</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       <SnoozeModal
         isOpen={isSnoozeModalOpen}

@@ -25,7 +25,14 @@ type AiTaskType =
   | 'priority_triage'
   | 'cold_email_detect'
   | 'rag_qa'
-  | 'compose_draft';
+  | 'compose_draft'
+  | 'daily_briefing'
+  | 'batch_triage'
+  | 'contact_insights'
+  | 'extract_meeting'
+  | 'suggest_labels'
+  | 'polish_subject'
+  | 'tone_coach';
 
 const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
   summarize: {
@@ -130,6 +137,111 @@ const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
     },
     required: ['answer', 'citedEmailIds', 'confidence'],
   },
+  daily_briefing: {
+    type: 'object',
+    properties: {
+      headline: { type: 'string', description: 'Crisp executive headline summarizing inbox state.' },
+      urgentItems: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            emailId: { type: 'string' },
+            title: { type: 'string' },
+            whyNow: { type: 'string' },
+          },
+          required: ['emailId', 'title', 'whyNow'],
+        },
+      },
+      decisionsNeeded: { type: 'array', items: { type: 'string' } },
+      riskAlerts: { type: 'array', items: { type: 'string' } },
+      quickWins: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['headline', 'urgentItems', 'decisionsNeeded', 'riskAlerts', 'quickWins'],
+  },
+  batch_triage: {
+    type: 'object',
+    properties: {
+      items: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            emailId: { type: 'string' },
+            urgencyScore: { type: 'integer', description: '0 to 100 urgency score.' },
+            suggestedCategory: {
+              type: 'string',
+              enum: ['primary', 'transactions', 'social', 'newsletters', 'personal', 'alerts'],
+            },
+            actionTag: { type: 'string', description: 'Short 1-2 word action tag like Reply, Approve, Read, Archive.' },
+          },
+          required: ['emailId', 'urgencyScore', 'suggestedCategory', 'actionTag'],
+        },
+      },
+    },
+    required: ['items'],
+  },
+  contact_insights: {
+    type: 'object',
+    properties: {
+      relationshipSummary: { type: 'string' },
+      communicationTone: { type: 'string', enum: ['formal', 'collaborative', 'urgent', 'casual'] },
+      openLoops: { type: 'array', items: { type: 'string' } },
+      suggestedNextStep: { type: 'string' },
+    },
+    required: ['relationshipSummary', 'communicationTone', 'openLoops', 'suggestedNextStep'],
+  },
+  extract_meeting: {
+    type: 'object',
+    properties: {
+      hasMeeting: { type: 'boolean' },
+      title: { type: 'string' },
+      startIso: { type: 'string', description: 'ISO 8601 date-time string if determinable, else empty string.' },
+      durationMinutes: { type: 'integer' },
+      location: { type: 'string' },
+      attendees: { type: 'array', items: { type: 'string' } },
+      notes: { type: 'string' },
+    },
+    required: ['hasMeeting', 'title', 'startIso', 'durationMinutes', 'location', 'attendees', 'notes'],
+  },
+  suggest_labels: {
+    type: 'object',
+    properties: {
+      suggestedLabels: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            labelName: { type: 'string' },
+            reason: { type: 'string' },
+          },
+          required: ['labelName', 'reason'],
+        },
+      },
+      sieveSuggestion: { type: 'string', description: 'Short plain-English rule idea to auto-file similar emails.' },
+    },
+    required: ['suggestedLabels', 'sieveSuggestion'],
+  },
+  polish_subject: {
+    type: 'object',
+    properties: {
+      suggestions: { type: 'array', items: { type: 'string' }, description: 'Exactly 3 crisp, high-clarity subject lines.' },
+      clarityScore: { type: 'integer', description: '0 to 100 clarity score for current subject.' },
+      tip: { type: 'string' },
+    },
+    required: ['suggestions', 'clarityScore', 'tip'],
+  },
+  tone_coach: {
+    type: 'object',
+    properties: {
+      clarityScore: { type: 'integer', description: '0 to 100 score.' },
+      detectedTone: { type: 'string' },
+      strengths: { type: 'array', items: { type: 'string' } },
+      improvements: { type: 'array', items: { type: 'string' } },
+      improvedDraft: { type: 'string' },
+    },
+    required: ['clarityScore', 'detectedTone', 'strengths', 'improvements', 'improvedDraft'],
+  },
 };
 
 function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { system: string; input: string } {
@@ -196,6 +308,41 @@ function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { syst
         system: `You are OmniMail AI Email Writer. Draft a complete, polished email in a "${tone}" tone matching the language of the prompt. Return only the email body text (no subject line prefix, no markdown fences).`,
         input: `Write an email based on this instruction:\n${userInstruction}\n\nRecipient context: ${sender || 'Colleague'}\nReply context: ${emailText || 'New thread'}`,
       };
+    case 'daily_briefing':
+      return {
+        system: 'You are OmniMail Morning Executive Briefing AI. Synthesize the user\'s inbox into a crisp, actionable briefing strictly grounded in the provided emails. Use exact email IDs from [ID: ...] markers. Respond in Russian if most emails are Russian, otherwise English. Preserve [REDACTED_*] tokens verbatim.',
+        input: `Generate an executive inbox briefing for these emails:\n${emailText}`,
+      };
+    case 'batch_triage':
+      return {
+        system: 'You are OmniMail Batch Inbox Triage AI. Assign an urgencyScore (0-100), suggestedCategory, and concise actionTag for EVERY email ID listed in the input.',
+        input: `Score and classify these emails:\n${emailText}`,
+      };
+    case 'contact_insights':
+      return {
+        system: 'You are OmniMail Relationship Intelligence AI. Summarize communication history, tone, unresolved open loops, and recommended next step for this contact based strictly on the provided message history. Match the predominant language of the messages. Preserve [REDACTED_*] tokens.',
+        input: `Contact: ${sender}\n\nEmail History:\n${emailText}`,
+      };
+    case 'extract_meeting':
+      return {
+        system: 'You are OmniMail Calendar & Meeting Extractor AI. Detect any proposed meeting, flight, call, delivery window, or deadline event in the email. Return hasMeeting=false if none exists. When a date/time is present, format startIso in valid ISO 8601 (assume upcoming year 2026/2027 context if omitted). Respond in the email language.',
+        input: `Subject: ${subject}\nFrom: ${sender}\nDate: ${String(payload.date || '')}\nBody:\n${emailText}`,
+      };
+    case 'suggest_labels':
+      return {
+        system: 'You are OmniMail Auto-Labeling AI. Pick only labels from the provided Available Labels list that genuinely match this email, give a crisp one-line reason, and propose one short plain-English auto-filing rule. Respond in the email language.',
+        input: `Available Labels: ${String(payload.availableLabels || '')}\n\nSubject: ${subject}\nFrom: ${sender}\nBody:\n${emailText}`,
+      };
+    case 'polish_subject':
+      return {
+        system: 'You are OmniMail Subject Line Optimizer AI. Given an email draft subject and body, score clarity (0-100), suggest exactly 3 crisp, specific, spam-filter-safe subject lines matching the draft language, and give one actionable tip.',
+        input: `Current Subject: ${subject || '(empty)'}\n\nDraft Body:\n${emailText}`,
+      };
+    case 'tone_coach':
+      return {
+        system: 'You are OmniMail Executive Writing & Empathy Coach AI. Critique the draft for tone balance, ambiguity, missing CTA, and conciseness. Provide a clarityScore (0-100), detectedTone, 2-3 strengths, 2-3 improvements, and a polished improvedDraft preserving facts and [REDACTED_*] tokens. Match the draft language.',
+        input: `Subject: ${subject}\nDraft Body:\n${emailText}`,
+      };
     default:
       return {
         system: 'You are OmniMail AI Assistant.',
@@ -212,7 +359,7 @@ async function startServer() {
     res.json({
       configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
       model: MODEL,
-      featuresCount: 10,
+      featuresCount: 18,
     });
   });
 

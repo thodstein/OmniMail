@@ -23,6 +23,7 @@ import {
   FileText,
   Keyboard,
   Download,
+  Newspaper,
 } from 'lucide-react';
 import { EmailFolder } from '../types/mail';
 import { ActiveView } from './Sidebar';
@@ -81,6 +82,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const actions = [
     { id: 'compose', label: 'New Message (Compose)', icon: <Plus className="w-4 h-4 text-indigo-400" />, run: () => { onClose(); onOpenCompose(); } },
     { id: 'inbox', label: 'Go to Inbox', icon: <Inbox className="w-4 h-4 text-slate-300" />, run: () => { onClose(); onSelectView('folder'); onSelectFolder('inbox'); } },
+    { id: 'briefing', label: 'AI Daily Briefing & Batch Triage', icon: <Sparkles className="w-4 h-4 text-indigo-400" />, run: () => { onClose(); onSelectView('briefing'); } },
+    { id: 'feed', label: 'The Feed (Newsletter Magazine)', icon: <Newspaper className="w-4 h-4 text-emerald-400" />, run: () => { onClose(); onSelectView('feed'); } },
     { id: 'tasks', label: 'Open Kanban Task Board', icon: <Kanban className="w-4 h-4 text-indigo-400" />, run: () => { onClose(); onSelectView('tasks'); } },
     { id: 'follow_ups', label: 'Follow-Ups & Scheduled Outbox', icon: <Clock className="w-4 h-4 text-amber-400" />, run: () => { onClose(); onSelectView('follow_ups'); } },
     { id: 'analytics', label: 'Inbox Health & Analytics Dashboard', icon: <BarChart3 className="w-4 h-4 text-sky-400" />, run: () => { onClose(); onSelectView('analytics'); } },

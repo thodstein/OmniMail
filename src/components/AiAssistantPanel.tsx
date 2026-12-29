@@ -14,10 +14,15 @@ import {
   AlertTriangle,
   Copy,
   X,
+  CalendarPlus,
+  Tag,
+  Download,
 } from 'lucide-react';
-import { EmailMessage, MailTask } from '../types/mail';
+import { CustomLabel, EmailMessage, MailTask } from '../types/mail';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 import { redactPii } from '../logic/piiRedactor';
+import { CalendarEventItem, buildIcsCalendar, formatEventDateLabel } from '../logic/icsParser';
+import { triggerTextDownload } from '../logic/emlExporter';
 
 export interface AiSummaryResult {
   tldr: string;
@@ -54,20 +59,43 @@ export interface AiPriorityTriage {
   reason: string;
 }
 
+export interface AiMeetingResult {
+  hasMeeting: boolean;
+  title: string;
+  startIso: string;
+  durationMinutes: number;
+  location: string;
+  attendees: string[];
+  notes: string;
+}
+
+export interface AiLabelSuggestions {
+  suggestedLabels: Array<{ labelName: string; reason: string }>;
+  sieveSuggestion: string;
+}
+
 interface AiAssistantPanelProps {
   email: EmailMessage;
   privacyMode: PrivacyGateMode;
+  labels?: CustomLabel[];
+  assignedLabelIds?: string[];
+  onToggleLabel?: (emailId: string, labelId: string) => void;
+  onAddCalendarEvent?: (event: CalendarEventItem) => void;
   onInsertReply: (replyText: string) => void;
   onAddTask: (task: Omit<MailTask, 'id' | 'createdAt'>) => void;
   onTriageComplete?: (emailId: string, triage: AiPriorityTriage) => void;
   onClose: () => void;
 }
 
-type AiTab = 'summary' | 'replies' | 'actions' | 'translate' | 'phish' | 'triage';
+type AiTab = 'summary' | 'replies' | 'actions' | 'translate' | 'phish' | 'triage' | 'meeting' | 'labels';
 
 export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   email,
   privacyMode,
+  labels = [],
+  assignedLabelIds = [],
+  onToggleLabel,
+  onAddCalendarEvent,
   onInsertReply,
   onAddTask,
   onTriageComplete,
@@ -87,6 +115,9 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   const [translatedText, setTranslatedText] = useState<string | null>(null);
   const [phishAudit, setPhishAudit] = useState<AiPhishingAudit | null>(null);
   const [triage, setTriage] = useState<AiPriorityTriage | null>(null);
+  const [meeting, setMeeting] = useState<AiMeetingResult | null>(null);
+  const [meetingAdded, setMeetingAdded] = useState(false);
+  const [labelSuggestions, setLabelSuggestions] = useState<AiLabelSuggestions | null>(null);
   const [copiedReplyIdx, setCopiedReplyIdx] = useState<number | null>(null);
 
   const piiPreview = redactPii(`${email.subject}\n${email.bodyPlain}`);
@@ -136,6 +167,25 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
           onTriageComplete?.(email.id, res.data);
         }
         setLastMeta({ piiRedacted: res.piiRedactedCount, threats: res.threatsNeutralized, model: res.model });
+      } else if (tab === 'meeting') {
+        const res = await runAiTask<AiMeetingResult>(
+          'extract_meeting',
+          { ...basePayload, date: email.date },
+          privacyMode
+        );
+        if (res.data) {
+          setMeeting(res.data);
+          setMeetingAdded(false);
+        }
+        setLastMeta({ piiRedacted: res.piiRedactedCount, threats: res.threatsNeutralized, model: res.model });
+      } else if (tab === 'labels') {
+        const res = await runAiTask<AiLabelSuggestions>(
+          'suggest_labels',
+          { ...basePayload, availableLabels: labels.map((l) => l.name).join(', ') || 'Urgent, Finance, Legal' },
+          privacyMode
+        );
+        if (res.data) setLabelSuggestions(res.data);
+        setLastMeta({ piiRedacted: res.piiRedactedCount, threats: res.threatsNeutralized, model: res.model });
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'AI request failed.');
@@ -148,6 +198,8 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
     { id: 'summary', label: 'Summarize', icon: <Sparkles className="w-3.5 h-3.5" /> },
     { id: 'replies', label: 'Smart Replies', icon: <MessageSquareReply className="w-3.5 h-3.5" /> },
     { id: 'actions', label: 'Action Items', icon: <ListChecks className="w-3.5 h-3.5" /> },
+    { id: 'meeting', label: 'Event / .ics', icon: <CalendarPlus className="w-3.5 h-3.5" /> },
+    { id: 'labels', label: 'Auto-Label', icon: <Tag className="w-3.5 h-3.5" /> },
     { id: 'translate', label: 'Translate', icon: <Languages className="w-3.5 h-3.5" /> },
     { id: 'phish', label: 'Phish Audit', icon: <ShieldAlert className="w-3.5 h-3.5" /> },
     { id: 'triage', label: 'Triage Score', icon: <Gauge className="w-3.5 h-3.5" /> },
@@ -218,7 +270,7 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
       )}
 
       {/* Action tabs */}
-      <div className="px-3 py-2 border-b border-slate-800 flex items-center gap-1.5 overflow-x-auto no-scrollbar bg-slate-950/50">
+      <div className="px-3 py-2 border-b border-slate-800 flex items-center flex-wrap gap-1.5 bg-slate-950/50">
         {tabs.map((tab) => (
           <button
             key={tab.id}
@@ -453,6 +505,136 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
               </div>
             </div>
             <p className="text-slate-300 leading-relaxed">{triage.reason}</p>
+          </div>
+        )}
+
+        {!loading && !error && activeTab === 'meeting' && meeting && (
+          <div className="space-y-2.5">
+            {!meeting.hasMeeting ? (
+              <div className="text-slate-400">No meeting, call, or scheduled event detected in this email.</div>
+            ) : (
+              <div className="p-3.5 rounded-lg bg-slate-950 border border-sky-500/30 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-100">{meeting.title}</div>
+                    <div className="text-[11px] font-mono text-sky-300 mt-0.5">
+                      {meeting.startIso ? formatEventDateLabel(meeting.startIso, meeting.durationMinutes || 60) : 'Date TBD'}
+                    </div>
+                  </div>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-950 border border-sky-700/50 text-sky-300">
+                    {meeting.durationMinutes || 60} min
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-300 space-y-1">
+                  <div><strong className="text-slate-400">Location:</strong> {meeting.location || 'Online / TBD'}</div>
+                  {meeting.attendees.length > 0 && (
+                    <div><strong className="text-slate-400">Attendees:</strong> {meeting.attendees.join(', ')}</div>
+                  )}
+                  {meeting.notes && <div className="text-slate-400">{meeting.notes}</div>}
+                </div>
+                <div className="flex items-center gap-2 pt-1 flex-wrap">
+                  {onAddCalendarEvent && (
+                    <button
+                      disabled={meetingAdded}
+                      onClick={() => {
+                        const ev: CalendarEventItem = {
+                          id: `ai_ev_${email.id}_${Date.now()}`,
+                          title: meeting.title,
+                          startIso: meeting.startIso || undefined,
+                          durationMinutes: meeting.durationMinutes || 60,
+                          dateLabel: meeting.startIso
+                            ? formatEventDateLabel(meeting.startIso, meeting.durationMinutes || 60)
+                            : 'Date TBD',
+                          location: meeting.location || 'Online',
+                          source: `AI extracted from "${email.subject}"`,
+                          type: 'meeting',
+                          rsvp: 'accepted',
+                          attendees: meeting.attendees,
+                          notes: meeting.notes,
+                        };
+                        onAddCalendarEvent(ev);
+                        setMeetingAdded(true);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-[11px] font-semibold ${
+                        meetingAdded
+                          ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-sky-600 hover:bg-sky-500 text-white'
+                      }`}
+                    >
+                      {meetingAdded ? <Check className="w-3.5 h-3.5" /> : <CalendarPlus className="w-3.5 h-3.5" />}
+                      <span>{meetingAdded ? 'Added to Agenda' : 'Add to Agenda'}</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      const ev: CalendarEventItem = {
+                        id: `ai_ev_${email.id}`,
+                        title: meeting.title,
+                        startIso: meeting.startIso || undefined,
+                        durationMinutes: meeting.durationMinutes || 60,
+                        dateLabel: meeting.startIso
+                          ? formatEventDateLabel(meeting.startIso, meeting.durationMinutes || 60)
+                          : 'Date TBD',
+                        location: meeting.location || 'Online',
+                        source: `AI extracted from "${email.subject}"`,
+                        type: 'meeting',
+                        rsvp: 'pending',
+                        attendees: meeting.attendees,
+                        notes: meeting.notes,
+                      };
+                      triggerTextDownload(`${email.id}.ics`, buildIcsCalendar([ev]), 'text/calendar;charset=utf-8');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download .ics</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {!loading && !error && activeTab === 'labels' && labelSuggestions && (
+          <div className="space-y-2.5">
+            {labelSuggestions.suggestedLabels.length === 0 ? (
+              <div className="text-slate-400">No existing custom labels matched this message.</div>
+            ) : (
+              <div className="space-y-1.5">
+                {labelSuggestions.suggestedLabels.map((s, idx) => {
+                  const matched = labels.find((l) => l.name.toLowerCase() === s.labelName.toLowerCase());
+                  const alreadyApplied = matched ? assignedLabelIds.includes(matched.id) : false;
+                  return (
+                    <div key={idx} className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-semibold text-slate-100">
+                          {matched && <span className="w-2 h-2 rounded-full" style={{ backgroundColor: matched.color }} />}
+                          <span>{s.labelName}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-400">{s.reason}</div>
+                      </div>
+                      {matched && onToggleLabel && (
+                        <button
+                          onClick={() => onToggleLabel(email.id, matched.id)}
+                          className={`px-2.5 py-1 rounded text-[11px] font-medium shrink-0 ${
+                            alreadyApplied
+                              ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                          }`}
+                        >
+                          {alreadyApplied ? 'Applied' : 'Apply Label'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {labelSuggestions.sieveSuggestion && (
+              <div className="p-2.5 rounded-lg bg-indigo-950/30 border border-indigo-500/30 text-[11px] text-indigo-200">
+                <strong className="text-indigo-300">Auto-filing Rule Idea:</strong> {labelSuggestions.sieveSuggestion}
+              </div>
+            )}
           </div>
         )}
 

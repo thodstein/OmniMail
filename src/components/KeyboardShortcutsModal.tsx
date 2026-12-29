@@ -18,9 +18,12 @@ const SHORTCUTS = [
     { keys: 'E', desc: 'Archive selected email' },
     { keys: '#', desc: 'Move selected email to Trash' },
     { keys: 'S', desc: 'Toggle Star on selected email' },
+    { keys: 'U', desc: 'Toggle Read / Unread' },
     { keys: 'H', desc: 'Snooze selected email' },
-    { keys: 'M', desc: 'Mute thread' },
     { keys: 'R', desc: 'Reply to selected email' },
+    { keys: 'F', desc: 'Forward selected email' },
+    { keys: 'A', desc: 'Toggle AI Copilot drawer' },
+    { keys: 'W', desc: 'Toggle Zen Read Mode' },
   ]},
   { group: 'Security & Search', items: [
     { keys: 'from:name', desc: 'Filter messages by sender' },

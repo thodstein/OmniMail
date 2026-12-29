@@ -21,6 +21,7 @@ import {
   QuickSnippet,
   FollowUpItem,
   ScheduledEmailItem,
+  SmartSplit,
 } from './types/mail';
 import { TopBar } from './components/TopBar';
 import { Sidebar, ActiveView } from './components/Sidebar';
@@ -48,9 +49,13 @@ import { SnippetsAndSignaturesModal } from './components/SnippetsAndSignaturesMo
 import { InboxAnalyticsView } from './components/InboxAnalyticsView';
 import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { FollowUpsAndScheduledView } from './components/FollowUpsAndScheduledView';
+import { DailyBriefingView, BatchTriageItem } from './components/DailyBriefingView';
+import { SenderFeedView } from './components/SenderFeedView';
 import { DEFAULT_SIEVE_RULES, applySieveRules, SieveRule } from './logic/sieveRules';
 import { parseSearchQuery, matchesSearchQuery } from './logic/searchParser';
 import { buildEmlContent, buildMboxContent, triggerTextDownload } from './logic/emlExporter';
+import { parseEmlToMessage, parseMboxToMessages } from './logic/emlImporter';
+import { CalendarEventItem, CalendarRsvpStatus } from './logic/icsParser';
 import { PrivacyGateMode } from './services/aiClient';
 import { RotateCcw, CheckCircle, ArrowLeft } from 'lucide-react';
 
@@ -60,6 +65,50 @@ const DEFAULT_LABELS: CustomLabel[] = [
   { id: 'lbl_legal', name: 'Legal', color: '#f59e0b' },
   { id: 'lbl_engineering', name: 'Engineering', color: '#6366f1' },
   { id: 'lbl_travel', name: 'Travel', color: '#0ea5e9' },
+];
+
+const DEFAULT_SMART_SPLITS: SmartSplit[] = [
+  { id: 'split_vip', name: 'Starred', query: 'is:starred', color: '#f59e0b' },
+  { id: 'split_unread', name: 'Unread', query: 'is:unread', color: '#6366f1' },
+  { id: 'split_files', name: 'Attachments', query: 'has:attachment', color: '#0ea5e9' },
+  { id: 'split_e2ee', name: 'Encrypted', query: 'is:encrypted', color: '#10b981' },
+];
+
+const DEFAULT_CALENDAR_EVENTS: CalendarEventItem[] = [
+  {
+    id: 'ev_1',
+    title: 'Рейс TK418: Москва (SVO) → Стамбул (IST)',
+    startIso: '2027-01-15T14:20:00Z',
+    durationMinutes: 255,
+    dateLabel: '15 января 2027 г., 14:20 – 18:35',
+    location: 'Шереметьево (SVO), Терминал C',
+    source: 'Extracted from flight_reservation.ics (Turkish Airlines)',
+    type: 'travel',
+    rsvp: 'accepted',
+  },
+  {
+    id: 'ev_2',
+    title: 'Согласование спецификации и бюджета VRAM OmniMail',
+    startIso: '2026-12-31T16:00:00Z',
+    durationMinutes: 60,
+    dateLabel: 'Четверг, 31 декабря 2026 г., 16:00 – 17:00',
+    location: 'Конференц-связь OmniCore Corp',
+    source: 'Parsed from thread with Михаил Архипов',
+    type: 'meeting',
+    rsvp: 'pending',
+    attendees: ['m.arkhipov@omnicore.corp'],
+  },
+  {
+    id: 'ev_3',
+    title: 'Курьерская доставка СДЭК: Nitrokey 3',
+    startIso: '2026-12-29T18:00:00Z',
+    durationMinutes: 120,
+    dateLabel: 'Сегодня, до 20:00',
+    location: 'Адрес доставки офиса',
+    source: 'Extracted from CDEK tracking #1234567890',
+    type: 'delivery',
+    rsvp: 'accepted',
+  },
 ];
 
 const DEFAULT_SNIPPETS: QuickSnippet[] = [
@@ -133,7 +182,16 @@ export default function App() {
   const [privacyMode, setPrivacyMode] = useState<PrivacyGateMode>(() =>
     loadJson<PrivacyGateMode>('omnimail_privacy_gate', 'PiiRedactedCloud')
   );
-  const [labels] = useState<CustomLabel[]>(DEFAULT_LABELS);
+  const [labels, setLabels] = useState<CustomLabel[]>(() => loadJson('omnimail_labels', DEFAULT_LABELS));
+  const [smartSplits, setSmartSplits] = useState<SmartSplit[]>(() =>
+    loadJson('omnimail_smart_splits', DEFAULT_SMART_SPLITS)
+  );
+  const [sortBy, setSortBy] = useState<'newest' | 'oldest' | 'largest' | 'priority'>(() =>
+    loadJson<'newest' | 'oldest' | 'largest' | 'priority'>('omnimail_sort_by', 'newest')
+  );
+  const [density, setDensity] = useState<'compact' | 'comfortable'>(() =>
+    loadJson<'compact' | 'comfortable'>('omnimail_density', 'comfortable')
+  );
   const [emailLabels, setEmailLabels] = useState<Record<string, string[]>>(() =>
     loadJson('omnimail_email_labels', {
       msg_corp_winmail: ['lbl_engineering'],
@@ -165,12 +223,20 @@ export default function App() {
   const [scheduledEmails, setScheduledEmails] = useState<ScheduledEmailItem[]>(() =>
     loadJson('omnimail_scheduled', [])
   );
+  const [calendarEvents, setCalendarEvents] = useState<CalendarEventItem[]>(() =>
+    loadJson('omnimail_calendar_events', DEFAULT_CALENDAR_EVENTS)
+  );
+  const [zenReadMode, setZenReadMode] = useState(false);
   const [aiPriorityScores, setAiPriorityScores] = useState<Record<string, number>>({});
   const [selectedBulkIds, setSelectedBulkIds] = useState<string[]>([]);
 
   // Persist user data changes
   useEffect(() => { localStorage.setItem('omnimail_sieve', JSON.stringify(sieveRules)); }, [sieveRules]);
   useEffect(() => { localStorage.setItem('omnimail_privacy_gate', JSON.stringify(privacyMode)); }, [privacyMode]);
+  useEffect(() => { localStorage.setItem('omnimail_labels', JSON.stringify(labels)); }, [labels]);
+  useEffect(() => { localStorage.setItem('omnimail_smart_splits', JSON.stringify(smartSplits)); }, [smartSplits]);
+  useEffect(() => { localStorage.setItem('omnimail_sort_by', JSON.stringify(sortBy)); }, [sortBy]);
+  useEffect(() => { localStorage.setItem('omnimail_density', JSON.stringify(density)); }, [density]);
   useEffect(() => { localStorage.setItem('omnimail_email_labels', JSON.stringify(emailLabels)); }, [emailLabels]);
   useEffect(() => { localStorage.setItem('omnimail_tasks', JSON.stringify(tasks)); }, [tasks]);
   useEffect(() => { localStorage.setItem('omnimail_aliases', JSON.stringify(aliases)); }, [aliases]);
@@ -178,6 +244,7 @@ export default function App() {
   useEffect(() => { localStorage.setItem('omnimail_signatures', JSON.stringify(signatures)); }, [signatures]);
   useEffect(() => { localStorage.setItem('omnimail_follow_ups', JSON.stringify(followUps)); }, [followUps]);
   useEffect(() => { localStorage.setItem('omnimail_scheduled', JSON.stringify(scheduledEmails)); }, [scheduledEmails]);
+  useEffect(() => { localStorage.setItem('omnimail_calendar_events', JSON.stringify(calendarEvents)); }, [calendarEvents]);
 
   // Navigation & View
   const [activeView, setActiveView] = useState<ActiveView>('folder');
@@ -216,13 +283,18 @@ export default function App() {
   const [outboxQueue, setOutboxQueue] = useState<OutboxItem[]>([]);
   const [undoToast, setUndoToast] = useState<{ id: string; subject: string; secondsLeft: number } | null>(null);
   const [statusNotification, setStatusNotification] = useState<string | null>(null);
+  const [lastActionUndo, setLastActionUndo] = useState<{ label: string; emailId: string; prevFolder: EmailFolder } | null>(null);
+  const [aiPanelSignal, setAiPanelSignal] = useState(0);
 
   const activeAccount = accounts.find((a) => a.id === activeAccountId) || accounts[0];
   const selectedEmail = useMemo(() => emails.find((e) => e.id === selectedEmailId) || null, [emails, selectedEmailId]);
 
-  const showStatusToast = (msg: string) => {
+  const showStatusToast = (msg: string, clearUndo = true) => {
     setStatusNotification(msg);
-    setTimeout(() => setStatusNotification(null), 4000);
+    if (clearUndo) setLastActionUndo(null);
+    setTimeout(() => {
+      setStatusNotification((prev) => (prev === msg ? null : prev));
+    }, 4500);
   };
 
   // Undo Send countdown
@@ -325,6 +397,14 @@ export default function App() {
       }
 
       return true;
+    }).sort((a, b) => {
+      if (sortBy === 'priority') {
+        const diff = (aiPriorityScores[b.id] ?? 0) - (aiPriorityScores[a.id] ?? 0);
+        if (diff !== 0) return diff;
+      }
+      if (sortBy === 'largest') return b.sizeBytes - a.sizeBytes;
+      if (sortBy === 'oldest') return Date.parse(a.date) - Date.parse(b.date);
+      return Date.parse(b.date) - Date.parse(a.date);
     });
   }, [
     emails,
@@ -338,6 +418,8 @@ export default function App() {
     searchQuery,
     emailLabels,
     labels,
+    sortBy,
+    aiPriorityScores,
   ]);
 
   // Keyboard shortcuts
@@ -390,6 +472,29 @@ export default function App() {
         handleArchiveEmail(selectedEmailId);
       } else if (e.key === '#' && selectedEmailId) {
         handleDeleteEmail(selectedEmailId);
+      } else if ((e.key === 's' || e.key === 'S') && selectedEmailId) {
+        handleToggleStar(selectedEmailId);
+      } else if ((e.key === 'u' || e.key === 'U') && selectedEmailId) {
+        handleToggleRead(selectedEmailId);
+      } else if ((e.key === 'r' || e.key === 'R') && selectedEmail) {
+        e.preventDefault();
+        setComposeInitialReply(selectedEmail);
+        setComposeBodyPrefill(null);
+        setIsComposeOpen(true);
+      } else if ((e.key === 'f' || e.key === 'F') && selectedEmail) {
+        e.preventDefault();
+        setComposeInitialReply(selectedEmail);
+        setComposeBodyPrefill(`\n\n--- Forwarded message ---\nFrom: ${selectedEmail.from.name} <${selectedEmail.from.email}>\nSubject: ${selectedEmail.subject}\n\n${selectedEmail.bodyPlain}`);
+        setIsComposeOpen(true);
+      } else if ((e.key === 'h' || e.key === 'H') && selectedEmailId) {
+        setEmails((prev) => prev.map((m) => (m.id === selectedEmailId ? { ...m, folder: 'snoozed' } : m)));
+        showStatusToast('Snoozed until Tomorrow 09:00.');
+      } else if ((e.key === 'a' || e.key === 'A') && selectedEmailId && activeView === 'folder') {
+        e.preventDefault();
+        setAiPanelSignal((n) => n + 1);
+      } else if ((e.key === 'w' || e.key === 'W') && selectedEmailId && activeView === 'folder') {
+        e.preventDefault();
+        setZenReadMode((z) => !z);
       }
     };
 
@@ -421,19 +526,116 @@ export default function App() {
     setEmails((prev) => prev.map((m) => (m.id === id ? { ...m, isStarred: !m.isStarred } : m)));
   };
 
-  const handleToggleRead = (e: React.MouseEvent, emailId: string) => {
-    e.stopPropagation();
-    setEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, isRead: !m.isRead } : m)));
+  const handleToggleRead = (e: React.MouseEvent | string, emailId?: string) => {
+    const id = typeof e === 'string' ? e : emailId!;
+    if (typeof e !== 'string') e.stopPropagation();
+    setEmails((prev) => prev.map((m) => (m.id === id ? { ...m, isRead: !m.isRead } : m)));
   };
 
   const handleArchiveEmail = (emailId: string) => {
+    const target = emails.find((m) => m.id === emailId);
     setEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, folder: 'archive' } : m)));
-    showStatusToast('Message moved to Archive.');
+    if (target) {
+      setLastActionUndo({ label: 'Moved to Archive', emailId, prevFolder: target.folder });
+      showStatusToast('Message moved to Archive.', false);
+    } else {
+      showStatusToast('Message moved to Archive.');
+    }
   };
 
   const handleDeleteEmail = (emailId: string) => {
+    const target = emails.find((m) => m.id === emailId);
     setEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, folder: 'trash' } : m)));
-    showStatusToast('Message moved to Trash.');
+    if (target) {
+      setLastActionUndo({ label: 'Moved to Trash', emailId, prevFolder: target.folder });
+      showStatusToast('Message moved to Trash.', false);
+    } else {
+      showStatusToast('Message moved to Trash.');
+    }
+  };
+
+  const handleUndoFolderMove = () => {
+    if (!lastActionUndo) return;
+    setEmails((prev) =>
+      prev.map((m) => (m.id === lastActionUndo.emailId ? { ...m, folder: lastActionUndo.prevFolder } : m))
+    );
+    setSelectedEmailId(lastActionUndo.emailId);
+    setLastActionUndo(null);
+    showStatusToast('Action undone.');
+  };
+
+  const handleAddLabel = (label: Omit<CustomLabel, 'id'>) => {
+    const newLabel: CustomLabel = { ...label, id: `lbl_${Date.now()}` };
+    setLabels((prev) => [...prev, newLabel]);
+    showStatusToast(`Created label "${label.name}".`);
+  };
+
+  const handleDeleteLabel = (labelId: string) => {
+    setLabels((prev) => prev.filter((l) => l.id !== labelId));
+    setEmailLabels((prev) => {
+      const next: Record<string, string[]> = {};
+      for (const [eid, lids] of Object.entries(prev)) {
+        next[eid] = lids.filter((id) => id !== labelId);
+      }
+      return next;
+    });
+    showStatusToast('Label removed.');
+  };
+
+  const handleAddSmartSplit = (split: Omit<SmartSplit, 'id'>) => {
+    setSmartSplits((prev) => [...prev, { ...split, id: `split_${Date.now()}` }]);
+    showStatusToast(`Saved smart split "${split.name}".`);
+  };
+
+  const handleDeleteSmartSplit = (id: string) => {
+    setSmartSplits((prev) => prev.filter((s) => s.id !== id));
+  };
+
+  const handleImportMailFile = async (file: File) => {
+    try {
+      const raw = await file.text();
+      const imported = file.name.toLowerCase().endsWith('.mbox')
+        ? parseMboxToMessages(raw, activeAccount.id)
+        : [parseEmlToMessage(raw, activeAccount.id)];
+      if (imported.length === 0) {
+        showStatusToast('No valid RFC 822 messages found in file.');
+        return;
+      }
+      setEmails((prev) => [...imported, ...prev]);
+      setActiveView('folder');
+      setSelectedFolder('inbox');
+      setSelectedEmailId(imported[0].id);
+      setMobileViewingReader(true);
+      showStatusToast(`Imported ${imported.length} message(s) from ${file.name}.`);
+    } catch {
+      showStatusToast(`Could not parse ${file.name}.`);
+    }
+  };
+
+  const handleQuickReply = (email: EmailMessage, text: string) => {
+    handleQueueSend({
+      accountId: activeAccount.id,
+      to: [email.from.email],
+      subject: email.subject.toLowerCase().startsWith('re:') ? email.subject : `Re: ${email.subject}`,
+      bodyHtml: `<p>${text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\n/g, '<br/>')}</p>`,
+      attachments: [],
+      encryptE2ee: false,
+    });
+  };
+
+  const handleApplyBatchTriage = (items: BatchTriageItem[]) => {
+    const scoreUpdates: Record<string, number> = {};
+    const categoryMap = new Map<string, EmailCategory>();
+    for (const item of items) {
+      scoreUpdates[item.emailId] = item.urgencyScore;
+      categoryMap.set(item.emailId, item.suggestedCategory);
+    }
+    setAiPriorityScores((prev) => ({ ...prev, ...scoreUpdates }));
+    setEmails((prev) =>
+      prev.map((m) => (categoryMap.has(m.id) ? { ...m, category: categoryMap.get(m.id)! } : m))
+    );
+    setSortBy('priority');
+    showStatusToast(`Applied AI priority scores to ${items.length} emails.`);
   };
 
   const handleToggleLabel = (emailId: string, labelId: string) => {
@@ -602,6 +804,7 @@ export default function App() {
       />
 
       <div className="flex-1 flex overflow-hidden relative">
+        {!(zenReadMode && activeView === 'folder') && (
         <Sidebar
           accounts={accounts}
           activeAccount={activeAccount}
@@ -635,6 +838,9 @@ export default function App() {
             setActiveView('folder');
             setSearchQuery(`label:${name}`);
           }}
+          onAddLabel={handleAddLabel}
+          onDeleteLabel={handleDeleteLabel}
+          onImportMailFile={handleImportMailFile}
           onOpenSecurity={() => setIsSecurityModalOpen(true)}
           onOpenSieve={() => setIsSieveOpen(true)}
           onOpenP2pSync={() => setIsP2pSyncOpen(true)}
@@ -647,10 +853,11 @@ export default function App() {
           isMobileOpen={isMobileSidebarOpen}
           onCloseMobile={() => setIsMobileSidebarOpen(false)}
         />
+        )}
 
         {activeView === 'folder' && (
           <>
-            <div className={`${mobileViewingReader ? 'hidden md:flex' : 'flex'} w-full md:w-80 lg:w-96 shrink-0`}>
+            <div className={`${mobileViewingReader || zenReadMode ? 'hidden' : 'flex'} w-full md:w-80 lg:w-96 shrink-0 min-h-0 h-full overflow-hidden`}>
               <EmailList
                 emails={filteredEmails}
                 selectedEmailId={selectedEmailId}
@@ -685,10 +892,27 @@ export default function App() {
                   setSelectedBulkIds(allSelected ? [] : visibleIds);
                 }}
                 onBulkAction={handleBulkAction}
+                sortBy={sortBy}
+                onChangeSortBy={setSortBy}
+                density={density}
+                onToggleDensity={() => setDensity((d) => (d === 'compact' ? 'comfortable' : 'compact'))}
+                smartSplits={smartSplits}
+                activeSearchQuery={searchQuery}
+                onApplySplitQuery={(q) => setSearchQuery(q)}
+                onAddSmartSplit={handleAddSmartSplit}
+                onDeleteSmartSplit={handleDeleteSmartSplit}
+                onQuickArchive={handleArchiveEmail}
+                onQuickDelete={handleDeleteEmail}
+                onClearFilters={() => {
+                  setSearchQuery('');
+                  setSelectedCategory('all');
+                  setFilterOnlyUnread(false);
+                  setFilterOnlyStarred(false);
+                }}
               />
             </div>
 
-            <div className={`${!mobileViewingReader ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0`}>
+            <div className={`${!mobileViewingReader ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0 min-h-0 h-full overflow-hidden`}>
               {mobileViewingReader && (
                 <div className="md:hidden h-10 px-4 bg-slate-900 border-b border-slate-800 flex items-center shrink-0">
                   <button
@@ -730,6 +954,10 @@ export default function App() {
                 onExportEml={handleExportEml}
                 onAddTask={handleAddTask}
                 onAddFollowUp={handleAddFollowUp}
+                onAddCalendarEvent={(ev) => {
+                  setCalendarEvents((prev) => [ev, ...prev]);
+                  showStatusToast(`Added "${ev.title}" to Calendar Agenda.`);
+                }}
                 onNotify={showStatusToast}
                 onTriageComplete={(emailId, triage) =>
                   setAiPriorityScores((prev) => ({ ...prev, [emailId]: triage.urgencyScore }))
@@ -749,6 +977,10 @@ export default function App() {
                   setEmails((prev) => prev.map((m) => (m.threadId === threadId ? { ...m, folder: 'archive' } : m)));
                   showStatusToast('Thread muted and archived.');
                 }}
+                onQuickReply={handleQuickReply}
+                aiPanelSignal={aiPanelSignal}
+                zenReadMode={zenReadMode}
+                onToggleZenRead={() => setZenReadMode((z) => !z)}
               />
             </div>
           </>
@@ -767,6 +999,48 @@ export default function App() {
               setScreenerSenders((prev) => prev.map((s) => (s.id === senderId ? { ...s, status: 'blocked' } : s)));
               setEmails((prev) => prev.map((m) => (m.folder === 'screener' ? { ...m, folder: 'spam', isScreenerPending: false } : m)));
               showStatusToast('Sender blocked.');
+            }}
+          />
+        )}
+
+        {activeView === 'briefing' && (
+          <DailyBriefingView
+            emails={emails}
+            privacyMode={privacyMode}
+            onOpenEmail={(msg) => {
+              setActiveView('folder');
+              setSelectedEmailId(msg.id);
+              setMobileViewingReader(true);
+            }}
+            onApplyBatchTriage={handleApplyBatchTriage}
+          />
+        )}
+
+        {activeView === 'feed' && (
+          <SenderFeedView
+            emails={emails}
+            onOpenEmail={(msg) => {
+              setActiveView('folder');
+              setSelectedEmailId(msg.id);
+              setMobileViewingReader(true);
+            }}
+            onUnsubscribeAndArchive={(senderEmail) => {
+              const lower = senderEmail.toLowerCase();
+              setEmails((prev) =>
+                prev.map((m) =>
+                  m.from.email.toLowerCase() === lower ? { ...m, folder: 'archive' } : m
+                )
+              );
+              showStatusToast(`Unsubscribed & archived newsletters from ${senderEmail}.`);
+            }}
+            onDeleteFromSender={(senderEmail) => {
+              const lower = senderEmail.toLowerCase();
+              setEmails((prev) =>
+                prev.map((m) =>
+                  m.from.email.toLowerCase() === lower ? { ...m, folder: 'trash' } : m
+                )
+              );
+              showStatusToast(`Moved all messages from ${senderEmail} to Trash.`);
             }}
           />
         )}
@@ -927,9 +1201,17 @@ export default function App() {
       )}
 
       {statusNotification && (
-        <div className="fixed bottom-6 left-6 z-50 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900/95 border border-slate-700 shadow-2xl text-xs text-slate-200">
+        <div className="fixed bottom-6 left-6 z-50 flex items-center gap-3 px-4 py-2.5 rounded-xl bg-slate-900/95 border border-slate-700 shadow-2xl text-xs text-slate-200">
           <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{statusNotification}</span>
+          {lastActionUndo && (
+            <button
+              onClick={handleUndoFolderMove}
+              className="px-2.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-semibold"
+            >
+              Undo
+            </button>
+          )}
         </div>
       )}
 
@@ -946,6 +1228,44 @@ export default function App() {
         privacyMode={privacyMode}
         onSend={handleQueueSend}
         onScheduleSend={handleScheduleSend}
+        onSaveDraft={(draft) => {
+          const draftMsg: EmailMessage = {
+            id: `draft_${Date.now()}`,
+            threadId: `th_draft_${Date.now()}`,
+            accountId: draft.accountId,
+            folder: 'drafts',
+            category: 'primary',
+            isRead: true,
+            isStarred: false,
+            from: { name: activeAccount.name, email: activeAccount.email },
+            to: draft.to.map((e) => ({ name: e, email: e })),
+            subject: draft.subject,
+            date: new Date().toISOString(),
+            previewSnippet: draft.bodyPlain.slice(0, 120),
+            bodyHtml: `<div style="font-family: sans-serif; line-height: 1.6;">${draft.bodyPlain.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\n/g, '<br/>')}</div>`,
+            bodyPlain: draft.bodyPlain,
+            rawHeaders: {
+              From: `"${activeAccount.name}" <${activeAccount.email}>`,
+              To: draft.to.join(', '),
+              Subject: draft.subject,
+            },
+            attachments: [],
+            securityRadar: {
+              dkim: 'none',
+              spf: 'none',
+              dmarc: 'none',
+              arc: 'none',
+              trackingPixelsBlocked: 0,
+              trackersStripped: [],
+              hasHomoglyphSpoof: false,
+              fromReplyToMismatch: false,
+              isEncrypted: false,
+            },
+            sizeBytes: draft.bodyPlain.length + 256,
+          };
+          setEmails((prev) => [draftMsg, ...prev]);
+          showStatusToast(`Saved "${draft.subject}" to Drafts.`);
+        }}
       />
 
       <SecurityKeyringModal
@@ -989,6 +1309,7 @@ export default function App() {
       <ContactCardModal
         isOpen={!!activeContactModal}
         contact={activeContactModal}
+        privacyMode={privacyMode}
         onClose={() => setActiveContactModal(null)}
         onToggleVip={(cId) => setContacts((prev) => prev.map((c) => (c.id === cId ? { ...c, vip: !c.vip } : c)))}
         onSaveNotes={(cId, notes) => {
@@ -1044,7 +1365,21 @@ export default function App() {
 
       <KeyboardShortcutsModal isOpen={isShortcutsOpen} onClose={() => setIsShortcutsOpen(false)} />
       <P2pSyncModal isOpen={isP2pSyncOpen} onClose={() => setIsP2pSyncOpen(false)} />
-      <CalendarAgendaModal isOpen={isCalendarOpen} onClose={() => setIsCalendarOpen(false)} />
+      <CalendarAgendaModal
+        isOpen={isCalendarOpen}
+        onClose={() => setIsCalendarOpen(false)}
+        events={calendarEvents}
+        onAddEvents={(newEvs) => setCalendarEvents((prev) => [...newEvs, ...prev])}
+        onUpdateRsvp={(eventId, status: CalendarRsvpStatus) => {
+          setCalendarEvents((prev) => prev.map((ev) => (ev.id === eventId ? { ...ev, rsvp: status } : ev)));
+          showStatusToast(`RSVP updated to ${status}.`);
+        }}
+        onDeleteEvent={(eventId) => {
+          setCalendarEvents((prev) => prev.filter((ev) => ev.id !== eventId));
+          showStatusToast('Calendar event removed.');
+        }}
+        onNotify={showStatusToast}
+      />
       <WatchdogDiagnosticsModal isOpen={isWatchdogOpen} onClose={() => setIsWatchdogOpen(false)} />
       <McpServerModal isOpen={isMcpOpen} onClose={() => setIsMcpOpen(false)} emails={emails} />
 
