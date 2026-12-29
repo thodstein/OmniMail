@@ -1,0 +1,146 @@
+export type ProviderType = 'gmail' | 'exchange' | 'imap' | 'jmap' | 'maildir';
+
+export type ProxyRouting = 'direct' | 'socks5' | 'http' | 'sing-box';
+
+export interface Account {
+  id: string;
+  name: string;
+  email: string;
+  provider: ProviderType;
+  color: string;
+  proxyType: ProxyRouting;
+  proxyAddress?: string;
+  unreadCount: number;
+  quotaUsedMb: number;
+  quotaTotalMb: number;
+  e2eeKeyFingerprint: string;
+  isDefault?: boolean;
+}
+
+export type EmailFolder = 
+  | 'inbox' 
+  | 'starred' 
+  | 'snoozed' 
+  | 'sent' 
+  | 'outbox' 
+  | 'drafts' 
+  | 'archive' 
+  | 'spam' 
+  | 'trash' 
+  | 'screener';
+
+export type EmailCategory = 'all' | 'primary' | 'transactions' | 'social' | 'newsletters' | 'personal' | 'alerts';
+
+export interface EmailAttachment {
+  id: string;
+  name: string;
+  size: number; // in bytes
+  type: string;
+  cid?: string;
+  isTnefExtracted?: boolean;
+}
+
+export interface SecurityRadar {
+  dkim: 'pass' | 'fail' | 'neutral' | 'none';
+  spf: 'pass' | 'fail' | 'neutral' | 'none';
+  dmarc: 'pass' | 'fail' | 'neutral' | 'none';
+  arc: 'pass' | 'fail' | 'neutral' | 'none';
+  trackingPixelsBlocked: number;
+  trackersStripped: string[];
+  hasHomoglyphSpoof: boolean;
+  homoglyphDetails?: string;
+  fromReplyToMismatch: boolean;
+  isEncrypted: boolean;
+  encryptionType?: 'OpenPGP' | 'S/MIME';
+  keyFingerprint?: string;
+}
+
+export interface ExtractedEntities {
+  otpCode?: { code: string; service: string; expiresSec: number };
+  parcel?: { carrier: string; trackingNumber: string; status: string; estimatedDelivery: string };
+  ticket?: { type: 'flight' | 'train'; reference: string; origin: string; destination: string; departureTime: string };
+  receipt?: { vendor: string; total: string; invoiceNumber: string; currency: string; items?: string[] };
+}
+
+export interface EmailMessage {
+  id: string;
+  threadId: string;
+  accountId: string;
+  folder: EmailFolder;
+  category: EmailCategory;
+  isRead: boolean;
+  isStarred: boolean;
+  isSnoozed?: boolean;
+  snoozedUntil?: string;
+  from: {
+    name: string;
+    email: string;
+    avatar?: string;
+  };
+  to: Array<{ name: string; email: string }>;
+  cc?: Array<{ name: string; email: string }>;
+  replyTo?: string;
+  subject: string;
+  date: string; // ISO string
+  previewSnippet: string;
+  bodyHtml: string;
+  bodyPlain: string;
+  rawHeaders: Record<string, string>;
+  attachments: EmailAttachment[];
+  securityRadar: SecurityRadar;
+  extractedEntities?: ExtractedEntities;
+  unsubscribeHeader?: {
+    httpUrl?: string;
+    mailto?: string;
+  };
+  stickyNotes?: string[];
+  isScreenerPending?: boolean;
+  isMuted?: boolean;
+  sizeBytes: number;
+}
+
+export interface Contact {
+  id: string;
+  name: string;
+  email: string;
+  avatar?: string;
+  vip: boolean;
+  notes: string;
+  firstSeen: string;
+  totalEmails: number;
+  organization?: string;
+  phone?: string;
+}
+
+export interface ScreenerSender {
+  id: string;
+  email: string;
+  name: string;
+  subjectSnippet: string;
+  firstMessageDate: string;
+  sampleMessageId: string;
+  status: 'pending' | 'accepted' | 'blocked';
+}
+
+export interface OutboxItem {
+  id: string;
+  accountId: string;
+  to: string;
+  subject: string;
+  bodyHtml: string;
+  attachmentsCount: number;
+  queuedAt: number;
+  undoUntil: number; // timestamp until when user can undo
+  status: 'queued' | 'sending' | 'sent' | 'cancelled';
+}
+
+export interface PgpKey {
+  id: string;
+  name: string;
+  email: string;
+  fingerprint: string;
+  type: 'Ed25519' | 'RSA-4096';
+  created: string;
+  isDefault: boolean;
+  publicKeyArmored: string;
+}

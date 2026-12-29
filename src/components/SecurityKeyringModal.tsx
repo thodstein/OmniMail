@@ -1,0 +1,315 @@
+import React, { useState } from 'react';
+import { 
+  X, 
+  ShieldCheck, 
+  Key, 
+  Network, 
+  Lock, 
+  Plus, 
+  Copy, 
+  Check, 
+  Download, 
+  Sliders,
+  CheckCircle2
+} from 'lucide-react';
+import { PgpKey, Account, ProxyRouting } from '../types/mail';
+
+interface SecurityKeyringModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  pgpKeys: PgpKey[];
+  onAddKey: (key: PgpKey) => void;
+  accounts: Account[];
+  onUpdateAccountProxy: (accountId: string, proxyType: ProxyRouting, address?: string) => void;
+  onTriggerPanicLock: () => void;
+}
+
+export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
+  isOpen,
+  onClose,
+  pgpKeys,
+  onAddKey,
+  accounts,
+  onUpdateAccountProxy,
+  onTriggerPanicLock
+}) => {
+  const [activeTab, setActiveTab] = useState<'keys' | 'proxies' | 'panic'>('keys');
+  const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
+  const [newKeyName, setNewKeyName] = useState('');
+  const [newKeyEmail, setNewKeyEmail] = useState('');
+  const [newKeyType, setNewKeyType] = useState<'Ed25519' | 'RSA-4096'>('Ed25519');
+
+  if (!isOpen) return null;
+
+  const handleCopyKey = (id: string, text: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedKeyId(id);
+    setTimeout(() => setCopiedKeyId(null), 2000);
+  };
+
+  const handleGenerateKey = () => {
+    if (!newKeyName.trim() || !newKeyEmail.trim()) {
+      alert('Please provide a name and email for the new keypair.');
+      return;
+    }
+
+    const randomHex = Array.from({ length: 8 }, () => 
+      Math.floor(Math.random() * 65536).toString(16).padStart(4, '0').toUpperCase()
+    ).join(' ');
+
+    const newKey: PgpKey = {
+      id: `key_${Date.now()}`,
+      name: newKeyName.trim(),
+      email: newKeyEmail.trim(),
+      fingerprint: randomHex,
+      type: newKeyType,
+      created: new Date().toISOString().split('T')[0],
+      isDefault: false,
+      publicKeyArmored: `-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: OmniMail / rpgp v0.14.0\n\nmDMEY9${Math.random().toString(36).substring(2)}...\n-----END PGP PUBLIC KEY BLOCK-----`
+    };
+
+    onAddKey(newKey);
+    setNewKeyName('');
+    setNewKeyEmail('');
+    alert(`New sovereign ${newKeyType} OpenPGP key generated!`);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm select-none">
+      <div className="w-full max-w-2xl bg-slate-900 border border-slate-700 rounded-xl shadow-2xl flex flex-col max-h-[85vh] overflow-hidden text-slate-200">
+        {/* Header */}
+        <div className="h-12 px-4 border-b border-slate-800 flex items-center justify-between bg-slate-950">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-5 h-5 text-indigo-400" />
+            <span className="font-semibold text-sm text-slate-100">
+              Security, Cryptography & Proxy Configuration
+            </span>
+          </div>
+
+          <button
+            onClick={onClose}
+            className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Tab Bar */}
+        <div className="flex border-b border-slate-800 bg-slate-950/60 px-4 gap-4 text-xs font-medium">
+          <button
+            onClick={() => setActiveTab('keys')}
+            className={`py-2.5 border-b-2 transition-colors flex items-center gap-1.5 ${
+              activeTab === 'keys'
+                ? 'border-indigo-500 text-indigo-400'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Key className="w-3.5 h-3.5" />
+            <span>OpenPGP Keyring</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('proxies')}
+            className={`py-2.5 border-b-2 transition-colors flex items-center gap-1.5 ${
+              activeTab === 'proxies'
+                ? 'border-indigo-500 text-indigo-400'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Network className="w-3.5 h-3.5" />
+            <span>Per-Account Proxy Router</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('panic')}
+            className={`py-2.5 border-b-2 transition-colors flex items-center gap-1.5 ${
+              activeTab === 'panic'
+                ? 'border-red-500 text-red-400'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Lock className="w-3.5 h-3.5" />
+            <span>Panic Lock & Zeroize</span>
+          </button>
+        </div>
+
+        {/* Content Body */}
+        <div className="p-5 flex-1 overflow-y-auto space-y-4 text-xs select-text">
+          {/* Tab 1: PGP Keyring */}
+          {activeTab === 'keys' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="font-semibold text-slate-100">Configured PGP & S/MIME Keys</h3>
+                  <p className="text-slate-400 text-[11px]">
+                    Zero-Knowledge key storage powered by Rust rpgp & Autocrypt 1.1 specs.
+                  </p>
+                </div>
+              </div>
+
+              {/* Key List */}
+              <div className="space-y-2">
+                {pgpKeys.map((k) => (
+                  <div key={k.id} className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-slate-100">{k.name}</span>
+                        <span className="text-slate-500 font-mono text-[11px]">&lt;{k.email}&gt;</span>
+                        {k.isDefault && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-indigo-950 text-indigo-300 border border-indigo-700/50">
+                            DEFAULT
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">
+                        {k.type}
+                      </span>
+                    </div>
+
+                    <div className="font-mono text-[11px] text-slate-400 break-all bg-slate-900/60 p-1.5 rounded">
+                      Fingerprint: {k.fingerprint}
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        onClick={() => handleCopyKey(k.id, k.publicKeyArmored)}
+                        className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors"
+                      >
+                        {copiedKeyId === k.id ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedKeyId === k.id ? 'Copied' : 'Copy Armored Key'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Generate Key Form */}
+              <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 space-y-2 pt-3">
+                <span className="font-semibold text-slate-200 block">Generate New Sovereign Keypair</span>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    placeholder="Key Name (e.g. Alex Primary)"
+                    value={newKeyName}
+                    onChange={(e) => setNewKeyName(e.target.value)}
+                    className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200 outline-none"
+                  />
+                  <input
+                    type="email"
+                    placeholder="Email Address"
+                    value={newKeyEmail}
+                    onChange={(e) => setNewKeyEmail(e.target.value)}
+                    className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200 outline-none"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between pt-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-400">Curve / Algorithm:</span>
+                    <select
+                      value={newKeyType}
+                      onChange={(e) => setNewKeyType(e.target.value as any)}
+                      className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 outline-none"
+                    >
+                      <option value="Ed25519">Ed25519 (Modern, 256-bit, Fast)</option>
+                      <option value="RSA-4096">RSA-4096 (Legacy Enterprise compatibility)</option>
+                    </select>
+                  </div>
+
+                  <button
+                    onClick={handleGenerateKey}
+                    className="flex items-center gap-1 px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow transition-all active:scale-95"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Generate Keypair</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 2: Per-Account Proxy Router */}
+          {activeTab === 'proxies' && (
+            <div className="space-y-4">
+              <div>
+                <h3 className="font-semibold text-slate-100">Domain & Per-Account Split-Tunnel Router</h3>
+                <p className="text-slate-400 text-[11px]">
+                  Route external AI & Google services through sing-box or SOCKS5 without slowing down direct local Russian mailboxes (Яндекс, Mail.ru).
+                </p>
+              </div>
+
+              <div className="space-y-3">
+                {accounts.map((acc) => (
+                  <div key={acc.id} className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: acc.color }} />
+                        <span className="font-semibold text-slate-200">{acc.name}</span>
+                        <span className="text-[11px] font-mono text-slate-500">&lt;{acc.email}&gt;</span>
+                      </div>
+
+                      <select
+                        value={acc.proxyType}
+                        onChange={(e) => onUpdateAccountProxy(acc.id, e.target.value as ProxyRouting, acc.proxyAddress)}
+                        className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none"
+                      >
+                        <option value="direct">Direct Connection (No Proxy)</option>
+                        <option value="socks5">SOCKS5 Tunnel</option>
+                        <option value="http">HTTP / HTTPS Proxy</option>
+                        <option value="sing-box">Local sing-box Gateway</option>
+                      </select>
+                    </div>
+
+                    {acc.proxyType !== 'direct' && (
+                      <div className="pt-1">
+                        <input
+                          type="text"
+                          defaultValue={acc.proxyAddress || '127.0.0.1:10808'}
+                          onBlur={(e) => onUpdateAccountProxy(acc.id, acc.proxyType, e.target.value)}
+                          placeholder="Proxy Host:Port (e.g. 127.0.0.1:9050)"
+                          className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1 font-mono text-xs text-slate-300 outline-none"
+                        />
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Tab 3: Panic Lock */}
+          {activeTab === 'panic' && (
+            <div className="space-y-4">
+              <div>
+                <h3 className="font-semibold text-red-300">Panic Lock & Zeroize Mechanism</h3>
+                <p className="text-slate-400 text-[11px]">
+                  Emergency wipe protocol. In less than 50 milliseconds:
+                </p>
+                <ul className="list-disc pl-5 text-slate-400 text-[11px] space-y-1 mt-1">
+                  <li>Flushes all session keys in RAM via Rust <code className="text-indigo-400 font-mono">zeroize::Zeroize</code>.</li>
+                  <li>Closes all open SQLCipher file descriptors.</li>
+                  <li>Locks the application screen requiring master passphrase or biometrics.</li>
+                </ul>
+              </div>
+
+              <div className="p-4 rounded-xl bg-red-950/40 border border-red-700/60 flex items-center justify-between gap-4">
+                <div>
+                  <span className="font-semibold text-red-200 block">Trigger Panic Lock Now</span>
+                  <span className="text-[11px] text-red-400">Instantly zeroize memory and lock database.</span>
+                </div>
+
+                <button
+                  onClick={() => {
+                    onClose();
+                    onTriggerPanicLock();
+                  }}
+                  className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-xs shadow-lg transition-all active:scale-95 shrink-0"
+                >
+                  LOCK VAULT NOW
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,6 @@
+{
+  "name": "OmniMail — Sovereign Secure Mail Client",
+  "description": "Sovereign personal mail powerhouse with multi-protocol inbox, E2EE, anti-tracking, local RAG AI, screener, zero-knowledge vault, and storage analyzer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
