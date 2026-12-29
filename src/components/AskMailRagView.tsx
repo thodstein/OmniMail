@@ -1,111 +1,99 @@
 import React, { useState } from 'react';
-import { Sparkles, Search, MessageSquare, ArrowRight, ShieldCheck, CheckCircle2, FileText, CornerDownRight } from 'lucide-react';
+import {
+  Sparkles,
+  Search,
+  MessageSquare,
+  ArrowRight,
+  ShieldCheck,
+  FileText,
+  Loader2,
+  AlertTriangle,
+} from 'lucide-react';
 import { EmailMessage } from '../types/mail';
-import { sanitizeForAiPrompt } from '../logic/promptInjectionGuard';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 
 interface AskMailRagViewProps {
   emails: EmailMessage[];
+  privacyMode: PrivacyGateMode;
   onOpenEmail: (email: EmailMessage) => void;
 }
 
 interface RagAnswer {
   query: string;
-  answerMarkdown: string;
+  answer: string;
   citedEmailIds: string[];
+  confidence: string;
   threatsNeutralized: number;
+  piiRedactedCount: number;
+  model: string;
 }
 
 export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
   emails,
-  onOpenEmail
+  privacyMode,
+  onOpenEmail,
 }) => {
   const [query, setQuery] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [results, setResults] = useState<RagAnswer[]>([
-    {
-      query: 'Какие авиабилеты и поездки запланированы?',
-      answerMarkdown: `Согласно найденным подтверждениям бронирования:
-• **Рейс TK418:** Москва (SVO, Терминал C) → Стамбул (IST)
-• **Дата и время вылета:** 15 января 2027 г., 14:20 (прибытие 18:35)
-• **Номер бронирования:** PNR-89K2Q (Turkish Airlines)
-• **Пассажир:** ALEXANDER DEV, место 12A (Window, Economy Comfort)
-• Вложение: Электронный билет E-Ticket_Receipt_TK418.pdf и календарное приглашение .ics`,
-      citedEmailIds: ['msg_flight_ticket'],
-      threatsNeutralized: 0
-    }
-  ]);
+  const [error, setError] = useState<string | null>(null);
+  const [results, setResults] = useState<RagAnswer[]>([]);
 
   const presetQueries = [
     'Какие авиабилеты и поездки запланированы?',
     'Покажи активные 2FA коды и оповещения безопасности',
-    'Что обсуждалось по архитектуре OmniMail и EWS с Михаилом Архиповым?',
-    'Статус доставки посылок и номер накладной СДЭК'
+    'Что обсуждалось по архитектуре OmniMail и EWS?',
+    'Статус доставки посылок и номер накладной СДЭК',
   ];
 
-  const handleRunQuery = (qToRun?: string) => {
-    const activeQuery = qToRun || query;
-    if (!activeQuery.trim()) return;
+  const handleRunQuery = async (qToRun?: string) => {
+    const activeQuery = (qToRun ?? query).trim();
+    if (!activeQuery) return;
 
     setIsLoading(true);
+    setError(null);
 
-    setTimeout(() => {
-      let matchedIds: string[] = [];
-      let answer = '';
-      const lower = activeQuery.toLowerCase();
+    try {
+      // Build grounded local context chunks from mailbox
+      const contextChunks = emails
+        .slice(0, 15)
+        .map(
+          (m) =>
+            `[ID: ${m.id}]\nFrom: ${m.from.name} <${m.from.email}>\nDate: ${m.date}\nSubject: ${m.subject}\nBody: ${m.bodyPlain.slice(0, 600)}`
+        )
+        .join('\n\n---\n\n');
 
-      // Deterministic Local RAG semantic matching engine over emails
-      if (lower.includes('билет') || lower.includes('поездк') || lower.includes('рейс') || lower.includes('flight')) {
-        matchedIds = ['msg_flight_ticket'];
-        answer = `Найдена запланированная поездка:
-• **Рейс:** TK418 (Turkish Airlines), Москва (SVO) → Стамбул (IST)
-• **Вылет:** 15 января 2027, 14:20. Код брони: PNR-89K2Q.
-• Билет и файл календаря .ics сохранены в почтовом ящике.`;
-      } else if (lower.includes('2fa') || lower.includes('код') || lower.includes('парол') || lower.includes('otp')) {
-        matchedIds = ['msg_2fa_github'];
-        answer = `Обнаружен свежий одноразовый пароль авторизации:
-• **Сервис:** GitHub Security
-• **Код:** 849201 (действует 10 минут)
-• **Устройство входа:** Chrome on Linux (IP: 185.220.101.5)`;
-      } else if (lower.includes('архитектур') || lower.includes('михаил') || lower.includes('архипов') || lower.includes('ews')) {
-        matchedIds = ['msg_corp_winmail'];
-        answer = `Михаил Архипов (CTO Enterprise Solutions) направил согласованный драфт спецификации:
-• Совет директоров одобрил переход на защищенный стек OmniMail с контуром EWS.
-• Файлы упакованы в TNEF winmail.dat (распакованы: Enterprise_Contract_Addendum.docx и Deployment_Topology.vsdx).
-• Согласование бюджета и ресурсов VRAM назначено до четверга.`;
-      } else if (lower.includes('сдэк') || lower.includes('посылк') || lower.includes('доставк') || lower.includes('трек')) {
-        matchedIds = ['msg_cdek_delivery'];
-        answer = `Информация о доставке СДЭК:
-• **Накладная:** 1234567890
-• **Товар:** Аппаратный ключ Nitrokey 3 (Hardware Security Store)
-• **Статус:** Прибыло в пункт выдачи, курьер свяжется сегодня до 20:00.`;
-      } else {
-        // Fallback semantic scan
-        const found = emails.filter((e) => 
-          e.subject.toLowerCase().includes(lower) || 
-          e.bodyPlain.toLowerCase().includes(lower) ||
-          e.from.name.toLowerCase().includes(lower)
-        );
-        matchedIds = found.map((f) => f.id).slice(0, 2);
-        if (matchedIds.length > 0) {
-          answer = `По вашему запросу найдено ${matchedIds.length} релевантных писем в почтовом хранилище SQLCipher. Ссылки на исходные цепочки приведены ниже.`;
-        } else {
-          answer = `В зашифрованной локальной базе не найдено точных совпадений по запросу "${activeQuery}". Попробуйте уточнить ключевые слова или отправителя.`;
-        }
+      const res = await runAiTask<{
+        answer: string;
+        citedEmailIds: string[];
+        confidence: string;
+      }>(
+        'rag_qa',
+        { instruction: activeQuery, text: contextChunks },
+        privacyMode
+      );
+
+      if (!res.data) {
+        throw new Error('Model returned an unparseable response.');
       }
 
       setResults((prev) => [
         {
           query: activeQuery,
-          answerMarkdown: answer,
-          citedEmailIds: matchedIds,
-          threatsNeutralized: 0
+          answer: res.data!.answer,
+          citedEmailIds: Array.isArray(res.data!.citedEmailIds) ? res.data!.citedEmailIds : [],
+          confidence: res.data!.confidence || 'medium',
+          threatsNeutralized: res.threatsNeutralized,
+          piiRedactedCount: res.piiRedactedCount,
+          model: res.model,
         },
-        ...prev
+        ...prev,
       ]);
-
-      setIsLoading(false);
       setQuery('');
-    }, 600);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'RAG query failed.');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   return (
@@ -114,22 +102,22 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
         {/* Header */}
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-indigo-950 border border-indigo-700/50 flex items-center justify-center text-indigo-400">
-            <Sparkles className="w-5 h-5 text-indigo-400" />
+            <Sparkles className="w-5 h-5" />
           </div>
           <div>
             <h2 className="text-xl font-bold text-slate-100 tracking-tight flex items-center gap-2">
               Ask Your Mail
               <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded bg-indigo-950 text-indigo-300 border border-indigo-700/50">
-                HYBRID RAG
+                GEMINI RAG
               </span>
             </h2>
             <p className="text-xs text-slate-400">
-              Natural language semantic Q&A across your emails, threads, invoices, and attachments without leaking data to cloud brokers.
+              Grounded semantic Q&amp;A across your mailbox with Prompt Injection Guard and local PII redaction.
             </p>
           </div>
         </div>
 
-        {/* Input & Search Box */}
+        {/* Input Box */}
         <div className="p-2 rounded-xl bg-slate-900 border border-slate-800 shadow-xl space-y-2">
           <div className="flex items-center gap-2 px-2">
             <Search className="w-4 h-4 text-slate-400" />
@@ -144,20 +132,21 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
             <button
               onClick={() => handleRunQuery()}
               disabled={isLoading || !query.trim()}
-              className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium text-xs transition-all active:scale-95 shrink-0"
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium text-xs transition-all active:scale-95 shrink-0"
             >
-              {isLoading ? 'Scanning Index...' : 'Ask Mail'}
+              {isLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+              <span>{isLoading ? 'Querying...' : 'Ask Mail'}</span>
             </button>
           </div>
 
-          {/* Quick Preset Queries */}
           <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-800/80">
             <span className="text-[10px] font-mono text-slate-500 px-1">Presets:</span>
             {presetQueries.map((pq, i) => (
               <button
                 key={i}
                 onClick={() => handleRunQuery(pq)}
-                className="text-[11px] px-2 py-1 rounded bg-slate-800/80 hover:bg-slate-700 text-slate-300 transition-colors truncate max-w-xs"
+                disabled={isLoading}
+                className="text-[11px] px-2 py-1 rounded bg-slate-800/80 hover:bg-slate-700 text-slate-300 transition-colors truncate max-w-xs disabled:opacity-50"
               >
                 {pq}
               </button>
@@ -165,29 +154,51 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
           </div>
         </div>
 
-        {/* Security & Prompt Injection Guard Status */}
-        <div className="flex items-center justify-between text-xs font-mono text-slate-500 px-1">
+        {/* Security Status Bar */}
+        <div className="flex items-center justify-between flex-wrap gap-2 text-xs font-mono text-slate-500 px-1">
           <span className="flex items-center gap-1.5 text-emerald-400">
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>Prompt Injection Guard: Active (Zero-font & Comment overrides neutralized)</span>
+            <span>Prompt Injection Guard + PII Redaction ({privacyMode})</span>
           </span>
-          <span>Index: SQLCipher FTS5 + Local RAG</span>
+          <span>Indexed: {Math.min(emails.length, 15)} messages</span>
         </div>
+
+        {/* Honest Error Banner */}
+        {error && (
+          <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-200 flex items-start gap-2.5 text-xs">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold">Ask Your Mail Error</div>
+              <p className="text-red-200/90 leading-relaxed">{error}</p>
+            </div>
+          </div>
+        )}
+
+        {/* Empty prompt hint */}
+        {results.length === 0 && !error && !isLoading && (
+          <div className="p-8 text-center rounded-xl border border-dashed border-slate-800 text-xs text-slate-500">
+            Pick a preset question above or type your own query to search across your emails with Gemini RAG citations.
+          </div>
+        )}
 
         {/* Q&A History */}
         <div className="space-y-4">
           {results.map((res, idx) => (
-            <div key={idx} className="p-5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-3">
-              <div className="flex items-center gap-2 text-xs font-semibold text-indigo-300">
-                <MessageSquare className="w-3.5 h-3.5" />
-                <span>Q: {res.query}</span>
+            <div key={idx} className="p-5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-3 select-text">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 text-xs font-semibold text-indigo-300">
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>Q: {res.query}</span>
+                </div>
+                <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                  Confidence: {res.confidence}
+                </span>
               </div>
 
               <div className="text-xs text-slate-200 whitespace-pre-line leading-relaxed pl-5 border-l-2 border-indigo-500/40">
-                {res.answerMarkdown}
+                {res.answer}
               </div>
 
-              {/* Source Citations */}
               {res.citedEmailIds.length > 0 && (
                 <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
                   <span className="text-[10px] font-mono text-slate-500 uppercase tracking-wider block">
@@ -212,6 +223,12 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
                   </div>
                 </div>
               )}
+
+              <div className="text-[10px] font-mono text-slate-500 flex items-center gap-3 pt-1">
+                <span>Model: {res.model}</span>
+                <span>PII redacted: {res.piiRedactedCount}</span>
+                <span>Injections blocked: {res.threatsNeutralized}</span>
+              </div>
             </div>
           ))}
         </div>

@@ -38,6 +38,7 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
   const [newKeyName, setNewKeyName] = useState('');
   const [newKeyEmail, setNewKeyEmail] = useState('');
   const [newKeyType, setNewKeyType] = useState<'Ed25519' | 'RSA-4096'>('Ed25519');
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -49,7 +50,7 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
 
   const handleGenerateKey = () => {
     if (!newKeyName.trim() || !newKeyEmail.trim()) {
-      alert('Please provide a name and email for the new keypair.');
+      setKeyNotice('Please provide a name and email for the new keypair.');
       return;
     }
 
@@ -71,7 +72,7 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
     onAddKey(newKey);
     setNewKeyName('');
     setNewKeyEmail('');
-    alert(`New sovereign ${newKeyType} OpenPGP key generated!`);
+    setKeyNotice(`Generated new sovereign ${newKeyType} OpenPGP keypair.`);
   };
 
   return (
@@ -184,6 +185,11 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
               {/* Generate Key Form */}
               <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 space-y-2 pt-3">
                 <span className="font-semibold text-slate-200 block">Generate New Sovereign Keypair</span>
+                {keyNotice && (
+                  <div className="text-[11px] text-emerald-300 bg-emerald-950/40 border border-emerald-700/40 rounded px-2.5 py-1">
+                    {keyNotice}
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     type="text"

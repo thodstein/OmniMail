@@ -1,21 +1,26 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { 
-  INITIAL_ACCOUNTS, 
-  INITIAL_EMAILS, 
-  INITIAL_CONTACTS, 
-  INITIAL_SCREENER, 
-  INITIAL_PGP_KEYS 
+import {
+  INITIAL_ACCOUNTS,
+  INITIAL_EMAILS,
+  INITIAL_CONTACTS,
+  INITIAL_SCREENER,
+  INITIAL_PGP_KEYS,
 } from './data/mockData';
-import { 
-  Account, 
-  EmailMessage, 
-  EmailFolder, 
-  EmailCategory, 
-  Contact, 
-  ScreenerSender, 
-  PgpKey, 
+import {
+  Account,
+  EmailMessage,
+  EmailFolder,
+  EmailCategory,
+  Contact,
+  ScreenerSender,
+  PgpKey,
   OutboxItem,
-  ProxyRouting
+  CustomLabel,
+  MailTask,
+  PrivacyAlias,
+  QuickSnippet,
+  FollowUpItem,
+  ScheduledEmailItem,
 } from './types/mail';
 import { TopBar } from './components/TopBar';
 import { Sidebar, ActiveView } from './components/Sidebar';
@@ -37,18 +42,142 @@ import { CalendarAgendaModal } from './components/CalendarAgendaModal';
 import { WatchdogDiagnosticsModal } from './components/WatchdogDiagnosticsModal';
 import { WebGmailSandboxView } from './components/WebGmailSandboxView';
 import { McpServerModal } from './components/McpServerModal';
+import { TaskBoardView } from './components/TaskBoardView';
+import { AliasShieldModal } from './components/AliasShieldModal';
+import { SnippetsAndSignaturesModal } from './components/SnippetsAndSignaturesModal';
+import { InboxAnalyticsView } from './components/InboxAnalyticsView';
+import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
+import { FollowUpsAndScheduledView } from './components/FollowUpsAndScheduledView';
 import { DEFAULT_SIEVE_RULES, applySieveRules, SieveRule } from './logic/sieveRules';
+import { parseSearchQuery, matchesSearchQuery } from './logic/searchParser';
+import { buildEmlContent, buildMboxContent, triggerTextDownload } from './logic/emlExporter';
+import { PrivacyGateMode } from './services/aiClient';
 import { RotateCcw, CheckCircle, ArrowLeft } from 'lucide-react';
 
+const DEFAULT_LABELS: CustomLabel[] = [
+  { id: 'lbl_urgent', name: 'Urgent', color: '#ef4444' },
+  { id: 'lbl_finance', name: 'Finance', color: '#10b981' },
+  { id: 'lbl_legal', name: 'Legal', color: '#f59e0b' },
+  { id: 'lbl_engineering', name: 'Engineering', color: '#6366f1' },
+  { id: 'lbl_travel', name: 'Travel', color: '#0ea5e9' },
+];
+
+const DEFAULT_SNIPPETS: QuickSnippet[] = [
+  {
+    id: 'snip_ack',
+    name: 'Acknowledge & Follow Up',
+    shortcut: '/ack',
+    body: 'Hi {{sender_name}},\n\nThanks for sending this over. I have reviewed the details and will follow up by tomorrow.\n\nBest regards,\n{{my_name}}',
+    category: 'business',
+  },
+  {
+    id: 'snip_meeting',
+    name: 'Propose Call',
+    shortcut: '/call',
+    body: 'Hi {{sender_name}},\n\nWould you be available for a quick 20-minute sync tomorrow or Thursday? Please let me know what works best.\n\nBest,\n{{my_name}}',
+    category: 'business',
+  },
+  {
+    id: 'snip_pgp',
+    name: 'Request Encrypted Reply',
+    shortcut: '/pgp',
+    body: 'Hi {{sender_name}},\n\nFor security, please encrypt any sensitive documents using my OpenPGP public key before sending.\n\nThanks,\n{{my_name}}',
+    category: 'security',
+  },
+];
+
+const DEFAULT_ALIASES: PrivacyAlias[] = [
+  {
+    id: 'alias_1',
+    address: 'orders.k92f@slmail.me',
+    label: 'Online Shopping',
+    provider: 'SimpleLogin',
+    targetAccountId: INITIAL_ACCOUNTS[0].id,
+    active: true,
+    emailsReceived: 14,
+    createdAt: new Date().toISOString(),
+  },
+  {
+    id: 'alias_2',
+    address: 'news-381a@anonaddy.me',
+    label: 'Tech Newsletters',
+    provider: 'Addy.io',
+    targetAccountId: INITIAL_ACCOUNTS[0].id,
+    active: true,
+    emailsReceived: 42,
+    createdAt: new Date().toISOString(),
+  },
+];
+
+function loadJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export default function App() {
-  // Accounts & Core State
+  // Core State
   const [accounts, setAccounts] = useState<Account[]>(INITIAL_ACCOUNTS);
   const [activeAccountId, setActiveAccountId] = useState<string>(INITIAL_ACCOUNTS[0].id);
+  const [unifiedInboxMode, setUnifiedInboxMode] = useState<boolean>(true);
   const [emails, setEmails] = useState<EmailMessage[]>(INITIAL_EMAILS);
   const [contacts, setContacts] = useState<Contact[]>(INITIAL_CONTACTS);
   const [screenerSenders, setScreenerSenders] = useState<ScreenerSender[]>(INITIAL_SCREENER);
   const [pgpKeys, setPgpKeys] = useState<PgpKey[]>(INITIAL_PGP_KEYS);
-  const [sieveRules, setSieveRules] = useState<SieveRule[]>(DEFAULT_SIEVE_RULES);
+  const [sieveRules, setSieveRules] = useState<SieveRule[]>(() => loadJson('omnimail_sieve', DEFAULT_SIEVE_RULES));
+
+  // New Feature States (persisted in localStorage)
+  const [privacyMode, setPrivacyMode] = useState<PrivacyGateMode>(() =>
+    loadJson<PrivacyGateMode>('omnimail_privacy_gate', 'PiiRedactedCloud')
+  );
+  const [labels] = useState<CustomLabel[]>(DEFAULT_LABELS);
+  const [emailLabels, setEmailLabels] = useState<Record<string, string[]>>(() =>
+    loadJson('omnimail_email_labels', {
+      msg_corp_winmail: ['lbl_engineering'],
+      msg_flight_ticket: ['lbl_travel'],
+      msg_paypal_phish: ['lbl_urgent'],
+    })
+  );
+  const [tasks, setTasks] = useState<MailTask[]>(() =>
+    loadJson('omnimail_tasks', [
+      {
+        id: 'task_seed_1',
+        title: 'Approve OmniMail EWS deployment budget before Thursday',
+        sourceEmailId: 'msg_corp_winmail',
+        sourceSubject: 'Re: Согласование архитектуры OmniMail',
+        owner: 'Alexander',
+        deadline: 'Thursday',
+        priority: 'high',
+        status: 'todo',
+        createdAt: new Date().toISOString(),
+      },
+    ])
+  );
+  const [aliases, setAliases] = useState<PrivacyAlias[]>(() => loadJson('omnimail_aliases', DEFAULT_ALIASES));
+  const [snippets, setSnippets] = useState<QuickSnippet[]>(() => loadJson('omnimail_snippets', DEFAULT_SNIPPETS));
+  const [signatures, setSignatures] = useState<Record<string, string>>(() =>
+    loadJson('omnimail_signatures', {})
+  );
+  const [followUps, setFollowUps] = useState<FollowUpItem[]>(() => loadJson('omnimail_follow_ups', []));
+  const [scheduledEmails, setScheduledEmails] = useState<ScheduledEmailItem[]>(() =>
+    loadJson('omnimail_scheduled', [])
+  );
+  const [aiPriorityScores, setAiPriorityScores] = useState<Record<string, number>>({});
+  const [selectedBulkIds, setSelectedBulkIds] = useState<string[]>([]);
+
+  // Persist user data changes
+  useEffect(() => { localStorage.setItem('omnimail_sieve', JSON.stringify(sieveRules)); }, [sieveRules]);
+  useEffect(() => { localStorage.setItem('omnimail_privacy_gate', JSON.stringify(privacyMode)); }, [privacyMode]);
+  useEffect(() => { localStorage.setItem('omnimail_email_labels', JSON.stringify(emailLabels)); }, [emailLabels]);
+  useEffect(() => { localStorage.setItem('omnimail_tasks', JSON.stringify(tasks)); }, [tasks]);
+  useEffect(() => { localStorage.setItem('omnimail_aliases', JSON.stringify(aliases)); }, [aliases]);
+  useEffect(() => { localStorage.setItem('omnimail_snippets', JSON.stringify(snippets)); }, [snippets]);
+  useEffect(() => { localStorage.setItem('omnimail_signatures', JSON.stringify(signatures)); }, [signatures]);
+  useEffect(() => { localStorage.setItem('omnimail_follow_ups', JSON.stringify(followUps)); }, [followUps]);
+  useEffect(() => { localStorage.setItem('omnimail_scheduled', JSON.stringify(scheduledEmails)); }, [scheduledEmails]);
 
   // Navigation & View
   const [activeView, setActiveView] = useState<ActiveView>('folder');
@@ -62,39 +191,41 @@ export default function App() {
   // Modals & Overlays
   const [isComposeOpen, setIsComposeOpen] = useState(false);
   const [composeInitialReply, setComposeInitialReply] = useState<EmailMessage | null>(null);
+  const [composeBodyPrefill, setComposeBodyPrefill] = useState<string | null>(null);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isSecurityModalOpen, setIsSecurityModalOpen] = useState(false);
   const [isPanicLocked, setIsPanicLocked] = useState(false);
   const [legalPrintEmail, setLegalPrintEmail] = useState<EmailMessage | null>(null);
   const [activeContactModal, setActiveContactModal] = useState<Contact | null>(null);
-
-  // Open-Source Donor Modals
   const [isSieveOpen, setIsSieveOpen] = useState(false);
   const [isP2pSyncOpen, setIsP2pSyncOpen] = useState(false);
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
   const [isWatchdogOpen, setIsWatchdogOpen] = useState(false);
   const [isMcpOpen, setIsMcpOpen] = useState(false);
+  const [isAliasesOpen, setIsAliasesOpen] = useState(false);
+  const [isSnippetsOpen, setIsSnippetsOpen] = useState(false);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [mobileViewingReader, setMobileViewingReader] = useState(false);
 
-  // Focus & Sync State
+  // Focus & Sync
   const [focusModeActive, setFocusModeActive] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [isDarkMode, setIsDarkMode] = useState(true);
 
-  // Undo Send Outbox Queue
+  // Undo Send & Toast
   const [outboxQueue, setOutboxQueue] = useState<OutboxItem[]>([]);
   const [undoToast, setUndoToast] = useState<{ id: string; subject: string; secondsLeft: number } | null>(null);
   const [statusNotification, setStatusNotification] = useState<string | null>(null);
 
   const activeAccount = accounts.find((a) => a.id === activeAccountId) || accounts[0];
+  const selectedEmail = useMemo(() => emails.find((e) => e.id === selectedEmailId) || null, [emails, selectedEmailId]);
 
-  // Active email
-  const selectedEmail = useMemo(() => {
-    return emails.find((e) => e.id === selectedEmailId) || null;
-  }, [emails, selectedEmailId]);
+  const showStatusToast = (msg: string) => {
+    setStatusNotification(msg);
+    setTimeout(() => setStatusNotification(null), 4000);
+  };
 
-  // Undo Send Countdown Timer
+  // Undo Send countdown
   useEffect(() => {
     if (!undoToast) return;
     const timer = setInterval(() => {
@@ -122,10 +253,7 @@ export default function App() {
           category: 'primary',
           isRead: true,
           isStarred: false,
-          from: {
-            name: activeAccount.name,
-            email: activeAccount.email
-          },
+          from: { name: activeAccount.name, email: activeAccount.email },
           to: [{ name: item.to, email: item.to }],
           subject: item.subject,
           date: new Date().toISOString(),
@@ -133,10 +261,10 @@ export default function App() {
           bodyHtml: item.bodyHtml,
           bodyPlain: item.bodyHtml.replace(/<[^>]+>/g, ''),
           rawHeaders: {
-            'From': `"${activeAccount.name}" <${activeAccount.email}>`,
-            'To': item.to,
-            'Subject': item.subject,
-            'Date': new Date().toUTCString()
+            From: `"${activeAccount.name}" <${activeAccount.email}>`,
+            To: item.to,
+            Subject: item.subject,
+            Date: new Date().toUTCString(),
           },
           attachments: [],
           securityRadar: {
@@ -148,9 +276,9 @@ export default function App() {
             trackersStripped: [],
             hasHomoglyphSpoof: false,
             fromReplyToMismatch: false,
-            isEncrypted: false
+            isEncrypted: false,
           },
-          sizeBytes: 3200
+          sizeBytes: 3200,
         };
         setEmails((all) => [sentMsg, ...all]);
         showStatusToast(`Message "${item.subject}" sent successfully.`);
@@ -164,33 +292,55 @@ export default function App() {
     setOutboxQueue((prev) => prev.filter((o) => o.id !== outboxId));
     setUndoToast(null);
     if (item) {
-      showStatusToast('Send cancelled. Restored message to draft.');
+      showStatusToast('Send cancelled. Restored draft.');
       setIsComposeOpen(true);
     }
   };
 
-  const showStatusToast = (msg: string) => {
-    setStatusNotification(msg);
-    setTimeout(() => setStatusNotification(null), 4000);
-  };
+  // Filtered emails using unified/single account mode + searchParser operators
+  const filteredEmails = useMemo(() => {
+    const parsedQuery = parseSearchQuery(searchQuery);
+    return emails.filter((msg) => {
+      if (!unifiedInboxMode && msg.accountId !== activeAccountId) return false;
 
-  // Run Batch Sieve Rules across mailbox
-  const handleRunBatchSieve = () => {
-    let affectedCount = 0;
-    const updated = emails.map((msg) => {
-      const res = applySieveRules(msg, sieveRules);
-      if (res.rulesApplied.length > 0) {
-        affectedCount++;
-        return res.modifiedEmail;
+      if (activeView === 'folder') {
+        if (selectedFolder === 'starred') {
+          if (!msg.isStarred) return false;
+        } else if (selectedFolder === 'screener') {
+          if (msg.folder !== 'screener' && !msg.isScreenerPending) return false;
+        } else if (msg.folder !== selectedFolder) {
+          return false;
+        }
       }
-      return msg;
+
+      if (selectedCategory !== 'all' && msg.category !== selectedCategory) return false;
+      if (filterOnlyUnread && msg.isRead) return false;
+      if (filterOnlyStarred && !msg.isStarred) return false;
+
+      if (searchQuery.trim()) {
+        const msgLabelNames = (emailLabels[msg.id] || [])
+          .map((lid) => labels.find((l) => l.id === lid)?.name || '')
+          .filter(Boolean);
+        if (!matchesSearchQuery(msg, parsedQuery, msgLabelNames)) return false;
+      }
+
+      return true;
     });
+  }, [
+    emails,
+    unifiedInboxMode,
+    activeAccountId,
+    activeView,
+    selectedFolder,
+    selectedCategory,
+    filterOnlyUnread,
+    filterOnlyStarred,
+    searchQuery,
+    emailLabels,
+    labels,
+  ]);
 
-    setEmails(updated);
-    showStatusToast(`Sieve execution complete: ${affectedCount} messages matched & filtered.`);
-  };
-
-  // Keyboard Shortcuts: Ctrl+K, C, J, K, E, #, Escape
+  // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
@@ -204,9 +354,13 @@ export default function App() {
 
       if (isInput) return;
 
-      if (e.key === 'c' || e.key === 'C') {
+      if (e.key === '?') {
+        e.preventDefault();
+        setIsShortcutsOpen((prev) => !prev);
+      } else if (e.key === 'c' || e.key === 'C') {
         e.preventDefault();
         setComposeInitialReply(null);
+        setComposeBodyPrefill(null);
         setIsComposeOpen(true);
       } else if (e.key === 'Escape') {
         setIsComposeOpen(false);
@@ -216,32 +370,26 @@ export default function App() {
         setIsP2pSyncOpen(false);
         setIsCalendarOpen(false);
         setIsWatchdogOpen(false);
+        setIsMcpOpen(false);
+        setIsAliasesOpen(false);
+        setIsSnippetsOpen(false);
+        setIsShortcutsOpen(false);
         setLegalPrintEmail(null);
         setActiveContactModal(null);
       } else if (e.key === 'j' || e.key === 'J') {
-        const list = filteredEmails;
-        if (list.length > 0) {
-          const currentIndex = list.findIndex((m) => m.id === selectedEmailId);
-          if (currentIndex < list.length - 1) {
-            setSelectedEmailId(list[currentIndex + 1].id);
-          }
+        if (filteredEmails.length > 0) {
+          const idx = filteredEmails.findIndex((m) => m.id === selectedEmailId);
+          if (idx < filteredEmails.length - 1) setSelectedEmailId(filteredEmails[idx + 1].id);
         }
       } else if (e.key === 'k' || e.key === 'K') {
-        const list = filteredEmails;
-        if (list.length > 0) {
-          const currentIndex = list.findIndex((m) => m.id === selectedEmailId);
-          if (currentIndex > 0) {
-            setSelectedEmailId(list[currentIndex - 1].id);
-          }
+        if (filteredEmails.length > 0) {
+          const idx = filteredEmails.findIndex((m) => m.id === selectedEmailId);
+          if (idx > 0) setSelectedEmailId(filteredEmails[idx - 1].id);
         }
-      } else if (e.key === 'e' || e.key === 'E') {
-        if (selectedEmailId) {
-          handleArchiveEmail(selectedEmailId);
-        }
-      } else if (e.key === '#') {
-        if (selectedEmailId) {
-          handleDeleteEmail(selectedEmailId);
-        }
+      } else if ((e.key === 'e' || e.key === 'E') && selectedEmailId) {
+        handleArchiveEmail(selectedEmailId);
+      } else if (e.key === '#' && selectedEmailId) {
+        handleDeleteEmail(selectedEmailId);
       }
     };
 
@@ -249,158 +397,128 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   });
 
-  // Calculate unread counts by folder
+  // Unread counts
   const unreadCounts = useMemo(() => {
-    const counts: Record<string, number> = {
-      inbox: 0,
-      starred: 0,
-      snoozed: 0,
-      drafts: 0,
-      spam: 0
-    };
+    const counts: Record<string, number> = { inbox: 0, starred: 0, snoozed: 0, drafts: 0, spam: 0 };
     for (const msg of emails) {
-      if (!msg.isRead) {
-        counts[msg.folder] = (counts[msg.folder] || 0) + 1;
-      }
-      if (msg.isStarred) {
-        counts['starred'] = (counts['starred'] || 0) + 1;
-      }
+      if (!unifiedInboxMode && msg.accountId !== activeAccountId) continue;
+      if (!msg.isRead) counts[msg.folder] = (counts[msg.folder] || 0) + 1;
+      if (msg.isStarred) counts['starred'] = (counts['starred'] || 0) + 1;
     }
     return counts;
-  }, [emails]);
+  }, [emails, unifiedInboxMode, activeAccountId]);
 
-  const screenerPendingCount = useMemo(() => {
-    return screenerSenders.filter((s) => s.status === 'pending').length;
-  }, [screenerSenders]);
-
-  // Filtered emails based on current view/folder/category/search
-  const filteredEmails = useMemo(() => {
-    return emails.filter((msg) => {
-      if (activeAccountId && msg.accountId !== activeAccountId && activeAccount.provider !== 'maildir') {
-        // Multi-account filtering
-      }
-
-      if (activeView === 'folder') {
-        if (selectedFolder === 'starred') {
-          if (!msg.isStarred) return false;
-        } else if (selectedFolder === 'screener') {
-          if (msg.folder !== 'screener' && !msg.isScreenerPending) return false;
-        } else {
-          if (msg.folder !== selectedFolder) return false;
-        }
-      }
-
-      if (selectedCategory !== 'all') {
-        if (msg.category !== selectedCategory) return false;
-      }
-
-      if (filterOnlyUnread && msg.isRead) {
-        return false;
-      }
-
-      if (filterOnlyStarred && !msg.isStarred) {
-        return false;
-      }
-
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchesSubj = msg.subject.toLowerCase().includes(q);
-        const matchesFrom = msg.from.name.toLowerCase().includes(q) || msg.from.email.toLowerCase().includes(q);
-        const matchesBody = msg.bodyPlain.toLowerCase().includes(q);
-        if (!matchesSubj && !matchesFrom && !matchesBody) {
-          return false;
-        }
-      }
-
-      return true;
-    });
-  }, [emails, activeAccountId, activeAccount, activeView, selectedFolder, selectedCategory, filterOnlyUnread, filterOnlyStarred, searchQuery]);
+  const screenerPendingCount = screenerSenders.filter((s) => s.status === 'pending').length;
+  const openTasksCount = tasks.filter((t) => t.status !== 'done').length;
+  const pendingFollowUpsCount =
+    followUps.filter((f) => !f.resolved).length +
+    scheduledEmails.filter((s) => s.status === 'scheduled').length;
 
   // Handlers
   const handleToggleStar = (e: React.MouseEvent | string, emailId?: string) => {
     const id = typeof e === 'string' ? e : emailId!;
-    setEmails((prev) =>
-      prev.map((msg) => (msg.id === id ? { ...msg, isStarred: !msg.isStarred } : msg))
-    );
+    if (typeof e !== 'string') e.stopPropagation();
+    setEmails((prev) => prev.map((m) => (m.id === id ? { ...m, isStarred: !m.isStarred } : m)));
   };
 
   const handleToggleRead = (e: React.MouseEvent, emailId: string) => {
     e.stopPropagation();
-    setEmails((prev) =>
-      prev.map((msg) => (msg.id === emailId ? { ...msg, isRead: !msg.isRead } : msg))
-    );
+    setEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, isRead: !m.isRead } : m)));
   };
 
   const handleArchiveEmail = (emailId: string) => {
-    setEmails((prev) =>
-      prev.map((msg) => (msg.id === emailId ? { ...msg, folder: 'archive' } : msg))
-    );
+    setEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, folder: 'archive' } : m)));
     showStatusToast('Message moved to Archive.');
   };
 
   const handleDeleteEmail = (emailId: string) => {
-    setEmails((prev) =>
-      prev.map((msg) => (msg.id === emailId ? { ...msg, folder: 'trash' } : msg))
-    );
+    setEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, folder: 'trash' } : m)));
     showStatusToast('Message moved to Trash.');
   };
 
-  const handleAddStickyNote = (emailId: string, noteText: string) => {
+  const handleToggleLabel = (emailId: string, labelId: string) => {
+    setEmailLabels((prev) => {
+      const current = prev[emailId] || [];
+      const next = current.includes(labelId)
+        ? current.filter((id) => id !== labelId)
+        : [...current, labelId];
+      return { ...prev, [emailId]: next };
+    });
+  };
+
+  const handleAddTask = (taskData: Omit<MailTask, 'id' | 'createdAt'>) => {
+    const newTask: MailTask = {
+      ...taskData,
+      id: `task_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString(),
+    };
+    setTasks((prev) => [newTask, ...prev]);
+    showStatusToast(`Added to Task Board: "${taskData.title.slice(0, 32)}..."`);
+  };
+
+  const handleAddFollowUp = (email: EmailMessage) => {
+    const due = new Date(Date.now() + 2 * 24 * 3600 * 1000).toISOString();
+    setFollowUps((prev) => [
+      {
+        id: `fu_${Date.now()}`,
+        emailId: email.id,
+        subject: email.subject,
+        recipient: email.from.name,
+        dueDate: due,
+        resolved: false,
+      },
+      ...prev,
+    ]);
+    showStatusToast('Follow-up reminder scheduled for 2 days.');
+  };
+
+  const handleExportEml = (msg: EmailMessage) => {
+    const content = buildEmlContent(msg);
+    triggerTextDownload(`${msg.id}.eml`, content, 'message/rfc822');
+    showStatusToast(`Downloaded RFC 822 file: ${msg.id}.eml`);
+  };
+
+  const handleExportMbox = (subset?: EmailMessage[]) => {
+    const target = subset && subset.length > 0 ? subset : emails;
+    const content = buildMboxContent(target);
+    triggerTextDownload(`omnimail_export_${Date.now()}.mbox`, content, 'application/mbox');
+    showStatusToast(`Exported ${target.length} emails to .mbox archive.`);
+  };
+
+  const handleBulkAction = (action: 'read' | 'unread' | 'star' | 'archive' | 'delete' | 'export_mbox') => {
+    if (selectedBulkIds.length === 0) return;
+    if (action === 'export_mbox') {
+      handleExportMbox(emails.filter((m) => selectedBulkIds.includes(m.id)));
+      setSelectedBulkIds([]);
+      return;
+    }
+    setEmails((prev) =>
+      prev.map((m) => {
+        if (!selectedBulkIds.includes(m.id)) return m;
+        if (action === 'read') return { ...m, isRead: true };
+        if (action === 'unread') return { ...m, isRead: false };
+        if (action === 'star') return { ...m, isStarred: true };
+        if (action === 'archive') return { ...m, folder: 'archive' };
+        return { ...m, folder: 'trash' };
+      })
+    );
+    showStatusToast(`Bulk action "${action}" applied to ${selectedBulkIds.length} emails.`);
+    setSelectedBulkIds([]);
+  };
+
+  const handleRunBatchSieve = () => {
+    let affected = 0;
     setEmails((prev) =>
       prev.map((msg) => {
-        if (msg.id === emailId) {
-          const notes = msg.stickyNotes || [];
-          return { ...msg, stickyNotes: [...notes, noteText] };
+        const res = applySieveRules(msg, sieveRules);
+        if (res.rulesApplied.length > 0) {
+          affected++;
+          return res.modifiedEmail;
         }
         return msg;
       })
     );
-    showStatusToast('Private sticky note saved to local encrypted vault.');
-  };
-
-  const handleAcceptScreener = (senderId: string) => {
-    setScreenerSenders((prev) =>
-      prev.map((s) => (s.id === senderId ? { ...s, status: 'accepted' } : s))
-    );
-    setEmails((prev) =>
-      prev.map((m) =>
-        m.folder === 'screener' ? { ...m, folder: 'inbox', isScreenerPending: false } : m
-      )
-    );
-    showStatusToast('Sender approved! Message delivered to Inbox.');
-  };
-
-  const handleBlockScreener = (senderId: string) => {
-    setScreenerSenders((prev) =>
-      prev.map((s) => (s.id === senderId ? { ...s, status: 'blocked' } : s))
-    );
-    setEmails((prev) =>
-      prev.map((m) =>
-        m.folder === 'screener' ? { ...m, folder: 'spam', isScreenerPending: false } : m
-      )
-    );
-    showStatusToast('Sender blocked permanently.');
-  };
-
-  const handleBatchCleanNewsletters = () => {
-    setEmails((prev) =>
-      prev.map((m) => (m.category === 'newsletters' ? { ...m, folder: 'trash' } : m))
-    );
-    showStatusToast('Mass cleaned newsletters! Freed 18.9 MB in database.');
-  };
-
-  const handleSnoozeEmail = (emailId: string, label: string) => {
-    setEmails((prev) =>
-      prev.map((m) => (m.id === emailId ? { ...m, folder: 'snoozed' } : m))
-    );
-    showStatusToast(`Conversation snoozed until ${label}. Moved to Snoozed folder.`);
-  };
-
-  const handleMuteThread = (threadId: string) => {
-    setEmails((prev) =>
-      prev.map((m) => (m.threadId === threadId ? { ...m, folder: 'archive' } : m))
-    );
-    showStatusToast('Thread muted. Subsequent replies will bypass Inbox and be archived.');
+    showStatusToast(`Sieve execution complete: ${affected} messages matched & filtered.`);
   };
 
   const handleQueueSend = (message: {
@@ -412,78 +530,90 @@ export default function App() {
     encryptE2ee: boolean;
   }) => {
     const outboxId = `outbox_${Date.now()}`;
-    const newOutboxItem: OutboxItem = {
-      id: outboxId,
-      accountId: message.accountId,
-      to: message.to.join(', '),
-      subject: message.subject,
-      bodyHtml: message.bodyHtml,
-      attachmentsCount: message.attachments.length,
-      queuedAt: Date.now(),
-      undoUntil: Date.now() + 10000,
-      status: 'queued'
-    };
-
-    setOutboxQueue((prev) => [...prev, newOutboxItem]);
-    setUndoToast({
-      id: outboxId,
-      subject: message.subject,
-      secondsLeft: 10
-    });
+    setOutboxQueue((prev) => [
+      ...prev,
+      {
+        id: outboxId,
+        accountId: message.accountId,
+        to: message.to.join(', '),
+        subject: message.subject,
+        bodyHtml: message.bodyHtml,
+        attachmentsCount: message.attachments.length,
+        queuedAt: Date.now(),
+        undoUntil: Date.now() + 10000,
+        status: 'queued',
+      },
+    ]);
+    setUndoToast({ id: outboxId, subject: message.subject, secondsLeft: 10 });
   };
 
-  const handleForceSync = () => {
-    setIsSyncing(true);
-    setTimeout(() => {
-      setIsSyncing(false);
-      showStatusToast('Unified IMAP/JMAP delta sync completed (0 new messages).');
-    }, 1200);
-  };
-
-  const handleOmniCoreBridgeTask = (email: EmailMessage) => {
-    showStatusToast(`Task created in OmniCore DocRadar from "${email.subject.slice(0, 30)}..."`);
+  const handleScheduleSend = (message: {
+    accountId: string;
+    to: string[];
+    subject: string;
+    bodyHtml: string;
+    sendAt: string;
+  }) => {
+    setScheduledEmails((prev) => [
+      {
+        id: `sched_${Date.now()}`,
+        ...message,
+        status: 'scheduled',
+      },
+      ...prev,
+    ]);
+    showStatusToast(`Email scheduled for ${new Date(message.sendAt).toLocaleString()}.`);
   };
 
   return (
     <div className="flex flex-col h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 font-sans antialiased">
-      {/* Top Navigation Bar */}
       <TopBar
         activeAccount={activeAccount}
+        privacyMode={privacyMode}
+        onChangePrivacyMode={(mode) => {
+          setPrivacyMode(mode);
+          showStatusToast(`Privacy Gate switched to ${mode}.`);
+        }}
         onOpenCompose={() => {
           setComposeInitialReply(null);
+          setComposeBodyPrefill(null);
           setIsComposeOpen(true);
         }}
         onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
+        onOpenShortcuts={() => setIsShortcutsOpen(true)}
         onTriggerPanicLock={() => setIsPanicLocked(true)}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         isSyncing={isSyncing}
-        onSync={handleForceSync}
+        onSync={() => {
+          setIsSyncing(true);
+          setTimeout(() => {
+            setIsSyncing(false);
+            showStatusToast('Unified IMAP/JMAP delta sync completed.');
+          }, 900);
+        }}
         focusModeActive={focusModeActive}
         onToggleFocusMode={() => {
           setFocusModeActive(!focusModeActive);
-          showStatusToast(
-            focusModeActive
-              ? 'Focus Mode disabled. Normal notification flow restored.'
-              : 'Focus Mode (Quiet Hours) enabled. Notifications silenced except for VIP contacts.'
-          );
+          showStatusToast(focusModeActive ? 'Focus Mode disabled.' : 'Focus Mode enabled (VIP bypass only).');
         }}
-        isDarkMode={isDarkMode}
-        onToggleDarkMode={() => setIsDarkMode(!isDarkMode)}
         onOpenSecurity={() => setIsSecurityModalOpen(true)}
         onToggleMobileSidebar={() => setIsMobileSidebarOpen(!isMobileSidebarOpen)}
-        onOpenP2pSync={() => setIsP2pSyncOpen(true)}
-        onOpenCalendar={() => setIsCalendarOpen(true)}
-        onOpenWatchdog={() => setIsWatchdogOpen(true)}
       />
 
-      {/* Main Workspace Frame */}
       <div className="flex-1 flex overflow-hidden relative">
-        {/* Left Sidebar */}
         <Sidebar
           accounts={accounts}
           activeAccount={activeAccount}
-          onSelectAccount={(acc) => setActiveAccountId(acc.id)}
+          unifiedInboxMode={unifiedInboxMode}
+          onToggleUnifiedMode={() => {
+            setUnifiedInboxMode((prev) => !prev);
+            showStatusToast(!unifiedInboxMode ? 'Unified Inbox (All Accounts) enabled.' : `Filtered to ${activeAccount.name}.`);
+          }}
+          onSelectAccount={(acc) => {
+            setActiveAccountId(acc.id);
+            setUnifiedInboxMode(false);
+          }}
           selectedFolder={selectedFolder}
           onSelectFolder={(folder) => {
             setSelectedFolder(folder);
@@ -498,24 +628,29 @@ export default function App() {
           unreadCounts={unreadCounts}
           screenerPendingCount={screenerPendingCount}
           outboxCount={outboxQueue.length}
+          openTasksCount={openTasksCount}
+          pendingFollowUpsCount={pendingFollowUpsCount}
+          labels={labels}
+          onFilterByLabel={(name) => {
+            setActiveView('folder');
+            setSearchQuery(`label:${name}`);
+          }}
           onOpenSecurity={() => setIsSecurityModalOpen(true)}
           onOpenSieve={() => setIsSieveOpen(true)}
           onOpenP2pSync={() => setIsP2pSyncOpen(true)}
           onOpenCalendar={() => setIsCalendarOpen(true)}
           onOpenWatchdog={() => setIsWatchdogOpen(true)}
           onOpenMcp={() => setIsMcpOpen(true)}
+          onOpenAliases={() => setIsAliasesOpen(true)}
+          onOpenSnippets={() => setIsSnippetsOpen(true)}
+          onExportAllMbox={() => handleExportMbox()}
           isMobileOpen={isMobileSidebarOpen}
           onCloseMobile={() => setIsMobileSidebarOpen(false)}
         />
 
-        {/* Dynamic Center / Right Workspace View */}
         {activeView === 'folder' && (
           <>
-            {/* Center Pane: Email List (hidden on mobile if viewing reader) */}
-            <div className={`
-              ${mobileViewingReader ? 'hidden md:flex' : 'flex'}
-              w-full md:w-80 lg:w-96 shrink-0
-            `}>
+            <div className={`${mobileViewingReader ? 'hidden md:flex' : 'flex'} w-full md:w-80 lg:w-96 shrink-0`}>
               <EmailList
                 emails={filteredEmails}
                 selectedEmailId={selectedEmailId}
@@ -523,9 +658,7 @@ export default function App() {
                   setSelectedEmailId(msg.id);
                   setMobileViewingReader(true);
                   if (!msg.isRead) {
-                    setEmails((prev) =>
-                      prev.map((m) => (m.id === msg.id ? { ...m, isRead: true } : m))
-                    );
+                    setEmails((prev) => prev.map((m) => (m.id === msg.id ? { ...m, isRead: true } : m)));
                   }
                 }}
                 selectedCategory={selectedCategory}
@@ -533,19 +666,29 @@ export default function App() {
                 onToggleStar={handleToggleStar}
                 onToggleRead={handleToggleRead}
                 accounts={accounts}
+                labels={labels}
+                emailLabels={emailLabels}
+                aiPriorityScores={aiPriorityScores}
                 filterOnlyUnread={filterOnlyUnread}
                 onToggleOnlyUnread={() => setFilterOnlyUnread(!filterOnlyUnread)}
                 filterOnlyStarred={filterOnlyStarred}
                 onToggleOnlyStarred={() => setFilterOnlyStarred(!filterOnlyStarred)}
+                selectedIds={selectedBulkIds}
+                onToggleSelectId={(id) =>
+                  setSelectedBulkIds((prev) =>
+                    prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+                  )
+                }
+                onToggleSelectAll={() => {
+                  const visibleIds = filteredEmails.map((m) => m.id);
+                  const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedBulkIds.includes(id));
+                  setSelectedBulkIds(allSelected ? [] : visibleIds);
+                }}
+                onBulkAction={handleBulkAction}
               />
             </div>
 
-            {/* Right Pane: Email Reader (hidden on mobile if viewing list) */}
-            <div className={`
-              ${!mobileViewingReader ? 'hidden md:flex' : 'flex'}
-              flex-1 flex flex-col min-w-0
-            `}>
-              {/* Mobile Back Button */}
+            <div className={`${!mobileViewingReader ? 'hidden md:flex' : 'flex'} flex-1 flex-col min-w-0`}>
               {mobileViewingReader && (
                 <div className="md:hidden h-10 px-4 bg-slate-900 border-b border-slate-800 flex items-center shrink-0">
                   <button
@@ -553,30 +696,44 @@ export default function App() {
                     className="flex items-center gap-1.5 text-xs font-semibold text-indigo-400"
                   >
                     <ArrowLeft className="w-4 h-4" />
-                    <span>Back to Inbox List</span>
+                    <span>Back to List</span>
                   </button>
                 </div>
               )}
 
               <EmailReader
                 email={selectedEmail}
-                onReply={(msg) => {
+                privacyMode={privacyMode}
+                labels={labels}
+                assignedLabelIds={selectedEmail ? emailLabels[selectedEmail.id] || [] : []}
+                onToggleLabel={handleToggleLabel}
+                onReply={(msg, prefill) => {
                   setComposeInitialReply(msg);
+                  setComposeBodyPrefill(prefill || null);
                   setIsComposeOpen(true);
                 }}
                 onForward={(msg) => {
                   setComposeInitialReply(msg);
+                  setComposeBodyPrefill(null);
                   setIsComposeOpen(true);
                 }}
                 onDelete={handleDeleteEmail}
                 onArchive={handleArchiveEmail}
                 onToggleStar={(id) => handleToggleStar(id)}
-                onAddStickyNote={handleAddStickyNote}
-                onOpenLegalPrint={setLegalPrintEmail}
-                onExportEml={(msg) => {
-                  alert(`Exporting RFC 822 format file: ${msg.id}.eml`);
+                onAddStickyNote={(emailId, noteText) => {
+                  setEmails((prev) =>
+                    prev.map((m) => (m.id === emailId ? { ...m, stickyNotes: [...(m.stickyNotes || []), noteText] } : m))
+                  );
+                  showStatusToast('Private sticky note saved.');
                 }}
-                onOmniCoreBridgeTask={handleOmniCoreBridgeTask}
+                onOpenLegalPrint={setLegalPrintEmail}
+                onExportEml={handleExportEml}
+                onAddTask={handleAddTask}
+                onAddFollowUp={handleAddFollowUp}
+                onNotify={showStatusToast}
+                onTriageComplete={(emailId, triage) =>
+                  setAiPriorityScores((prev) => ({ ...prev, [emailId]: triage.urgencyScore }))
+                }
                 contacts={contacts}
                 onOpenContactCard={setActiveContactModal}
                 allEmails={emails}
@@ -584,26 +741,40 @@ export default function App() {
                   setSelectedEmailId(id);
                   setMobileViewingReader(true);
                 }}
-                onSnoozeEmail={handleSnoozeEmail}
-                onMuteThread={handleMuteThread}
+                onSnoozeEmail={(emailId, label) => {
+                  setEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, folder: 'snoozed' } : m)));
+                  showStatusToast(`Snoozed until ${label}.`);
+                }}
+                onMuteThread={(threadId) => {
+                  setEmails((prev) => prev.map((m) => (m.threadId === threadId ? { ...m, folder: 'archive' } : m)));
+                  showStatusToast('Thread muted and archived.');
+                }}
               />
             </div>
           </>
         )}
 
-        {/* Feature View: Hey-Style Contact Screener */}
         {activeView === 'screener' && (
           <ScreenerView
             senders={screenerSenders}
-            onAccept={handleAcceptScreener}
-            onBlock={handleBlockScreener}
+            privacyMode={privacyMode}
+            onAccept={(senderId) => {
+              setScreenerSenders((prev) => prev.map((s) => (s.id === senderId ? { ...s, status: 'accepted' } : s)));
+              setEmails((prev) => prev.map((m) => (m.folder === 'screener' ? { ...m, folder: 'inbox', isScreenerPending: false } : m)));
+              showStatusToast('Sender approved!');
+            }}
+            onBlock={(senderId) => {
+              setScreenerSenders((prev) => prev.map((s) => (s.id === senderId ? { ...s, status: 'blocked' } : s)));
+              setEmails((prev) => prev.map((m) => (m.folder === 'screener' ? { ...m, folder: 'spam', isScreenerPending: false } : m)));
+              showStatusToast('Sender blocked.');
+            }}
           />
         )}
 
-        {/* Feature View: Ask Your Mail (Hybrid RAG AI) */}
         {activeView === 'ask_rag' && (
           <AskMailRagView
             emails={emails}
+            privacyMode={privacyMode}
             onOpenEmail={(msg) => {
               setActiveView('folder');
               setSelectedEmailId(msg.id);
@@ -612,17 +783,80 @@ export default function App() {
           />
         )}
 
-        {/* Feature View: Storage Space Analyzer & Newsletters */}
+        {activeView === 'tasks' && (
+          <TaskBoardView
+            tasks={tasks}
+            onAddTask={handleAddTask}
+            onUpdateStatus={(taskId, status) =>
+              setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status } : t)))
+            }
+            onDeleteTask={(taskId) => setTasks((prev) => prev.filter((t) => t.id !== taskId))}
+            onOpenEmail={(emailId) => {
+              setActiveView('folder');
+              setSelectedEmailId(emailId);
+              setMobileViewingReader(true);
+            }}
+          />
+        )}
+
+        {activeView === 'analytics' && (
+          <InboxAnalyticsView
+            emails={emails}
+            accounts={accounts}
+            onFilterBySender={(senderEmail) => {
+              setActiveView('folder');
+              setSelectedFolder('inbox');
+              setSearchQuery(`from:${senderEmail}`);
+            }}
+          />
+        )}
+
+        {activeView === 'follow_ups' && (
+          <FollowUpsAndScheduledView
+            followUps={followUps}
+            scheduledEmails={scheduledEmails}
+            onResolveFollowUp={(id) => {
+              setFollowUps((prev) => prev.map((f) => (f.id === id ? { ...f, resolved: true } : f)));
+              showStatusToast('Follow-up marked resolved.');
+            }}
+            onCancelScheduled={(id) => {
+              setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'cancelled' } : s)));
+              showStatusToast('Scheduled send cancelled.');
+            }}
+            onSendScheduledNow={(id) => {
+              const target = scheduledEmails.find((s) => s.id === id);
+              if (target) {
+                handleQueueSend({
+                  accountId: target.accountId,
+                  to: target.to,
+                  subject: target.subject,
+                  bodyHtml: target.bodyHtml,
+                  attachments: [],
+                  encryptE2ee: false,
+                });
+                setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'sent' } : s)));
+              }
+            }}
+            onOpenEmail={(emailId) => {
+              setActiveView('folder');
+              setSelectedEmailId(emailId);
+              setMobileViewingReader(true);
+            }}
+          />
+        )}
+
         {activeView === 'storage_analyzer' && (
           <StorageAnalyzerView
             emails={emails}
             accounts={accounts}
             onDeleteEmail={handleDeleteEmail}
-            onBatchCleanNewsletters={handleBatchCleanNewsletters}
+            onBatchCleanNewsletters={() => {
+              setEmails((prev) => prev.map((m) => (m.category === 'newsletters' ? { ...m, folder: 'trash' } : m)));
+              showStatusToast('Newsletters moved to Trash.');
+            }}
           />
         )}
 
-        {/* Feature View: Attachment Vault */}
         {activeView === 'attachments' && (
           <AttachmentGalleryView
             emails={emails}
@@ -634,25 +868,22 @@ export default function App() {
           />
         )}
 
-        {/* Feature View: Contacts & VIPs */}
         {activeView === 'contacts' && (
           <div className="flex-1 p-6 overflow-y-auto bg-slate-950">
             <div className="max-w-3xl mx-auto space-y-4">
-              <h2 className="text-xl font-bold text-slate-100 tracking-tight">
-                Contacts & VIP Dossier
-              </h2>
+              <h2 className="text-xl font-bold text-slate-100 tracking-tight">Contacts &amp; VIP Dossier</h2>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {contacts.map((c) => (
                   <div
                     key={c.id}
                     onClick={() => setActiveContactModal(c)}
-                    className="p-4 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 cursor-pointer transition-all flex items-center justify-between"
+                    className="p-4 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 cursor-pointer flex items-center justify-between"
                   >
                     <div>
                       <div className="font-semibold text-slate-100 flex items-center gap-2">
                         <span>{c.name}</span>
                         {c.vip && (
-                          <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-amber-950 text-amber-300 border border-amber-700/50">
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/50">
                             VIP
                           </span>
                         )}
@@ -660,7 +891,7 @@ export default function App() {
                       <div className="text-xs text-slate-400 font-mono">{c.email}</div>
                       <div className="text-[11px] text-slate-500 mt-1">{c.organization}</div>
                     </div>
-                    <span className="text-xs text-indigo-400">View Dossier →</span>
+                    <span className="text-xs text-indigo-400">Dossier →</span>
                   </div>
                 ))}
               </div>
@@ -668,49 +899,53 @@ export default function App() {
           </div>
         )}
 
-        {/* Feature View: Native Web-Gmail Sandbox (WebView2 / CCT) */}
         {activeView === 'web_sandbox' && (
           <WebGmailSandboxView
             onInsertDraftToCompose={(draft) => {
+              setComposeBodyPrefill(draft);
               setIsComposeOpen(true);
             }}
           />
         )}
       </div>
 
-      {/* Interactive Undo Send Toast Bar */}
+      {/* Undo Send Toast */}
       {undoToast && (
-        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-3 px-4 py-3 rounded-xl bg-indigo-950/95 border border-indigo-700 shadow-2xl text-xs text-indigo-100 select-none animate-in slide-in-from-bottom-3 duration-200">
+        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-3 px-4 py-3 rounded-xl bg-indigo-950/95 border border-indigo-700 shadow-2xl text-xs text-indigo-100">
           <RotateCcw className="w-4 h-4 text-indigo-400 animate-spin" />
           <div>
-            <span>Sending "{undoToast.subject.slice(0, 24)}..." in </span>
+            Sending &ldquo;{undoToast.subject.slice(0, 24)}...&rdquo; in{' '}
             <span className="font-bold font-mono text-indigo-300">{undoToast.secondsLeft}s</span>
           </div>
           <button
             onClick={() => handleCancelSend(undoToast.id)}
-            className="ml-2 px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow transition-all active:scale-95"
+            className="ml-2 px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-semibold"
           >
-            Undo Send
+            Undo
           </button>
         </div>
       )}
 
-      {/* Global Status Notification Toast */}
       {statusNotification && (
-        <div className="fixed bottom-6 left-6 z-50 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900/95 border border-slate-700 shadow-2xl text-xs text-slate-200 select-none animate-in slide-in-from-bottom-2 duration-200">
-          <CheckCircle className="w-4 h-4 text-emerald-400" />
+        <div className="fixed bottom-6 left-6 z-50 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900/95 border border-slate-700 shadow-2xl text-xs text-slate-200">
+          <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{statusNotification}</span>
         </div>
       )}
 
-      {/* Modals & Dialogs */}
+      {/* Modals */}
       <ComposeModal
         isOpen={isComposeOpen}
         onClose={() => setIsComposeOpen(false)}
         accounts={accounts}
         activeAccount={activeAccount}
         initialReplyTo={composeInitialReply}
+        initialBodyPrefill={composeBodyPrefill}
+        snippets={snippets}
+        signatures={signatures}
+        privacyMode={privacyMode}
         onSend={handleQueueSend}
+        onScheduleSend={handleScheduleSend}
       />
 
       <SecurityKeyringModal
@@ -720,9 +955,7 @@ export default function App() {
         onAddKey={(k) => setPgpKeys((prev) => [...prev, k])}
         accounts={accounts}
         onUpdateAccountProxy={(accId, proxyType, address) => {
-          setAccounts((prev) =>
-            prev.map((a) => (a.id === accId ? { ...a, proxyType, proxyAddress: address } : a))
-          );
+          setAccounts((prev) => prev.map((a) => (a.id === accId ? { ...a, proxyType, proxyAddress: address } : a)));
           showStatusToast('Network proxy routing rule updated.');
         }}
         onTriggerPanicLock={() => setIsPanicLocked(true)}
@@ -735,6 +968,7 @@ export default function App() {
         onSelectFolder={setSelectedFolder}
         onOpenCompose={() => {
           setComposeInitialReply(null);
+          setComposeBodyPrefill(null);
           setIsComposeOpen(true);
         }}
         onTriggerPanicLock={() => setIsPanicLocked(true)}
@@ -744,33 +978,25 @@ export default function App() {
         onOpenCalendar={() => setIsCalendarOpen(true)}
         onOpenWatchdog={() => setIsWatchdogOpen(true)}
         onOpenMcp={() => setIsMcpOpen(true)}
+        onOpenAliases={() => setIsAliasesOpen(true)}
+        onOpenSnippets={() => setIsSnippetsOpen(true)}
+        onOpenShortcuts={() => setIsShortcutsOpen(true)}
+        onExportMbox={() => handleExportMbox()}
       />
 
-      <LegalPrintModal
-        isOpen={!!legalPrintEmail}
-        onClose={() => setLegalPrintEmail(null)}
-        email={legalPrintEmail}
-      />
+      <LegalPrintModal isOpen={!!legalPrintEmail} onClose={() => setLegalPrintEmail(null)} email={legalPrintEmail} />
 
       <ContactCardModal
         isOpen={!!activeContactModal}
         contact={activeContactModal}
         onClose={() => setActiveContactModal(null)}
-        onToggleVip={(cId) => {
-          setContacts((prev) =>
-            prev.map((c) => (c.id === cId ? { ...c, vip: !c.vip } : c))
-          );
-        }}
+        onToggleVip={(cId) => setContacts((prev) => prev.map((c) => (c.id === cId ? { ...c, vip: !c.vip } : c)))}
         onSaveNotes={(cId, notes) => {
-          setContacts((prev) =>
-            prev.map((c) => (c.id === cId ? { ...c, notes } : c))
-          );
+          setContacts((prev) => prev.map((c) => (c.id === cId ? { ...c, notes } : c)));
           showStatusToast('Contact dossier updated.');
         }}
         emailsWithContact={emails.filter(
-          (m) =>
-            activeContactModal &&
-            m.from.email.toLowerCase() === activeContactModal.email.toLowerCase()
+          (m) => activeContactModal && m.from.email.toLowerCase() === activeContactModal.email.toLowerCase()
         )}
         onOpenEmail={(m) => {
           setActiveView('folder');
@@ -779,42 +1005,54 @@ export default function App() {
         }}
       />
 
-      {/* Donor Modals */}
       <SieveRulesModal
         isOpen={isSieveOpen}
         onClose={() => setIsSieveOpen(false)}
         rules={sieveRules}
         onUpdateRules={setSieveRules}
         onRunBatchSieve={handleRunBatchSieve}
+        privacyMode={privacyMode}
       />
 
-      <P2pSyncModal
-        isOpen={isP2pSyncOpen}
-        onClose={() => setIsP2pSyncOpen(false)}
+      <AliasShieldModal
+        isOpen={isAliasesOpen}
+        onClose={() => setIsAliasesOpen(false)}
+        accounts={accounts}
+        aliases={aliases}
+        onCreateAlias={(a) => {
+          setAliases((prev) => [
+            { ...a, id: `alias_${Date.now()}`, emailsReceived: 0, createdAt: new Date().toISOString() },
+            ...prev,
+          ]);
+          showStatusToast(`Generated masked alias: ${a.address}`);
+        }}
+        onToggleAlias={(id) =>
+          setAliases((prev) => prev.map((a) => (a.id === id ? { ...a, active: !a.active } : a)))
+        }
+        onDeleteAlias={(id) => setAliases((prev) => prev.filter((a) => a.id !== id))}
       />
 
-      <CalendarAgendaModal
-        isOpen={isCalendarOpen}
-        onClose={() => setIsCalendarOpen(false)}
+      <SnippetsAndSignaturesModal
+        isOpen={isSnippetsOpen}
+        onClose={() => setIsSnippetsOpen(false)}
+        accounts={accounts}
+        snippets={snippets}
+        signatures={signatures}
+        onUpdateSnippets={setSnippets}
+        onUpdateSignature={(accId, text) => setSignatures((prev) => ({ ...prev, [accId]: text }))}
       />
 
-      <WatchdogDiagnosticsModal
-        isOpen={isWatchdogOpen}
-        onClose={() => setIsWatchdogOpen(false)}
-      />
+      <KeyboardShortcutsModal isOpen={isShortcutsOpen} onClose={() => setIsShortcutsOpen(false)} />
+      <P2pSyncModal isOpen={isP2pSyncOpen} onClose={() => setIsP2pSyncOpen(false)} />
+      <CalendarAgendaModal isOpen={isCalendarOpen} onClose={() => setIsCalendarOpen(false)} />
+      <WatchdogDiagnosticsModal isOpen={isWatchdogOpen} onClose={() => setIsWatchdogOpen(false)} />
+      <McpServerModal isOpen={isMcpOpen} onClose={() => setIsMcpOpen(false)} emails={emails} />
 
-      <McpServerModal
-        isOpen={isMcpOpen}
-        onClose={() => setIsMcpOpen(false)}
-        emails={emails}
-      />
-
-      {/* Panic Lock Screen Overlay */}
       <PanicLockOverlay
         isLocked={isPanicLocked}
         onUnlock={() => {
           setIsPanicLocked(false);
-          showStatusToast('Master session restored. SQLCipher decrypted.');
+          showStatusToast('Master session restored.');
         }}
       />
     </div>

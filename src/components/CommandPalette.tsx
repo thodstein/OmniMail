@@ -1,23 +1,28 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  Command, 
-  Search, 
-  Plus, 
-  Inbox, 
-  UserCheck, 
-  Sparkles, 
-  HardDrive, 
-  Paperclip, 
-  Lock, 
-  ShieldCheck, 
-  Users,
+import {
+  Search,
+  Plus,
+  Inbox,
+  UserCheck,
+  Sparkles,
+  HardDrive,
+  Paperclip,
+  Lock,
+  ShieldCheck,
   X,
   Globe,
   Bot,
   Filter,
   Network,
   Calendar,
-  Cpu
+  Cpu,
+  Kanban,
+  BarChart3,
+  Clock,
+  Shield,
+  FileText,
+  Keyboard,
+  Download,
 } from 'lucide-react';
 import { EmailFolder } from '../types/mail';
 import { ActiveView } from './Sidebar';
@@ -35,6 +40,10 @@ interface CommandPaletteProps {
   onOpenCalendar?: () => void;
   onOpenWatchdog?: () => void;
   onOpenMcp?: () => void;
+  onOpenAliases?: () => void;
+  onOpenSnippets?: () => void;
+  onOpenShortcuts?: () => void;
+  onExportMbox?: () => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -49,11 +58,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenP2pSync,
   onOpenCalendar,
   onOpenWatchdog,
-  onOpenMcp
+  onOpenMcp,
+  onOpenAliases,
+  onOpenSnippets,
+  onOpenShortcuts,
+  onExportMbox,
 }) => {
   const [search, setSearch] = useState('');
 
-  // Handle Escape key
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isOpen) {
@@ -67,139 +79,33 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   if (!isOpen) return null;
 
   const actions = [
-    {
-      id: 'compose',
-      label: 'New Message (Compose)',
-      icon: <Plus className="w-4 h-4 text-indigo-400" />,
-      run: () => {
-        onClose();
-        onOpenCompose();
-      }
-    },
-    {
-      id: 'inbox',
-      label: 'Go to Unified Inbox',
-      icon: <Inbox className="w-4 h-4 text-slate-300" />,
-      run: () => {
-        onClose();
-        onSelectView('folder');
-        onSelectFolder('inbox');
-      }
-    },
-    {
-      id: 'screener',
-      label: 'Open The Screener (Gatekeeper)',
-      icon: <UserCheck className="w-4 h-4 text-emerald-400" />,
-      run: () => {
-        onClose();
-        onSelectView('screener');
-      }
-    },
-    {
-      id: 'ask_rag',
-      label: 'Ask Your Mail (Hybrid RAG AI)',
-      icon: <Sparkles className="w-4 h-4 text-amber-400" />,
-      run: () => {
-        onClose();
-        onSelectView('ask_rag');
-      }
-    },
-    {
-      id: 'storage',
-      label: 'Storage Space Analyzer & Newsletters',
-      icon: <HardDrive className="w-4 h-4 text-sky-400" />,
-      run: () => {
-        onClose();
-        onSelectView('storage_analyzer');
-      }
-    },
-    {
-      id: 'attachments',
-      label: 'View Attachment Vault',
-      icon: <Paperclip className="w-4 h-4 text-slate-400" />,
-      run: () => {
-        onClose();
-        onSelectView('attachments');
-      }
-    },
-    {
-      id: 'security',
-      label: 'Open Security & PGP Keyring',
-      icon: <ShieldCheck className="w-4 h-4 text-indigo-400" />,
-      run: () => {
-        onClose();
-        onOpenSecurity();
-      }
-    },
-    {
-      id: 'web_sandbox',
-      label: 'Native Web-Gmail Sandbox (Isolated WebView2)',
-      icon: <Globe className="w-4 h-4 text-red-400" />,
-      run: () => {
-        onClose();
-        onSelectView('web_sandbox');
-      }
-    },
-    {
-      id: 'mcp_server',
-      label: 'OmniHarness / Model Context Protocol (MCP) Server',
-      icon: <Bot className="w-4 h-4 text-indigo-400" />,
-      run: () => {
-        onClose();
-        if (onOpenMcp) onOpenMcp();
-      }
-    },
-    {
-      id: 'sieve_rules',
-      label: 'Sieve Rules Engine (RFC 5228)',
-      icon: <Filter className="w-4 h-4 text-indigo-400" />,
-      run: () => {
-        onClose();
-        if (onOpenSieve) onOpenSieve();
-      }
-    },
-    {
-      id: 'p2p_sync',
-      label: 'P2P Mesh Sync Hub (iroh / chatmail)',
-      icon: <Network className="w-4 h-4 text-emerald-400" />,
-      run: () => {
-        onClose();
-        if (onOpenP2pSync) onOpenP2pSync();
-      }
-    },
-    {
-      id: 'calendar_agenda',
-      label: 'Personal Calendar Agenda (.ics PIM)',
-      icon: <Calendar className="w-4 h-4 text-sky-400" />,
-      run: () => {
-        onClose();
-        if (onOpenCalendar) onOpenCalendar();
-      }
-    },
-    {
-      id: 'watchdog_dr',
-      label: 'Crash-Loop Watchdog & Disaster Recovery (.prev)',
-      icon: <Cpu className="w-4 h-4 text-amber-400" />,
-      run: () => {
-        onClose();
-        if (onOpenWatchdog) onOpenWatchdog();
-      }
-    },
-    {
-      id: 'panic_lock',
-      label: 'PANIC LOCK (Immediate Memory Zeroize)',
-      icon: <Lock className="w-4 h-4 text-red-400" />,
-      run: () => {
-        onClose();
-        onTriggerPanicLock();
-      }
-    }
+    { id: 'compose', label: 'New Message (Compose)', icon: <Plus className="w-4 h-4 text-indigo-400" />, run: () => { onClose(); onOpenCompose(); } },
+    { id: 'inbox', label: 'Go to Inbox', icon: <Inbox className="w-4 h-4 text-slate-300" />, run: () => { onClose(); onSelectView('folder'); onSelectFolder('inbox'); } },
+    { id: 'tasks', label: 'Open Kanban Task Board', icon: <Kanban className="w-4 h-4 text-indigo-400" />, run: () => { onClose(); onSelectView('tasks'); } },
+    { id: 'follow_ups', label: 'Follow-Ups & Scheduled Outbox', icon: <Clock className="w-4 h-4 text-amber-400" />, run: () => { onClose(); onSelectView('follow_ups'); } },
+    { id: 'analytics', label: 'Inbox Health & Analytics Dashboard', icon: <BarChart3 className="w-4 h-4 text-sky-400" />, run: () => { onClose(); onSelectView('analytics'); } },
+    { id: 'screener', label: 'Open Contact Screener (w/ AI Cold Detect)', icon: <UserCheck className="w-4 h-4 text-emerald-400" />, run: () => { onClose(); onSelectView('screener'); } },
+    { id: 'ask_rag', label: 'Ask Your Mail (Gemini RAG AI)', icon: <Sparkles className="w-4 h-4 text-amber-400" />, run: () => { onClose(); onSelectView('ask_rag'); } },
+    { id: 'aliases', label: 'Alias Shield (SimpleLogin / Addy.io)', icon: <Shield className="w-4 h-4 text-emerald-400" />, run: () => { onClose(); onOpenAliases?.(); } },
+    { id: 'snippets', label: 'Quick Snippets & Account Signatures', icon: <FileText className="w-4 h-4 text-amber-400" />, run: () => { onClose(); onOpenSnippets?.(); } },
+    { id: 'sieve_rules', label: 'Sieve & AI Plain-English Rules (RFC 5228)', icon: <Filter className="w-4 h-4 text-indigo-400" />, run: () => { onClose(); onOpenSieve?.(); } },
+    { id: 'storage', label: 'Storage Space Analyzer & Newsletters', icon: <HardDrive className="w-4 h-4 text-sky-400" />, run: () => { onClose(); onSelectView('storage_analyzer'); } },
+    { id: 'attachments', label: 'View Attachment Vault', icon: <Paperclip className="w-4 h-4 text-slate-400" />, run: () => { onClose(); onSelectView('attachments'); } },
+    { id: 'security', label: 'Open Security & PGP Keyring', icon: <ShieldCheck className="w-4 h-4 text-indigo-400" />, run: () => { onClose(); onOpenSecurity(); } },
+    { id: 'web_sandbox', label: 'Native Web-Gmail Sandbox', icon: <Globe className="w-4 h-4 text-red-400" />, run: () => { onClose(); onSelectView('web_sandbox'); } },
+    { id: 'mcp_server', label: 'OmniHarness MCP Server', icon: <Bot className="w-4 h-4 text-indigo-400" />, run: () => { onClose(); onOpenMcp?.(); } },
+    { id: 'p2p_sync', label: 'P2P Mesh Sync Hub (iroh)', icon: <Network className="w-4 h-4 text-emerald-400" />, run: () => { onClose(); onOpenP2pSync?.(); } },
+    { id: 'calendar_agenda', label: 'Personal Calendar Agenda (.ics PIM)', icon: <Calendar className="w-4 h-4 text-sky-400" />, run: () => { onClose(); onOpenCalendar?.(); } },
+    { id: 'watchdog_dr', label: 'Crash-Loop Watchdog & Disaster Recovery', icon: <Cpu className="w-4 h-4 text-amber-400" />, run: () => { onClose(); onOpenWatchdog?.(); } },
+    { id: 'export_mbox', label: 'Export Full Mailbox (.mbox)', icon: <Download className="w-4 h-4 text-emerald-400" />, run: () => { onClose(); onExportMbox?.(); } },
+    { id: 'shortcuts', label: 'Keyboard Shortcuts & Search Operators (?)', icon: <Keyboard className="w-4 h-4 text-slate-300" />, run: () => { onClose(); onOpenShortcuts?.(); } },
+    { id: 'panic_lock', label: 'PANIC LOCK (Immediate Memory Zeroize)', icon: <Lock className="w-4 h-4 text-red-400" />, run: () => { onClose(); onTriggerPanicLock(); } },
   ];
 
   const filtered = actions.filter((a) => a.label.toLowerCase().includes(search.toLowerCase()));
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center pt-24 p-4 bg-black/75 backdrop-blur-sm select-none">
+    <div className="fixed inset-0 z-50 flex items-start justify-center pt-20 p-4 bg-black/75 backdrop-blur-sm select-none">
       <div className="w-full max-w-lg bg-slate-900 border border-slate-700 rounded-xl shadow-2xl overflow-hidden flex flex-col text-slate-200">
         <div className="p-3 border-b border-slate-800 flex items-center gap-2">
           <Search className="w-4 h-4 text-slate-500" />
@@ -216,11 +122,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           </button>
         </div>
 
-        <div className="p-2 divide-y divide-slate-800/40 max-h-72 overflow-y-auto">
+        <div className="p-2 divide-y divide-slate-800/40 max-h-80 overflow-y-auto">
           {filtered.length === 0 ? (
-            <div className="p-4 text-center text-xs text-slate-500">
-              No matching commands found.
-            </div>
+            <div className="p-4 text-center text-xs text-slate-500">No matching commands found.</div>
           ) : (
             filtered.map((action) => (
               <button

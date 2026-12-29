@@ -144,3 +144,68 @@ export interface PgpKey {
   isDefault: boolean;
   publicKeyArmored: string;
 }
+
+export interface CustomLabel {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export interface MailTask {
+  id: string;
+  title: string;
+  sourceEmailId?: string;
+  sourceSubject?: string;
+  owner?: string;
+  deadline?: string;
+  priority: 'high' | 'medium' | 'low';
+  status: 'todo' | 'in_progress' | 'done';
+  createdAt: string;
+}
+
+export interface PrivacyAlias {
+  id: string;
+  address: string;
+  label: string;
+  provider: 'suffix' | 'SimpleLogin' | 'Addy.io' | 'ForwardEmail';
+  targetAccountId: string;
+  active: boolean;
+  emailsReceived: number;
+  createdAt: string;
+}
+
+export interface QuickSnippet {
+  id: string;
+  name: string;
+  shortcut: string;
+  subject?: string;
+  body: string;
+  category: 'business' | 'personal' | 'support' | 'security';
+}
+
+export interface SmartSplit {
+  id: string;
+  name: string;
+  query: string;
+  color: string;
+}
+
+export interface FollowUpItem {
+  id: string;
+  emailId: string;
+  subject: string;
+  recipient: string;
+  dueDate: string;
+  resolved: boolean;
+}
+
+export interface ScheduledEmailItem {
+  id: string;
+  accountId: string;
+  to: string[];
+  subject: string;
+  bodyHtml: string;
+  sendAt: string;
+  status: 'scheduled' | 'sent' | 'cancelled';
+}
+

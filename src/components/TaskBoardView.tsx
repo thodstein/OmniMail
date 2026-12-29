@@ -1,0 +1,205 @@
+import React, { useState } from 'react';
+import { Kanban, Plus, Trash2, ArrowRight, ArrowLeft, Mail, CheckCircle2, Clock } from 'lucide-react';
+import { MailTask } from '../types/mail';
+
+interface TaskBoardViewProps {
+  tasks: MailTask[];
+  onAddTask: (task: Omit<MailTask, 'id' | 'createdAt'>) => void;
+  onUpdateStatus: (taskId: string, status: MailTask['status']) => void;
+  onDeleteTask: (taskId: string) => void;
+  onOpenEmail?: (emailId: string) => void;
+}
+
+const COLUMNS: Array<{ id: MailTask['status']; title: string; accent: string }> = [
+  { id: 'todo', title: 'To Do', accent: 'border-amber-500/40' },
+  { id: 'in_progress', title: 'In Progress', accent: 'border-indigo-500/40' },
+  { id: 'done', title: 'Done', accent: 'border-emerald-500/40' },
+];
+
+export const TaskBoardView: React.FC<TaskBoardViewProps> = ({
+  tasks,
+  onAddTask,
+  onUpdateStatus,
+  onDeleteTask,
+  onOpenEmail,
+}) => {
+  const [title, setTitle] = useState('');
+  const [deadline, setDeadline] = useState('');
+  const [priority, setPriority] = useState<MailTask['priority']>('medium');
+
+  const handleCreate = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+    onAddTask({
+      title: title.trim(),
+      deadline: deadline.trim() || undefined,
+      priority,
+      status: 'todo',
+    });
+    setTitle('');
+    setDeadline('');
+  };
+
+  return (
+    <div className="flex-1 flex flex-col bg-slate-950 overflow-hidden select-none">
+      {/* Header */}
+      <div className="px-6 py-4 border-b border-slate-800 bg-slate-900/50 flex items-center justify-between gap-4 flex-wrap">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
+            <Kanban className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="text-base font-bold text-slate-100">Email Action Board (Kanban)</h2>
+            <p className="text-xs text-slate-400">
+              Track follow-ups and tasks extracted from emails via AI Action Items or added manually.
+            </p>
+          </div>
+        </div>
+        <div className="text-xs font-mono text-slate-400">
+          {tasks.filter((t) => t.status !== 'done').length} open · {tasks.filter((t) => t.status === 'done').length} completed
+        </div>
+      </div>
+
+      {/* Quick add bar */}
+      <form onSubmit={handleCreate} className="px-6 py-3 border-b border-slate-800/70 bg-slate-950 flex items-center gap-2 flex-wrap">
+        <input
+          type="text"
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="Add a new action item..."
+          className="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500"
+        />
+        <input
+          type="text"
+          value={deadline}
+          onChange={(e) => setDeadline(e.target.value)}
+          placeholder="Due date (optional)"
+          className="w-40 bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500"
+        />
+        <select
+          value={priority}
+          onChange={(e) => setPriority(e.target.value as MailTask['priority'])}
+          className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 outline-none"
+        >
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+        </select>
+        <button
+          type="submit"
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>Add Task</span>
+        </button>
+      </form>
+
+      {/* Columns */}
+      <div className="flex-1 overflow-y-auto p-6">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 min-h-full">
+          {COLUMNS.map((col) => {
+            const colTasks = tasks.filter((t) => t.status === col.id);
+            return (
+              <div
+                key={col.id}
+                className={`rounded-xl border ${col.accent} bg-slate-900/50 p-3 flex flex-col gap-3`}
+              >
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-xs font-bold uppercase tracking-wider text-slate-200">{col.title}</span>
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">
+                    {colTasks.length}
+                  </span>
+                </div>
+
+                {colTasks.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-lg">
+                    No tasks here
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {colTasks.map((task) => (
+                      <div
+                        key={task.id}
+                        className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2 select-text"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className={`text-xs font-medium leading-snug ${task.status === 'done' ? 'line-through text-slate-500' : 'text-slate-100'}`}>
+                            {task.title}
+                          </span>
+                          <button
+                            onClick={() => onDeleteTask(task.id)}
+                            className="p-0.5 text-slate-600 hover:text-red-400 shrink-0"
+                            title="Delete task"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2 flex-wrap text-[10px]">
+                          <span className={`uppercase font-semibold px-1.5 py-0.5 rounded ${
+                            task.priority === 'high'
+                              ? 'bg-red-500/15 text-red-300'
+                              : task.priority === 'medium'
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'bg-emerald-500/15 text-emerald-300'
+                          }`}>
+                            {task.priority}
+                          </span>
+                          {task.deadline && (
+                            <span className="flex items-center gap-1 text-slate-400">
+                              <Clock className="w-3 h-3" />
+                              {task.deadline}
+                            </span>
+                          )}
+                          {task.owner && (
+                            <span className="text-slate-400">{task.owner}</span>
+                          )}
+                        </div>
+
+                        {task.sourceEmailId && onOpenEmail && (
+                          <button
+                            onClick={() => onOpenEmail(task.sourceEmailId!)}
+                            className="flex items-center gap-1 text-[10px] text-indigo-400 hover:text-indigo-300 truncate max-w-full"
+                          >
+                            <Mail className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{task.sourceSubject || 'Open source email'}</span>
+                          </button>
+                        )}
+
+                        <div className="pt-1 border-t border-slate-800/80 flex items-center justify-between gap-1">
+                          {col.id !== 'todo' ? (
+                            <button
+                              onClick={() => onUpdateStatus(task.id, col.id === 'done' ? 'in_progress' : 'todo')}
+                              className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-300"
+                            >
+                              <ArrowLeft className="w-3 h-3" />
+                              <span>Back</span>
+                            </button>
+                          ) : <span />}
+
+                          {col.id !== 'done' ? (
+                            <button
+                              onClick={() => onUpdateStatus(task.id, col.id === 'todo' ? 'in_progress' : 'done')}
+                              className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300"
+                            >
+                              {col.id === 'in_progress' ? <CheckCircle2 className="w-3 h-3" /> : <ArrowRight className="w-3 h-3" />}
+                              <span>{col.id === 'todo' ? 'Start' : 'Done'}</span>
+                            </button>
+                          ) : (
+                            <span className="text-[10px] text-emerald-400 flex items-center gap-1">
+                              <CheckCircle2 className="w-3 h-3" /> Completed
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};

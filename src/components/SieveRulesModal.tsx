@@ -1,7 +1,19 @@
 import React, { useState } from 'react';
-import { X, Filter, Plus, Trash2, CheckCircle2, Play, SlidersHorizontal, ToggleLeft, ToggleRight } from 'lucide-react';
+import {
+  X,
+  Filter,
+  Plus,
+  Trash2,
+  Play,
+  ToggleLeft,
+  ToggleRight,
+  Sparkles,
+  Loader2,
+  AlertTriangle,
+  Code,
+} from 'lucide-react';
 import { SieveRule, SieveField, SieveOperator, SieveActionType } from '../logic/sieveRules';
-import { EmailMessage } from '../types/mail';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 
 interface SieveRulesModalProps {
   isOpen: boolean;
@@ -9,6 +21,18 @@ interface SieveRulesModalProps {
   rules: SieveRule[];
   onUpdateRules: (rules: SieveRule[]) => void;
   onRunBatchSieve: () => void;
+  privacyMode: PrivacyGateMode;
+}
+
+interface AiCompiledRule {
+  name: string;
+  description: string;
+  conditionField: string;
+  conditionOperator: string;
+  conditionValue: string;
+  actionType: string;
+  actionValue: string;
+  sieveScript: string;
 }
 
 export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
@@ -16,7 +40,8 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
   onClose,
   rules,
   onUpdateRules,
-  onRunBatchSieve
+  onRunBatchSieve,
+  privacyMode,
 }) => {
   const [newRuleName, setNewRuleName] = useState('');
   const [newField, setNewField] = useState<SieveField>('from');
@@ -24,13 +49,18 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
   const [newValue, setNewValue] = useState('');
   const [newActionType, setNewActionType] = useState<SieveActionType>('setCategory');
   const [newActionTarget, setNewActionTarget] = useState('alerts');
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // AI Plain-English Rule Compiler (Inbox Zero donor — AI Feature #6)
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiCompiled, setAiCompiled] = useState<AiCompiledRule | null>(null);
 
   if (!isOpen) return null;
 
   const handleToggleRule = (id: string) => {
-    onUpdateRules(
-      rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r))
-    );
+    onUpdateRules(rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)));
   };
 
   const handleDeleteRule = (id: string) => {
@@ -39,9 +69,10 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
 
   const handleAddRule = () => {
     if (!newRuleName.trim() || !newValue.trim()) {
-      alert('Please fill in rule name and matching condition value.');
+      setFormError('Please fill in both the rule name and the matching condition value.');
       return;
     }
+    setFormError(null);
 
     const newRule: SieveRule = {
       id: `sieve_${Date.now()}`,
@@ -52,13 +83,74 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
       value: newValue.trim(),
       action: {
         type: newActionType,
-        target: newActionTarget
-      }
+        target: newActionTarget,
+      },
     };
 
     onUpdateRules([...rules, newRule]);
     setNewRuleName('');
     setNewValue('');
+  };
+
+  const mapAiActionType = (raw: string): SieveActionType => {
+    if (raw === 'move_to_folder') return 'moveToFolder';
+    if (raw === 'mark_read') return 'markRead';
+    if (raw === 'add_star') return 'addStar';
+    if (raw === 'set_category') return 'setCategory';
+    return 'setCategory';
+  };
+
+  const mapAiField = (raw: string): SieveField => {
+    if (raw === 'from' || raw === 'subject' || raw === 'body') return raw;
+    return 'subject';
+  };
+
+  const mapAiOperator = (raw: string): SieveOperator => {
+    if (raw === 'contains' || raw === 'equals' || raw === 'regex') return raw;
+    return 'contains';
+  };
+
+  const handleCompileAiRule = async () => {
+    if (!aiPrompt.trim()) return;
+    setAiLoading(true);
+    setAiError(null);
+    setAiCompiled(null);
+
+    try {
+      const res = await runAiTask<AiCompiledRule>(
+        'plain_english_rule',
+        { instruction: aiPrompt.trim() },
+        privacyMode
+      );
+      if (res.data) {
+        setAiCompiled(res.data);
+      } else {
+        setAiError('Model did not return structured rule JSON.');
+      }
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : 'Failed to compile rule.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleInstallCompiledRule = () => {
+    if (!aiCompiled) return;
+    const rule: SieveRule = {
+      id: `sieve_ai_${Date.now()}`,
+      name: aiCompiled.name,
+      enabled: true,
+      field: mapAiField(aiCompiled.conditionField),
+      operator: mapAiOperator(aiCompiled.conditionOperator),
+      value: aiCompiled.conditionValue,
+      action: {
+        type: mapAiActionType(aiCompiled.actionType),
+        target: aiCompiled.actionValue,
+      },
+    };
+    onUpdateRules([...rules, rule]);
+    setAiCompiled(null);
+    setAiPrompt('');
   };
 
   return (
@@ -69,7 +161,7 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
           <div className="flex items-center gap-2">
             <Filter className="w-4 h-4 text-indigo-400" />
             <span className="font-semibold text-sm text-slate-100">
-              Sieve RFC 5228 Rule Engine (Claws Mail & FairEmail Donor)
+              Sieve RFC 5228 & AI Auto-Rules
             </span>
           </div>
 
@@ -82,10 +174,7 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
               <Play className="w-3.5 h-3.5 fill-current" />
               <span>Run Rules on Mailbox</span>
             </button>
-            <button
-              onClick={onClose}
-              className="p-1 rounded text-slate-400 hover:text-slate-100"
-            >
+            <button onClick={onClose} className="p-1 rounded text-slate-400 hover:text-slate-100">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -93,9 +182,64 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
 
         {/* Content Body */}
         <div className="p-5 flex-1 overflow-y-auto space-y-4 text-xs select-text">
-          <p className="text-slate-400">
-            Declarative server- and client-side filtering engine conforming to RFC 5228. Automated classification, tagging, and folder routing.
-          </p>
+          {/* AI Plain-English Rule Compiler */}
+          <div className="p-4 rounded-xl bg-indigo-950/30 border border-indigo-500/30 space-y-2.5">
+            <div className="flex items-center gap-2 font-semibold text-indigo-200">
+              <Sparkles className="w-4 h-4 text-indigo-400" />
+              <span>AI Plain-English Rule Builder (Inbox Zero Style)</span>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Describe a rule in Russian or English (e.g. &ldquo;Move all GitHub notifications to Alerts and mark them read&rdquo;). Gemini compiles it into an executable Sieve filter.
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={aiPrompt}
+                onChange={(e) => setAiPrompt(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleCompileAiRule()}
+                placeholder="Describe automation rule in plain language..."
+                className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500"
+              />
+              <button
+                onClick={handleCompileAiRule}
+                disabled={aiLoading || !aiPrompt.trim()}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold shrink-0"
+              >
+                {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                <span>Compile Rule</span>
+              </button>
+            </div>
+
+            {aiError && (
+              <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-200 flex items-start gap-2 text-[11px]">
+                <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                <span>{aiError}</span>
+              </div>
+            )}
+
+            {aiCompiled && (
+              <div className="p-3 rounded-lg bg-slate-950 border border-indigo-500/40 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-slate-100">{aiCompiled.name}</div>
+                    <div className="text-[11px] text-slate-400">{aiCompiled.description}</div>
+                  </div>
+                  <button
+                    onClick={handleInstallCompiledRule}
+                    className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] shrink-0"
+                  >
+                    Install Rule
+                  </button>
+                </div>
+                <div className="font-mono text-[10px] text-indigo-300 bg-slate-900 rounded p-2 border border-slate-800 whitespace-pre-wrap">
+                  <div className="flex items-center gap-1 text-slate-500 mb-1">
+                    <Code className="w-3 h-3" /> RFC 5228 Sieve Output
+                  </div>
+                  {aiCompiled.sieveScript}
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Active Rules List */}
           <div className="space-y-2">
@@ -104,20 +248,21 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
               <div
                 key={rule.id}
                 className={`p-3 rounded-lg border transition-colors flex items-center justify-between gap-3 ${
-                  rule.enabled 
-                    ? 'bg-slate-950 border-slate-800' 
+                  rule.enabled
+                    ? 'bg-slate-950 border-slate-800'
                     : 'bg-slate-950/40 border-slate-800/40 opacity-60'
                 }`}
               >
                 <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-semibold text-slate-200 truncate">{rule.name}</span>
-                    <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-900 text-slate-400 border border-slate-700">
-                      IF {rule.field} {rule.operator} "{rule.value}"
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-700">
+                      IF {rule.field} {rule.operator} &ldquo;{rule.value}&rdquo;
                     </span>
                   </div>
                   <div className="text-[11px] font-mono text-indigo-400">
-                    THEN {rule.action.type.toUpperCase()}{rule.action.target ? ` -> ${rule.action.target}` : ''}
+                    THEN {rule.action.type.toUpperCase()}
+                    {rule.action.target ? ` -> ${rule.action.target}` : ''}
                   </div>
                 </div>
 
@@ -147,7 +292,12 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
 
           {/* Add Rule Form */}
           <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3 pt-4">
-            <h4 className="font-semibold text-slate-200">Create New Sieve Rule</h4>
+            <h4 className="font-semibold text-slate-200">Create Manual Sieve Rule</h4>
+            {formError && (
+              <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px]">
+                {formError}
+              </div>
+            )}
 
             <input
               type="text"
@@ -157,7 +307,7 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
               className="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-200 outline-none"
             />
 
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <div>
                 <span className="text-slate-400 block mb-1">Condition Field:</span>
                 <select
@@ -197,7 +347,7 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
               <div>
                 <span className="text-slate-400 block mb-1">Action:</span>
                 <select

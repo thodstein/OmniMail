@@ -1,16 +1,21 @@
 import React from 'react';
-import { 
-  Star, 
-  Paperclip, 
-  ShieldCheck, 
-  ShieldAlert, 
-  KeyRound, 
-  CheckCheck,
-  Filter,
+import {
+  Star,
+  Paperclip,
+  ShieldCheck,
+  ShieldAlert,
+  KeyRound,
   Eye,
-  EyeOff
+  EyeOff,
+  CheckSquare,
+  Square,
+  Archive,
+  Trash2,
+  MailOpen,
+  Mail,
+  Download,
 } from 'lucide-react';
-import { EmailMessage, EmailCategory, Account } from '../types/mail';
+import { EmailMessage, EmailCategory, Account, CustomLabel } from '../types/mail';
 
 interface EmailListProps {
   emails: EmailMessage[];
@@ -21,10 +26,18 @@ interface EmailListProps {
   onToggleStar: (e: React.MouseEvent, emailId: string) => void;
   onToggleRead: (e: React.MouseEvent, emailId: string) => void;
   accounts: Account[];
+  labels: CustomLabel[];
+  emailLabels: Record<string, string[]>;
+  aiPriorityScores: Record<string, number>;
   filterOnlyUnread: boolean;
   onToggleOnlyUnread: () => void;
   filterOnlyStarred: boolean;
   onToggleOnlyStarred: () => void;
+  // Bulk Sweep Props
+  selectedIds: string[];
+  onToggleSelectId: (id: string) => void;
+  onToggleSelectAll: () => void;
+  onBulkAction: (action: 'read' | 'unread' | 'star' | 'archive' | 'delete' | 'export_mbox') => void;
 }
 
 export const EmailList: React.FC<EmailListProps> = ({
@@ -34,24 +47,30 @@ export const EmailList: React.FC<EmailListProps> = ({
   selectedCategory,
   onSelectCategory,
   onToggleStar,
-  onToggleRead,
   accounts,
+  labels,
+  emailLabels,
+  aiPriorityScores,
   filterOnlyUnread,
   onToggleOnlyUnread,
   filterOnlyStarred,
-  onToggleOnlyStarred
+  onToggleOnlyStarred,
+  selectedIds,
+  onToggleSelectId,
+  onToggleSelectAll,
+  onBulkAction,
 }) => {
   const categories: Array<{ id: EmailCategory; label: string }> = [
     { id: 'all', label: 'All' },
     { id: 'primary', label: 'Primary' },
-    { id: 'transactions', label: 'Finance & Travel' },
-    { id: 'alerts', label: 'Security & 2FA' },
-    { id: 'newsletters', label: 'Newsletters' },
-    { id: 'personal', label: 'Personal' }
+    { id: 'transactions', label: 'Finance' },
+    { id: 'alerts', label: 'Security' },
+    { id: 'newsletters', label: 'News' },
+    { id: 'personal', label: 'Personal' },
   ];
 
   const getAccountColor = (accountId: string) => {
-    const acc = accounts.find(a => a.id === accountId);
+    const acc = accounts.find((a) => a.id === accountId);
     return acc ? acc.color : '#6366F1';
   };
 
@@ -68,9 +87,11 @@ export const EmailList: React.FC<EmailListProps> = ({
     }
   };
 
+  const allChecked = emails.length > 0 && emails.every((m) => selectedIds.includes(m.id));
+
   return (
-    <div className="w-80 md:w-96 border-r border-slate-800 bg-slate-950 flex flex-col shrink-0 select-none">
-      {/* Category Tabs */}
+    <div className="w-full md:w-80 lg:w-96 border-r border-slate-800 bg-slate-950 flex flex-col shrink-0 select-none">
+      {/* Category Tabs & Quick Filter */}
       <div className="border-b border-slate-800/80 bg-slate-900/40 p-2 space-y-2">
         <div className="flex items-center gap-1 overflow-x-auto pb-1 text-xs no-scrollbar">
           {categories.map((cat) => (
@@ -88,9 +109,20 @@ export const EmailList: React.FC<EmailListProps> = ({
           ))}
         </div>
 
-        {/* Quick Filter Toggles */}
         <div className="flex items-center justify-between text-[11px] text-slate-400 px-1 pt-1 border-t border-slate-800/40">
           <div className="flex items-center gap-2">
+            <button
+              onClick={onToggleSelectAll}
+              className="text-slate-400 hover:text-slate-100"
+              title={allChecked ? 'Clear selection' : 'Select all visible'}
+            >
+              {allChecked ? (
+                <CheckSquare className="w-3.5 h-3.5 text-indigo-400" />
+              ) : (
+                <Square className="w-3.5 h-3.5" />
+              )}
+            </button>
+
             <button
               onClick={onToggleOnlyUnread}
               className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-colors ${
@@ -113,9 +145,60 @@ export const EmailList: React.FC<EmailListProps> = ({
           </div>
 
           <span className="font-mono text-[10px] text-slate-500">
-            {emails.length} message{emails.length === 1 ? '' : 's'}
+            {emails.length} msg{emails.length === 1 ? '' : 's'}
           </span>
         </div>
+
+        {/* Bulk Action Sweep Toolbar */}
+        {selectedIds.length > 0 && (
+          <div className="flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg bg-indigo-950/70 border border-indigo-500/40 text-xs">
+            <span className="font-mono text-[11px] text-indigo-200">{selectedIds.length} selected</span>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => onBulkAction('read')}
+                className="p-1 rounded hover:bg-indigo-800/60 text-indigo-200"
+                title="Mark Read"
+              >
+                <MailOpen className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => onBulkAction('unread')}
+                className="p-1 rounded hover:bg-indigo-800/60 text-indigo-200"
+                title="Mark Unread"
+              >
+                <Mail className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => onBulkAction('star')}
+                className="p-1 rounded hover:bg-indigo-800/60 text-amber-300"
+                title="Star Selected"
+              >
+                <Star className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => onBulkAction('archive')}
+                className="p-1 rounded hover:bg-indigo-800/60 text-indigo-200"
+                title="Archive Selected"
+              >
+                <Archive className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => onBulkAction('export_mbox')}
+                className="p-1 rounded hover:bg-indigo-800/60 text-emerald-300"
+                title="Export Selected as .mbox"
+              >
+                <Download className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => onBulkAction('delete')}
+                className="p-1 rounded hover:bg-red-800/60 text-red-300"
+                title="Delete Selected"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Message List */}
@@ -123,32 +206,49 @@ export const EmailList: React.FC<EmailListProps> = ({
         {emails.length === 0 ? (
           <div className="p-8 text-center text-slate-500 text-xs">
             <p className="font-medium text-slate-400 mb-1">No messages match this filter</p>
-            <p>Try switching category or resetting unread/starred filters.</p>
+            <p>Try switching category, account mode, or clearing search operators.</p>
           </div>
         ) : (
           emails.map((msg) => {
             const isSelected = msg.id === selectedEmailId;
+            const isChecked = selectedIds.includes(msg.id);
             const accountColor = getAccountColor(msg.accountId);
+            const msgLabelIds = emailLabels[msg.id] || [];
+            const triageScore = aiPriorityScores[msg.id];
 
             return (
               <div
                 key={msg.id}
                 onClick={() => onSelectEmail(msg)}
                 className={`p-3 cursor-pointer transition-colors relative group ${
-                  isSelected 
-                    ? 'bg-indigo-950/40 border-l-2 border-indigo-500' 
-                    : msg.isRead 
-                      ? 'hover:bg-slate-900/60 opacity-85' 
-                      : 'bg-slate-900/30 hover:bg-slate-900/80 font-medium'
+                  isSelected
+                    ? 'bg-indigo-950/40 border-l-2 border-indigo-500'
+                    : isChecked
+                    ? 'bg-indigo-950/20'
+                    : msg.isRead
+                    ? 'hover:bg-slate-900/60 opacity-85'
+                    : 'bg-slate-900/30 hover:bg-slate-900/80 font-medium'
                 }`}
               >
-                {/* Header row: From, date, star */}
+                {/* Header row */}
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span 
-                      className="w-2 h-2 rounded-full shrink-0" 
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSelectId(msg.id);
+                      }}
+                      className="text-slate-500 hover:text-indigo-400 shrink-0"
+                    >
+                      {isChecked ? (
+                        <CheckSquare className="w-3.5 h-3.5 text-indigo-400" />
+                      ) : (
+                        <Square className="w-3.5 h-3.5 opacity-60 group-hover:opacity-100" />
+                      )}
+                    </button>
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
                       style={{ backgroundColor: accountColor }}
-                      title="Account Indicator"
                     />
                     <span className={`text-xs truncate ${!msg.isRead ? 'font-semibold text-slate-100' : 'text-slate-300'}`}>
                       {msg.from.name}
@@ -156,13 +256,10 @@ export const EmailList: React.FC<EmailListProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[11px] font-mono text-slate-500">
-                      {formatDate(msg.date)}
-                    </span>
+                    <span className="text-[11px] font-mono text-slate-500">{formatDate(msg.date)}</span>
                     <button
                       onClick={(e) => onToggleStar(e, msg.id)}
                       className="text-slate-500 hover:text-amber-400 transition-colors p-0.5"
-                      title={msg.isStarred ? 'Unstar' : 'Star'}
                     >
                       <Star className={`w-3.5 h-3.5 ${msg.isStarred ? 'text-amber-400 fill-amber-400' : ''}`} />
                     </button>
@@ -170,42 +267,66 @@ export const EmailList: React.FC<EmailListProps> = ({
                 </div>
 
                 {/* Subject */}
-                <div className={`text-xs truncate mb-1 ${!msg.isRead ? 'text-slate-100 font-semibold' : 'text-slate-300'}`}>
+                <div className={`text-xs truncate mb-1 pl-5 ${!msg.isRead ? 'text-slate-100 font-semibold' : 'text-slate-300'}`}>
                   {msg.subject}
                 </div>
 
-                {/* Preview Snippet */}
-                <div className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed">
+                {/* Preview */}
+                <div className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed pl-5">
                   {msg.previewSnippet}
                 </div>
 
-                {/* Badges / Micro-indicators */}
-                <div className="flex items-center gap-2 mt-2 pt-1">
-                  {/* PGP E2EE Badge */}
+                {/* Micro-badges & Custom Labels */}
+                <div className="flex items-center flex-wrap gap-1.5 mt-2 pt-1 pl-5">
+                  {triageScore !== undefined && (
+                    <span
+                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                        triageScore >= 75
+                          ? 'bg-red-950/70 text-red-300 border-red-700/50'
+                          : triageScore >= 40
+                          ? 'bg-amber-950/70 text-amber-300 border-amber-700/50'
+                          : 'bg-emerald-950/70 text-emerald-300 border-emerald-700/50'
+                      }`}
+                    >
+                      P:{triageScore}
+                    </span>
+                  )}
+
+                  {msgLabelIds.map((lid) => {
+                    const lbl = labels.find((l) => l.id === lid);
+                    if (!lbl) return null;
+                    return (
+                      <span
+                        key={lid}
+                        className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: lbl.color }} />
+                        {lbl.name}
+                      </span>
+                    );
+                  })}
+
                   {msg.securityRadar.isEncrypted && (
-                    <span className="flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.2 rounded bg-emerald-950/80 text-emerald-400 border border-emerald-800/40">
+                    <span className="flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-400 border border-emerald-800/40">
                       <ShieldCheck className="w-3 h-3" />
                       <span>E2EE</span>
                     </span>
                   )}
 
-                  {/* Phishing / Homoglyph Spoof Warning */}
                   {msg.securityRadar.hasHomoglyphSpoof && (
-                    <span className="flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.2 rounded bg-red-950/80 text-red-300 border border-red-700/50">
+                    <span className="flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-red-950/80 text-red-300 border border-red-700/50">
                       <ShieldAlert className="w-3 h-3 text-red-400" />
-                      <span>SPOOF RADAR</span>
+                      <span>SPOOF</span>
                     </span>
                   )}
 
-                  {/* 2FA Code Extracted Badge */}
                   {msg.extractedEntities?.otpCode && (
-                    <span className="flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.2 rounded bg-sky-950/80 text-sky-300 border border-sky-800/40">
+                    <span className="flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-950/80 text-sky-300 border border-sky-800/40">
                       <KeyRound className="w-3 h-3 text-sky-400" />
-                      <span>2FA: {msg.extractedEntities.otpCode.code}</span>
+                      <span>{msg.extractedEntities.otpCode.code}</span>
                     </span>
                   )}
 
-                  {/* Attachment indicator */}
                   {msg.attachments.length > 0 && (
                     <span className="flex items-center gap-0.5 text-[10px] font-mono text-slate-400 ml-auto">
                       <Paperclip className="w-3 h-3" />

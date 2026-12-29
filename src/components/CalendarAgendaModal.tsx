@@ -1,5 +1,6 @@
 import React from 'react';
-import { X, Calendar as CalendarIcon, Clock, MapPin, Download, CheckCircle2, Plus } from 'lucide-react';
+import { X, Calendar as CalendarIcon, Clock, MapPin, Download } from 'lucide-react';
+import { triggerTextDownload } from '../logic/emlExporter';
 
 interface CalendarAgendaModalProps {
   isOpen: boolean;
@@ -50,7 +51,23 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({ isOpen
 
           <div className="flex items-center gap-2">
             <button
-              onClick={() => alert('Exporting all parsed agenda items to master calendar.ics file.')}
+              onClick={() => {
+                const ics = [
+                  'BEGIN:VCALENDAR',
+                  'VERSION:2.0',
+                  'PRODID:-//OmniMail//Agenda//EN',
+                  ...events.flatMap((ev) => [
+                    'BEGIN:VEVENT',
+                    `UID:${ev.id}@omnimail.local`,
+                    `SUMMARY:${ev.title}`,
+                    `LOCATION:${ev.location}`,
+                    `DESCRIPTION:${ev.source}`,
+                    'END:VEVENT',
+                  ]),
+                  'END:VCALENDAR',
+                ].join('\r\n');
+                triggerTextDownload('omnimail_agenda.ics', ics, 'text/calendar;charset=utf-8');
+              }}
               className="flex items-center gap-1.5 px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors"
             >
               <Download className="w-3.5 h-3.5" />

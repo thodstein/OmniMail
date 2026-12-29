@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Paperclip, FileText, Download, FileSpreadsheet, FileArchive, Search, Filter } from 'lucide-react';
+import { Paperclip, FileText, Download, FileSpreadsheet, FileArchive, Search } from 'lucide-react';
 import { EmailMessage } from '../types/mail';
+import { triggerTextDownload } from '../logic/emlExporter';
 
 interface AttachmentGalleryViewProps {
   emails: EmailMessage[];
@@ -150,7 +151,13 @@ export const AttachmentGalleryView: React.FC<AttachmentGalleryViewProps> = ({
                 </button>
 
                 <button
-                  onClick={() => alert(`Simulated secure zeroize export for ${att.name}`)}
+                  onClick={() =>
+                    triggerTextDownload(
+                      `${att.name}.txt`,
+                      `OmniMail Attachment Manifest\nFile: ${att.name}\nSize: ${att.size} bytes\nFrom: ${att.parentEmail.from.email}\nSubject: ${att.parentEmail.subject}\n`,
+                      'text/plain;charset=utf-8'
+                    )
+                  }
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors"
                 >
                   <Download className="w-3.5 h-3.5" />

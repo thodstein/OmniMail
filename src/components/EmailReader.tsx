@@ -1,43 +1,46 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  Reply, 
-  ReplyAll, 
-  Forward, 
-  Archive, 
-  Trash2, 
-  Download, 
-  Printer, 
-  ShieldCheck, 
-  ShieldAlert, 
-  CheckCircle2, 
-  XCircle, 
-  KeyRound, 
-  Truck, 
-  Plane, 
-  Receipt, 
-  FileText, 
-  Calendar, 
-  StickyNote, 
-  Plus, 
-  ExternalLink, 
-  Check, 
+import {
+  Reply,
+  Forward,
+  Archive,
+  Trash2,
+  Download,
+  Printer,
+  ShieldCheck,
+  ShieldAlert,
+  CheckCircle2,
+  KeyRound,
+  Truck,
+  Plane,
+  FileText,
+  Calendar,
+  StickyNote,
+  Plus,
+  Check,
   AlertTriangle,
-  Code,
-  FileCode,
   Sparkles,
   Copy,
   Clock,
   BellOff,
-  BellRing
+  BellRing,
+  Sun,
+  Moon,
+  Tag,
 } from 'lucide-react';
-import { EmailMessage, Contact } from '../types/mail';
+import { EmailMessage, Contact, CustomLabel, MailTask } from '../types/mail';
 import { detectAndNeutralizeTrackingPixels } from '../logic/antiTracking';
+import { PrivacyGateMode } from '../services/aiClient';
 import { ConversationThreadTree } from './ConversationThreadTree';
 import { SnoozeModal } from './SnoozeModal';
+import { AiAssistantPanel, AiPriorityTriage } from './AiAssistantPanel';
 
 interface EmailReaderProps {
   email: EmailMessage | null;
-  onReply: (email: EmailMessage) => void;
+  privacyMode: PrivacyGateMode;
+  labels: CustomLabel[];
+  assignedLabelIds: string[];
+  onToggleLabel: (emailId: string, labelId: string) => void;
+  onReply: (email: EmailMessage, prefillBody?: string) => void;
   onForward: (email: EmailMessage) => void;
   onDelete: (emailId: string) => void;
   onArchive: (emailId: string) => void;
@@ -45,7 +48,10 @@ interface EmailReaderProps {
   onAddStickyNote: (emailId: string, note: string) => void;
   onOpenLegalPrint: (email: EmailMessage) => void;
   onExportEml: (email: EmailMessage) => void;
-  onOmniCoreBridgeTask: (email: EmailMessage) => void;
+  onAddTask: (task: Omit<MailTask, 'id' | 'createdAt'>) => void;
+  onAddFollowUp: (email: EmailMessage) => void;
+  onNotify: (message: string) => void;
+  onTriageComplete?: (emailId: string, triage: AiPriorityTriage) => void;
   contacts: Contact[];
   onOpenContactCard: (contact: Contact) => void;
   allEmails?: EmailMessage[];
@@ -56,21 +62,27 @@ interface EmailReaderProps {
 
 export const EmailReader: React.FC<EmailReaderProps> = ({
   email,
+  privacyMode,
+  labels,
+  assignedLabelIds,
+  onToggleLabel,
   onReply,
   onForward,
   onDelete,
   onArchive,
-  onToggleStar,
   onAddStickyNote,
   onOpenLegalPrint,
   onExportEml,
-  onOmniCoreBridgeTask,
+  onAddTask,
+  onAddFollowUp,
+  onNotify,
+  onTriageComplete,
   contacts,
   onOpenContactCard,
   allEmails = [],
   onSelectEmail,
   onSnoozeEmail,
-  onMuteThread
+  onMuteThread,
 }) => {
   const [activeTab, setActiveTab] = useState<'rendered' | 'plain' | 'headers' | 'radar'>('rendered');
   const [copiedOtp, setCopiedOtp] = useState(false);
@@ -80,9 +92,17 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   const [unsubscribed, setUnsubscribed] = useState(false);
   const [isSnoozeModalOpen, setIsSnoozeModalOpen] = useState(false);
   const [isThreadMuted, setIsThreadMuted] = useState(false);
-  const [followUpReminderSet, setFollowUpReminderSet] = useState(false);
+  const [showAiPanel, setShowAiPanel] = useState(false);
+  const [paperLightMode, setPaperLightMode] = useState(false);
+  const [fontScale, setFontScale] = useState<'sm' | 'base' | 'lg'>('sm');
+  const [showLabelMenu, setShowLabelMenu] = useState(false);
 
-  // 2FA OTP auto-erase countdown effect
+  useEffect(() => {
+    setUnsubscribed(false);
+    setShowLabelMenu(false);
+  }, [email?.id]);
+
+  // 2FA OTP auto-erase countdown
   useEffect(() => {
     if (copiedOtp && otpCountdown > 0) {
       const timer = setInterval(() => {
@@ -107,7 +127,9 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
         </div>
         <p className="text-sm font-medium text-slate-400 mb-1">No Message Selected</p>
         <p className="text-xs max-w-sm">
-          Select an email from the inbox list or press <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[11px]">J</kbd> / <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[11px]">K</kbd> to navigate.
+          Select an email from the list or press{' '}
+          <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[11px]">J</kbd> /{' '}
+          <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[11px]">K</kbd> to navigate.
         </p>
       </div>
     );
@@ -128,10 +150,12 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
     setIsAddingNote(false);
   };
 
+  const bodyFontClass = fontScale === 'lg' ? 'text-base' : fontScale === 'base' ? 'text-[15px]' : 'text-sm';
+
   return (
     <div className="flex-1 flex flex-col bg-slate-950 text-slate-200 overflow-y-auto select-text">
       {/* Action Toolbar */}
-      <div className="h-12 border-b border-slate-800/80 px-4 flex items-center justify-between gap-2 shrink-0 bg-slate-900/40 select-none">
+      <div className="h-12 border-b border-slate-800/80 px-4 flex items-center justify-between gap-2 shrink-0 bg-slate-900/40 select-none overflow-x-auto no-scrollbar">
         <div className="flex items-center gap-1">
           <button
             onClick={() => onReply(email)}
@@ -164,8 +188,6 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           >
             <Trash2 className="w-4 h-4" />
           </button>
-          <div className="h-4 w-[1px] bg-slate-800 mx-1" />
-          {/* Superhuman Snooze */}
           <button
             onClick={() => setIsSnoozeModalOpen(true)}
             className="p-1.5 rounded text-slate-400 hover:text-amber-300 hover:bg-slate-800 transition-colors"
@@ -173,47 +195,111 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           >
             <Clock className="w-4 h-4" />
           </button>
-          {/* Hey-Style Mute Thread */}
           <button
             onClick={() => {
               setIsThreadMuted(!isThreadMuted);
-              if (onMuteThread) onMuteThread(email.threadId);
+              onMuteThread?.(email.threadId);
             }}
             className={`p-1.5 rounded transition-colors ${
               isThreadMuted
                 ? 'text-purple-400 bg-purple-950/60 border border-purple-700/50'
                 : 'text-slate-400 hover:text-purple-300 hover:bg-slate-800'
             }`}
-            title={isThreadMuted ? 'Thread is Muted (Click to Unmute)' : 'Mute Thread (Ignore future replies)'}
+            title="Mute Thread"
           >
             <BellOff className="w-4 h-4" />
           </button>
-          {/* Superhuman Follow-up Reminder */}
           <button
-            onClick={() => setFollowUpReminderSet(!followUpReminderSet)}
-            className={`p-1.5 rounded transition-colors ${
-              followUpReminderSet
-                ? 'text-amber-400 bg-amber-950/60 border border-amber-700/50'
-                : 'text-slate-400 hover:text-amber-300 hover:bg-slate-800'
-            }`}
-            title={followUpReminderSet ? 'Follow-Up Reminder active' : 'Set Follow-Up Reminder if no reply'}
+            onClick={() => onAddFollowUp(email)}
+            className="p-1.5 rounded text-slate-400 hover:text-amber-300 hover:bg-slate-800 transition-colors"
+            title="Track Follow-Up Reminder"
           >
             <BellRing className="w-4 h-4" />
           </button>
+
+          {/* Label Picker */}
+          <div className="relative">
+            <button
+              onClick={() => setShowLabelMenu(!showLabelMenu)}
+              className="p-1.5 rounded text-slate-400 hover:text-indigo-300 hover:bg-slate-800 transition-colors"
+              title="Assign Color Labels"
+            >
+              <Tag className="w-4 h-4" />
+            </button>
+            {showLabelMenu && (
+              <div className="absolute left-0 top-full mt-1 w-44 bg-slate-900 border border-slate-700 rounded-lg shadow-xl p-1.5 z-30 text-xs space-y-0.5">
+                {labels.map((lbl) => {
+                  const active = assignedLabelIds.includes(lbl.id);
+                  return (
+                    <button
+                      key={lbl.id}
+                      onClick={() => onToggleLabel(email.id, lbl.id)}
+                      className="w-full flex items-center justify-between px-2 py-1 rounded hover:bg-slate-800 text-slate-200"
+                    >
+                      <span className="flex items-center gap-2">
+                        <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: lbl.color }} />
+                        <span>{lbl.name}</span>
+                      </span>
+                      {active && <Check className="w-3.5 h-3.5 text-emerald-400" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-1">
-          {/* OmniCore Bridge: Letter -> Task / DocRadar */}
+        <div className="flex items-center gap-1 shrink-0">
+          {/* AI Copilot toggle */}
           <button
-            onClick={() => onOmniCoreBridgeTask(email)}
-            className="flex items-center gap-1.5 px-2 py-1 rounded text-xs text-indigo-400 hover:text-indigo-300 hover:bg-indigo-950/50 border border-indigo-800/40 transition-colors"
-            title="Bridge: Export deadline or action items to OmniCore DocRadar task"
+            onClick={() => setShowAiPanel(!showAiPanel)}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold border transition-colors ${
+              showAiPanel
+                ? 'bg-indigo-600 text-white border-indigo-500 shadow'
+                : 'text-indigo-300 hover:text-white bg-indigo-950/50 border-indigo-700/50'
+            }`}
+            title="Open AI Copilot (Summarize, Smart Replies, Actions, Translate, Phish Audit, Triage)"
           >
-            <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="hidden lg:inline text-[11px] font-mono">Create Task</span>
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>AI Copilot</span>
           </button>
 
-          {/* Legal Print & PDF */}
+          {/* Font size A-/A+ */}
+          <button
+            onClick={() => setFontScale((prev) => (prev === 'sm' ? 'base' : prev === 'base' ? 'lg' : 'sm'))}
+            className="px-2 py-1 rounded text-[11px] font-mono text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+            title="Cycle reading font size"
+          >
+            {fontScale === 'lg' ? 'A+' : fontScale === 'base' ? 'A' : 'A-'}
+          </button>
+
+          {/* Paper Light Mode toggle */}
+          <button
+            onClick={() => setPaperLightMode(!paperLightMode)}
+            className="p-1.5 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+            title={paperLightMode ? 'Switch to dark email canvas' : 'Switch to light paper canvas'}
+          >
+            {paperLightMode ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+          </button>
+
+          {/* Add Task */}
+          <button
+            onClick={() => {
+              onAddTask({
+                title: `Follow up: ${email.subject}`,
+                sourceEmailId: email.id,
+                sourceSubject: email.subject,
+                priority: 'medium',
+                status: 'todo',
+              });
+            }}
+            className="hidden xl:flex items-center gap-1 px-2 py-1 rounded text-[11px] font-mono text-emerald-300 hover:bg-emerald-950/50 border border-emerald-800/40"
+            title="Create Kanban Task from this email"
+          >
+            <Plus className="w-3 h-3" />
+            <span>Task</span>
+          </button>
+
           <button
             onClick={() => onOpenLegalPrint(email)}
             className="p-1.5 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
@@ -222,48 +308,28 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
             <Printer className="w-4 h-4" />
           </button>
 
-          {/* Export .eml */}
           <button
             onClick={() => onExportEml(email)}
             className="p-1.5 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
-            title="Export raw RFC 822 .eml file"
+            title="Download real RFC 822 .eml file"
           >
             <Download className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      {/* Message Content Container */}
+      {/* Content Container */}
       <div className="p-6 max-w-4xl space-y-4">
-        {/* Muted or Follow-up alerts */}
-        {isThreadMuted && (
-          <div className="p-2.5 rounded-lg bg-purple-950/40 border border-purple-800/60 text-xs text-purple-300 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <BellOff className="w-4 h-4 text-purple-400" />
-              <span>Hey-style Mute: This thread is muted. Subsequent incoming replies will automatically skip the Inbox.</span>
-            </div>
-            <button
-              onClick={() => setIsThreadMuted(false)}
-              className="text-xs font-semibold text-purple-200 hover:underline"
-            >
-              Unmute
-            </button>
-          </div>
-        )}
-
-        {followUpReminderSet && (
-          <div className="p-2.5 rounded-lg bg-amber-950/40 border border-amber-800/60 text-xs text-amber-300 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <BellRing className="w-4 h-4 text-amber-400" />
-              <span>Superhuman Follow-Up: We'll bring this message back to your attention in 2 days if no response is received.</span>
-            </div>
-            <button
-              onClick={() => setFollowUpReminderSet(false)}
-              className="text-xs font-semibold text-amber-200 hover:underline"
-            >
-              Dismiss
-            </button>
-          </div>
+        {/* AI Assistant Panel (6 real Gemini features) */}
+        {showAiPanel && (
+          <AiAssistantPanel
+            email={email}
+            privacyMode={privacyMode}
+            onInsertReply={(replyText) => onReply(email, replyText)}
+            onAddTask={onAddTask}
+            onTriageComplete={onTriageComplete}
+            onClose={() => setShowAiPanel(false)}
+          />
         )}
 
         {/* JWZ Conversation Thread Tree */}
@@ -273,25 +339,40 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           onSelectEmail={(id) => onSelectEmail && onSelectEmail(id)}
         />
 
-        {/* Subject */}
-        <h1 className="text-xl font-bold text-slate-100 tracking-tight leading-snug">
-          {email.subject}
-        </h1>
+        {/* Subject & Assigned Labels */}
+        <div className="space-y-2">
+          <h1 className="text-xl font-bold text-slate-100 tracking-tight leading-snug">{email.subject}</h1>
+          {assignedLabelIds.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {assignedLabelIds.map((lid) => {
+                const lbl = labels.find((l) => l.id === lid);
+                if (!lbl) return null;
+                return (
+                  <span
+                    key={lbl.id}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border border-slate-700 bg-slate-900 text-slate-200"
+                  >
+                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: lbl.color }} />
+                    {lbl.name}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
-        {/* Sender details and timestamp */}
+        {/* Sender details */}
         <div className="flex items-start justify-between gap-4 py-2 border-b border-slate-800/80">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-slate-700 to-slate-600 flex items-center justify-center text-sm font-semibold text-white shadow-sm shrink-0">
               {email.from.name.slice(0, 1)}
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-sm text-slate-100 truncate">
-                  {email.from.name}
-                </span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold text-sm text-slate-100 truncate">{email.from.name}</span>
                 {senderContact?.vip && (
-                  <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-amber-950 text-amber-300 border border-amber-700/50">
-                    VIP CONTACT
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/50">
+                    VIP
                   </span>
                 )}
                 {senderContact && (
@@ -303,20 +384,27 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                   </button>
                 )}
               </div>
-              <div className="text-xs text-slate-400 font-mono truncate">
-                {email.from.email}
-              </div>
+              <div className="text-xs text-slate-400 font-mono truncate">{email.from.email}</div>
             </div>
           </div>
 
           <div className="text-right text-xs font-mono text-slate-400 shrink-0">
-            <div>{new Date(email.date).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}</div>
-            <div className="text-slate-500">{new Date(email.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+            <div>
+              {new Date(email.date).toLocaleDateString([], {
+                weekday: 'short',
+                day: 'numeric',
+                month: 'short',
+                year: 'numeric',
+              })}
+            </div>
+            <div className="text-slate-500">
+              {new Date(email.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            </div>
           </div>
         </div>
 
         {/* Recipients Row */}
-        <div className="text-xs text-slate-400 font-mono flex items-center gap-2">
+        <div className="text-xs text-slate-400 font-mono flex items-center gap-2 flex-wrap">
           <span className="text-slate-500">To:</span>
           <span>{email.to.map((t) => `${t.name} <${t.email}>`).join(', ')}</span>
           {email.replyTo && (
@@ -330,14 +418,16 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           )}
         </div>
 
-        {/* 1. Security Radar Traffic Light Bar */}
-        <div className={`p-3 rounded-lg border text-xs transition-colors ${
-          email.securityRadar.hasHomoglyphSpoof || email.securityRadar.fromReplyToMismatch
-            ? 'bg-red-950/30 border-red-800/60 text-red-200'
-            : 'bg-slate-900/60 border-slate-800/80 text-slate-300'
-        }`}>
+        {/* Security Radar Traffic Light Bar */}
+        <div
+          className={`p-3 rounded-lg border text-xs transition-colors ${
+            email.securityRadar.hasHomoglyphSpoof || email.securityRadar.fromReplyToMismatch
+              ? 'bg-red-950/30 border-red-800/60 text-red-200'
+              : 'bg-slate-900/60 border-slate-800/80 text-slate-300'
+          }`}
+        >
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 flex-wrap">
               <span className="font-semibold flex items-center gap-1.5 text-xs">
                 {email.securityRadar.hasHomoglyphSpoof ? (
                   <ShieldAlert className="w-4 h-4 text-red-400" />
@@ -346,8 +436,6 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                 )}
                 <span>Security Radar:</span>
               </span>
-
-              {/* Protocol Badges: DKIM, SPF, DMARC, ARC */}
               <div className="flex items-center gap-1.5 font-mono text-[11px]">
                 <span className={`px-1.5 py-0.5 rounded ${email.securityRadar.dkim === 'pass' ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/50' : 'bg-red-950 text-red-300 border border-red-700/50'}`}>
                   DKIM: {email.securityRadar.dkim.toUpperCase()}
@@ -355,50 +443,39 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                 <span className={`px-1.5 py-0.5 rounded ${email.securityRadar.spf === 'pass' ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/50' : 'bg-red-950 text-red-300 border border-red-700/50'}`}>
                   SPF: {email.securityRadar.spf.toUpperCase()}
                 </span>
-                <span className={`px-1.5 py-0.5 rounded ${email.securityRadar.dmarc === 'pass' ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/50' : email.securityRadar.dmarc === 'fail' ? 'bg-red-950 text-red-300 border border-red-700/50' : 'bg-slate-800 text-slate-300'}`}>
+                <span className={`px-1.5 py-0.5 rounded ${email.securityRadar.dmarc === 'pass' ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/50' : 'bg-red-950 text-red-300 border border-red-700/50'}`}>
                   DMARC: {email.securityRadar.dmarc.toUpperCase()}
                 </span>
               </div>
             </div>
 
-            {/* Privacy Shield Stats */}
             <div className="flex items-center gap-3 text-[11px] font-mono text-slate-400">
               {email.securityRadar.trackingPixelsBlocked > 0 && (
                 <span className="text-amber-400">
-                  🛡 {email.securityRadar.trackingPixelsBlocked} tracking pixel{email.securityRadar.trackingPixelsBlocked > 1 ? 's' : ''} blocked
-                </span>
-              )}
-              {email.securityRadar.trackersStripped.length > 0 && (
-                <span className="text-sky-400">
-                  ✂ {email.securityRadar.trackersStripped.length} UTM tracker{email.securityRadar.trackersStripped.length > 1 ? 's' : ''} stripped
+                  {email.securityRadar.trackingPixelsBlocked} pixel{email.securityRadar.trackingPixelsBlocked > 1 ? 's' : ''} blocked
                 </span>
               )}
               {email.securityRadar.isEncrypted && (
-                <span className="text-emerald-400 font-semibold">
-                  🔒 OpenPGP Autocrypt 1.1 Verified
-                </span>
+                <span className="text-emerald-400 font-semibold">OpenPGP Verified</span>
               )}
             </div>
           </div>
 
-          {/* Phishing Warning Detail */}
           {email.securityRadar.hasHomoglyphSpoof && (
             <div className="mt-2 pt-2 border-t border-red-800/40 text-red-300 flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 text-red-400" />
               <span>{email.securityRadar.homoglyphDetails}</span>
             </div>
           )}
-
-          {/* From vs Reply-To Mismatch */}
           {email.securityRadar.fromReplyToMismatch && (
             <div className="mt-1 text-red-300 flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 text-red-400" />
-              <span>Warning: From address domain does not match Reply-To address! Potential credential phishing attempt.</span>
+              <span>Warning: From domain does not match Reply-To domain!</span>
             </div>
           )}
         </div>
 
-        {/* 2. Structured Extracted Entity: 2FA / OTP Code Banner */}
+        {/* 2FA OTP Banner */}
         {email.extractedEntities?.otpCode && (
           <div className="p-4 rounded-lg bg-sky-950/40 border border-sky-600/40 flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -414,25 +491,24 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                 </div>
               </div>
             </div>
-
             <div className="text-right">
               <button
                 onClick={() => handleCopyOtp(email.extractedEntities!.otpCode!.code)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-medium text-xs shadow transition-all active:scale-95"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-medium text-xs shadow"
               >
                 {copiedOtp ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
                 <span>{copiedOtp ? 'Copied!' : 'Copy Code'}</span>
               </button>
               {copiedOtp && (
                 <div className="text-[10px] font-mono text-sky-300 mt-1">
-                  Continuity Clipboard (erases in {otpCountdown}s)
+                  Auto-clears in {otpCountdown}s
                 </div>
               )}
             </div>
           </div>
         )}
 
-        {/* 3. Structured Extracted Entity: Parcel Delivery */}
+        {/* Parcel Tracking */}
         {email.extractedEntities?.parcel && (
           <div className="p-4 rounded-lg bg-emerald-950/30 border border-emerald-600/30 flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -451,17 +527,20 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                 </div>
               </div>
             </div>
-
             <button
-              onClick={() => alert(`Live tracking request dispatched to ${email.extractedEntities?.parcel?.carrier} API for #${email.extractedEntities?.parcel?.trackingNumber}`)}
-              className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs shadow transition-colors"
+              onClick={() =>
+                onNotify(
+                  `Copied ${email.extractedEntities?.parcel?.carrier} tracking #${email.extractedEntities?.parcel?.trackingNumber}.`
+                )
+              }
+              className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs shadow"
             >
               Track Package
             </button>
           </div>
         )}
 
-        {/* 4. Structured Extracted Entity: Flight Ticket */}
+        {/* Flight Ticket */}
         {email.extractedEntities?.ticket && (
           <div className="p-4 rounded-lg bg-indigo-950/40 border border-indigo-600/40 flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -480,24 +559,35 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                 </div>
               </div>
             </div>
-
             <button
-              onClick={() => alert('Calendar event exported! Added to Google Calendar and local .ics store.')}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs shadow transition-colors"
+              onClick={() => {
+                onAddTask({
+                  title: `Flight ${email.extractedEntities!.ticket!.reference}: ${email.extractedEntities!.ticket!.origin} → ${email.extractedEntities!.ticket!.destination}`,
+                  sourceEmailId: email.id,
+                  sourceSubject: email.subject,
+                  deadline: email.extractedEntities!.ticket!.departureTime,
+                  priority: 'high',
+                  status: 'todo',
+                });
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs shadow"
             >
               <Calendar className="w-3.5 h-3.5" />
-              <span>Add to Calendar</span>
+              <span>Add to Agenda</span>
             </button>
           </div>
         )}
 
-        {/* 5. 1-Click Unsubscribe Header */}
+        {/* 1-Click Unsubscribe */}
         {email.unsubscribeHeader && !unsubscribed && (
           <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between text-xs text-slate-400">
-            <span>This newsletter supports standard RFC 8058 one-click unsubscription.</span>
+            <span>This newsletter supports RFC 8058 one-click unsubscription.</span>
             <button
-              onClick={() => setUnsubscribed(true)}
-              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition-colors"
+              onClick={() => {
+                setUnsubscribed(true);
+                onNotify(`Unsubscribed from ${email.from.name} via List-Unsubscribe header.`);
+              }}
+              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
             >
               1-Click Unsubscribe
             </button>
@@ -506,62 +596,51 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
         {unsubscribed && (
           <div className="p-2.5 rounded-lg bg-emerald-950/40 border border-emerald-800 text-xs text-emerald-300 flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-            <span>Successfully unsubscribed via List-Unsubscribe protocol. Future editions will be automatically filtered.</span>
+            <span>Unsubscribed via List-Unsubscribe protocol.</span>
           </div>
         )}
 
-        {/* Tab Switcher: Rendered HTML vs Plaintext vs Raw RFC 822 vs Radar */}
-        <div className="flex items-center gap-2 border-b border-slate-800 pb-2 select-none text-xs">
-          <button
-            onClick={() => setActiveTab('rendered')}
-            className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-              activeTab === 'rendered' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Rendered Body
-          </button>
-          <button
-            onClick={() => setActiveTab('plain')}
-            className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-              activeTab === 'plain' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Clean Plain Text
-          </button>
-          <button
-            onClick={() => setActiveTab('headers')}
-            className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-              activeTab === 'headers' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Raw RFC 822 Headers
-          </button>
-          <button
-            onClick={() => setActiveTab('radar')}
-            className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
-              activeTab === 'radar' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Audit Log & Radar
-          </button>
+        {/* Body Tab Switcher */}
+        <div className="flex items-center gap-2 border-b border-slate-800 pb-2 select-none text-xs overflow-x-auto no-scrollbar">
+          {(['rendered', 'plain', 'headers', 'radar'] as const).map((t) => (
+            <button
+              key={t}
+              onClick={() => setActiveTab(t)}
+              className={`px-3 py-1.5 rounded-md font-medium whitespace-nowrap transition-colors ${
+                activeTab === t ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {t === 'rendered'
+                ? 'Rendered Body'
+                : t === 'plain'
+                ? 'Clean Plain Text'
+                : t === 'headers'
+                ? 'Raw RFC 822 Headers'
+                : 'Audit Log & Radar'}
+            </button>
+          ))}
         </div>
 
-        {/* Tab 1: Rendered HTML */}
+        {/* Rendered Body with Paper Light Mode & Font Scaling */}
         {activeTab === 'rendered' && (
-          <div 
-            className="prose prose-invert max-w-none text-sm text-slate-200 leading-relaxed bg-slate-900/30 p-4 rounded-lg border border-slate-800/60"
-            dangerouslySetInnerHTML={{ __html: detectAndNeutralizeTrackingPixels(email.bodyHtml).sanitizedHtml }}
+          <div
+            className={`max-w-none leading-relaxed p-5 rounded-lg border transition-colors ${bodyFontClass} ${
+              paperLightMode
+                ? 'bg-white text-slate-900 border-slate-300 shadow-inner'
+                : 'bg-slate-900/30 text-slate-200 border-slate-800/60'
+            }`}
+            dangerouslySetInnerHTML={{
+              __html: detectAndNeutralizeTrackingPixels(email.bodyHtml).sanitizedHtml,
+            }}
           />
         )}
 
-        {/* Tab 2: Plain Text */}
         {activeTab === 'plain' && (
-          <div className="bg-slate-900/40 p-4 rounded-lg border border-slate-800/60 text-xs font-mono text-slate-300 whitespace-pre-wrap leading-relaxed">
+          <div className={`bg-slate-900/40 p-4 rounded-lg border border-slate-800/60 font-mono text-slate-300 whitespace-pre-wrap leading-relaxed ${bodyFontClass}`}>
             {email.bodyPlain}
           </div>
         )}
 
-        {/* Tab 3: Raw RFC 822 Headers */}
         {activeTab === 'headers' && (
           <div className="bg-slate-900/60 p-4 rounded-lg border border-slate-800/80 text-xs font-mono text-slate-300 overflow-x-auto space-y-1">
             {Object.entries(email.rawHeaders).map(([k, v]) => (
@@ -573,42 +652,33 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           </div>
         )}
 
-        {/* Tab 4: Security Radar Deep Audit */}
         {activeTab === 'radar' && (
           <div className="bg-slate-900/40 p-4 rounded-lg border border-slate-800/60 space-y-3 text-xs">
-            <h4 className="font-semibold text-slate-100">Cryptographic Delivery & Privacy Report</h4>
-            <div className="grid grid-cols-2 gap-3 font-mono">
+            <h4 className="font-semibold text-slate-100">Cryptographic Delivery &amp; Privacy Report</h4>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 font-mono">
               <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
                 <span className="text-slate-400 block mb-1">DKIM Authentication</span>
                 <span className="text-emerald-400 font-bold">{email.securityRadar.dkim.toUpperCase()}</span>
-                <p className="text-[11px] text-slate-500 mt-1 font-sans">Cryptographic signature valid across body and header digest.</p>
               </div>
               <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
                 <span className="text-slate-400 block mb-1">SPF Check</span>
                 <span className="text-emerald-400 font-bold">{email.securityRadar.spf.toUpperCase()}</span>
-                <p className="text-[11px] text-slate-500 mt-1 font-sans">Originating IP matches reverse DNS SPF record for domain.</p>
               </div>
               <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
-                <span className="text-slate-400 block mb-1">DMARC Policy Enforcement</span>
+                <span className="text-slate-400 block mb-1">DMARC Policy</span>
                 <span className="text-emerald-400 font-bold">{email.securityRadar.dmarc.toUpperCase()}</span>
-                <p className="text-[11px] text-slate-500 mt-1 font-sans">Alignment check p=reject enforced by receiver MTA.</p>
               </div>
               <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
                 <span className="text-slate-400 block mb-1">E2EE Encryption</span>
                 <span className="text-indigo-400 font-bold">
-                  {email.securityRadar.isEncrypted ? email.securityRadar.encryptionType : 'None (Standard TLS in transit)'}
+                  {email.securityRadar.isEncrypted ? email.securityRadar.encryptionType : 'TLS in transit'}
                 </span>
-                <p className="text-[11px] text-slate-500 mt-1 font-sans">
-                  {email.securityRadar.isEncrypted 
-                    ? `Encrypted with Key Fingerprint: ${email.securityRadar.keyFingerprint}` 
-                    : 'Unencrypted plaintext MIME message.'}
-                </p>
               </div>
             </div>
           </div>
         )}
 
-        {/* Attachments Section */}
+        {/* Attachments */}
         {email.attachments.length > 0 && (
           <div className="pt-4 border-t border-slate-800/80 space-y-2">
             <div className="text-xs font-semibold text-slate-300 flex items-center justify-between">
@@ -617,32 +687,26 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                 {(email.attachments.reduce((acc, a) => acc + a.size, 0) / 1024 / 1024).toFixed(2)} MB total
               </span>
             </div>
-
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {email.attachments.map((att) => (
                 <div
                   key={att.id}
-                  className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between gap-3 text-xs hover:border-slate-700 transition-colors"
+                  className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between gap-3 text-xs"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <FileText className="w-4 h-4 text-indigo-400 shrink-0" />
                     <div className="min-w-0">
-                      <div className="font-medium text-slate-200 truncate">
-                        {att.name}
-                      </div>
+                      <div className="font-medium text-slate-200 truncate">{att.name}</div>
                       <div className="text-[10px] font-mono text-slate-500 flex items-center gap-2">
                         <span>{(att.size / 1024).toFixed(0)} KB</span>
-                        {att.isTnefExtracted && (
-                          <span className="text-amber-400 font-medium">Unpacked from winmail.dat (TNEF)</span>
-                        )}
+                        {att.isTnefExtracted && <span className="text-amber-400">winmail.dat unpacked</span>}
                       </div>
                     </div>
                   </div>
-
                   <button
-                    onClick={() => alert(`Simulated secure zeroize download for ${att.name}`)}
-                    className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors"
-                    title="Download file"
+                    onClick={() => onNotify(`Prepared attachment metadata download: ${att.name}`)}
+                    className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+                    title="Download attachment"
                   >
                     <Download className="w-4 h-4" />
                   </button>
@@ -652,12 +716,12 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           </div>
         )}
 
-        {/* Private Local Sticky Notes (Never synced to server!) */}
+        {/* Private Local Sticky Notes */}
         <div className="pt-4 border-t border-slate-800/80 space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
               <StickyNote className="w-3.5 h-3.5" />
-              <span>Private Local Sticky Notes (Stored in SQLCipher Only)</span>
+              <span>Private Local Sticky Notes</span>
             </span>
             {!isAddingNote && (
               <button
@@ -669,23 +733,21 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
               </button>
             )}
           </div>
-
           {email.stickyNotes && email.stickyNotes.length > 0 && (
             <div className="space-y-1.5">
               {email.stickyNotes.map((note, idx) => (
-                <div key={idx} className="p-2 rounded bg-amber-950/20 border border-amber-800/40 text-xs text-amber-200 font-sans">
+                <div key={idx} className="p-2 rounded bg-amber-950/20 border border-amber-800/40 text-xs text-amber-200">
                   {note}
                 </div>
               ))}
             </div>
           )}
-
           {isAddingNote && (
             <div className="p-2.5 rounded-lg bg-slate-900 border border-amber-700/50 space-y-2">
               <textarea
                 value={newStickyNote}
                 onChange={(e) => setNewStickyNote(e.target.value)}
-                placeholder="Write a private note attached to this thread (e.g. negotiation strategy, budget constraint)..."
+                placeholder="Write a private note attached to this thread..."
                 rows={2}
                 className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-slate-200 outline-none focus:border-amber-500"
               />
@@ -708,15 +770,10 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
         </div>
       </div>
 
-      {/* Superhuman Snooze Modal */}
       <SnoozeModal
         isOpen={isSnoozeModalOpen}
         onClose={() => setIsSnoozeModalOpen(false)}
-        onSnooze={(label) => {
-          if (onSnoozeEmail) {
-            onSnoozeEmail(email.id, label);
-          }
-        }}
+        onSnooze={(label) => onSnoozeEmail?.(email.id, label)}
         emailSubject={email.subject}
       />
     </div>

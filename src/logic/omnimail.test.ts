@@ -166,3 +166,91 @@ test('jwzThreading: normalizes subjects with Re: and Fwd: prefixes', () => {
   assert.equal(normalizeSubject('AW: Wg: Budget Plan'), 'Budget Plan');
   assert.equal(normalizeSubject('Regular Subject'), 'Regular Subject');
 });
+
+import { redactPii, restorePii } from './piiRedactor.ts';
+import { parseSearchQuery, matchesSearchQuery } from './searchParser.ts';
+import { buildEmlContent, buildMboxContent } from './emlExporter.ts';
+
+test('piiRedactor: masks emails, phones, IPs, secrets and restores cleanly', () => {
+  const sample = 'Contact alice@corp.internal or +7 (999) 123-45-67 from IP 185.220.101.5 with key AKIAIOSFODNN7EXAMPLE.';
+  const res = redactPii(sample);
+  assert.equal(res.redactedText.includes('alice@corp.internal'), false);
+  assert.equal(res.redactedText.includes('185.220.101.5'), false);
+  assert.equal(res.redactedText.includes('AKIAIOSFODNN7EXAMPLE'), false);
+  assert.equal(res.entries.length >= 3, true);
+  assert.equal(restorePii(res.redactedText, res.entries), sample);
+});
+
+test('searchParser: parses operators and matches email messages accurately', () => {
+  const parsed = parseSearchQuery('from:github has:attachment is:unread larger:1kb security');
+  assert.equal(parsed.from, 'github');
+  assert.equal(parsed.hasAttachment, true);
+  assert.equal(parsed.isUnread, true);
+  assert.equal(parsed.largerBytes, 1024);
+  assert.deepEqual(parsed.freeTextTerms, ['security']);
+
+  const email = {
+    id: 'm_test',
+    threadId: 'th_test',
+    accountId: 'acc_1',
+    folder: 'inbox',
+    category: 'alerts',
+    isRead: false,
+    isStarred: true,
+    from: { name: 'GitHub Security', email: 'support@github.com' },
+    to: [{ name: 'Alex', email: 'alex@example.com' }],
+    subject: 'Security advisory',
+    date: '2026-12-29T00:00:00Z',
+    previewSnippet: '',
+    bodyHtml: '',
+    bodyPlain: 'Security update',
+    rawHeaders: {},
+    attachments: [{ id: 'a1', name: 'report.pdf', size: 2048, type: 'application/pdf' }],
+    securityRadar: {
+      dkim: 'pass', spf: 'pass', dmarc: 'pass', arc: 'pass',
+      trackingPixelsBlocked: 0, trackersStripped: [],
+      hasHomoglyphSpoof: false, fromReplyToMismatch: false, isEncrypted: true,
+    },
+    sizeBytes: 4096,
+  } as EmailMessage;
+
+  assert.equal(matchesSearchQuery(email, parsed, ['urgent']), true);
+  const labelParsed = parseSearchQuery('label:urgent is:encrypted');
+  assert.equal(matchesSearchQuery(email, labelParsed, ['urgent']), true);
+  assert.equal(matchesSearchQuery(email, labelParsed, ['other']), false);
+});
+
+test('emlExporter: generates RFC 822 .eml and .mbox exports with audit headers', () => {
+  const email = {
+    id: 'm_eml',
+    threadId: 'th_eml',
+    accountId: 'acc_1',
+    folder: 'inbox',
+    category: 'primary',
+    isRead: true,
+    isStarred: false,
+    from: { name: 'Alice', email: 'alice@example.com' },
+    to: [{ name: 'Bob', email: 'bob@example.com' }],
+    subject: 'Audit Test',
+    date: '2026-12-29T00:00:00Z',
+    previewSnippet: 'hi',
+    bodyHtml: '<p>Hello</p>',
+    bodyPlain: 'Hello world',
+    rawHeaders: {},
+    attachments: [],
+    securityRadar: {
+      dkim: 'pass', spf: 'pass', dmarc: 'pass', arc: 'pass',
+      trackingPixelsBlocked: 2, trackersStripped: [],
+      hasHomoglyphSpoof: false, fromReplyToMismatch: false, isEncrypted: false,
+    },
+    sizeBytes: 500,
+  } as EmailMessage;
+
+  const eml = buildEmlContent(email);
+  assert.equal(eml.includes('X-OmniMail-Audit: dkim=pass; spf=pass; dmarc=pass; pixels_blocked=2'), true);
+  assert.equal(eml.includes('Hello world'), true);
+
+  const mbox = buildMboxContent([email]);
+  assert.equal(mbox.startsWith('From alice@example.com '), true);
+});
+

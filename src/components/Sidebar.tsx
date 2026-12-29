@@ -1,20 +1,20 @@
 import React from 'react';
-import { 
-  Inbox, 
-  UserCheck, 
-  Star, 
-  Clock, 
-  Send, 
-  Clock3, 
-  FileEdit, 
-  Archive, 
-  AlertOctagon, 
-  Trash2, 
-  Sparkles, 
-  HardDrive, 
-  Paperclip, 
-  Users, 
-  ChevronDown, 
+import {
+  Inbox,
+  UserCheck,
+  Star,
+  Clock,
+  Send,
+  Clock3,
+  FileEdit,
+  Archive,
+  AlertOctagon,
+  Trash2,
+  Sparkles,
+  HardDrive,
+  Paperclip,
+  Users,
+  ChevronDown,
   Network,
   Lock,
   Filter,
@@ -22,22 +22,33 @@ import {
   Cpu,
   X,
   Globe,
-  Bot
+  Bot,
+  Kanban,
+  BarChart3,
+  Shield,
+  FileText,
+  Download,
+  Layers,
 } from 'lucide-react';
-import { Account, EmailFolder } from '../types/mail';
+import { Account, CustomLabel, EmailFolder } from '../types/mail';
 
-export type ActiveView = 
-  | 'folder' 
-  | 'screener' 
-  | 'ask_rag' 
-  | 'storage_analyzer' 
-  | 'attachments' 
+export type ActiveView =
+  | 'folder'
+  | 'screener'
+  | 'ask_rag'
+  | 'storage_analyzer'
+  | 'attachments'
   | 'contacts'
-  | 'web_sandbox';
+  | 'web_sandbox'
+  | 'tasks'
+  | 'analytics'
+  | 'follow_ups';
 
 interface SidebarProps {
   accounts: Account[];
   activeAccount: Account;
+  unifiedInboxMode: boolean;
+  onToggleUnifiedMode: () => void;
   onSelectAccount: (acc: Account) => void;
   selectedFolder: EmailFolder;
   onSelectFolder: (folder: EmailFolder) => void;
@@ -46,12 +57,19 @@ interface SidebarProps {
   unreadCounts: Record<string, number>;
   screenerPendingCount: number;
   outboxCount: number;
+  openTasksCount: number;
+  pendingFollowUpsCount: number;
+  labels: CustomLabel[];
+  onFilterByLabel: (labelName: string) => void;
   onOpenSecurity: () => void;
   onOpenSieve: () => void;
   onOpenP2pSync: () => void;
   onOpenCalendar: () => void;
   onOpenWatchdog: () => void;
   onOpenMcp: () => void;
+  onOpenAliases: () => void;
+  onOpenSnippets: () => void;
+  onExportAllMbox: () => void;
   isMobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -59,6 +77,8 @@ interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({
   accounts,
   activeAccount,
+  unifiedInboxMode,
+  onToggleUnifiedMode,
   onSelectAccount,
   selectedFolder,
   onSelectFolder,
@@ -67,14 +87,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
   unreadCounts,
   screenerPendingCount,
   outboxCount,
+  openTasksCount,
+  pendingFollowUpsCount,
+  labels,
+  onFilterByLabel,
   onOpenSecurity,
   onOpenSieve,
   onOpenP2pSync,
   onOpenCalendar,
   onOpenWatchdog,
   onOpenMcp,
+  onOpenAliases,
+  onOpenSnippets,
+  onExportAllMbox,
   isMobileOpen,
-  onCloseMobile
+  onCloseMobile,
 }) => {
   const [accountMenuOpen, setAccountMenuOpen] = React.useState(false);
 
@@ -90,112 +117,105 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'trash', label: 'Trash', icon: <Trash2 className="w-4 h-4" /> },
   ];
 
+  const navBtnClass = (active: boolean) =>
+    `w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+      active
+        ? 'bg-indigo-600 text-white shadow-sm'
+        : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100'
+    }`;
+
   return (
     <>
-      {/* Mobile Backdrop */}
       {isMobileOpen && (
-        <div 
+        <div
           onClick={onCloseMobile}
           className="fixed inset-0 z-40 bg-black/60 backdrop-blur-sm md:hidden"
         />
       )}
 
-      <aside className={`
+      <aside
+        className={`
         fixed md:static inset-y-0 left-0 z-40 w-64 border-r border-slate-800 bg-slate-950 flex flex-col justify-between shrink-0 select-none text-slate-300 transition-transform duration-200 ease-in-out
         ${isMobileOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}
-      `}>
-        {/* Top: Account Switcher */}
-        <div className="p-3 border-b border-slate-800/80 flex items-center justify-between gap-2">
-          <div className="relative flex-1">
-            <button
-              onClick={() => setAccountMenuOpen(!accountMenuOpen)}
-              className="w-full flex items-center justify-between p-2 rounded-lg bg-slate-900 hover:bg-slate-850 border border-slate-800/80 transition-colors text-left"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div 
-                  className="w-3.5 h-3.5 rounded-full shrink-0 shadow-sm"
-                  style={{ backgroundColor: activeAccount.color }}
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-200 truncate">
-                    {activeAccount.name}
-                  </div>
-                  <div className="text-[11px] text-slate-400 font-mono truncate">
-                    {activeAccount.email}
+      `}
+      >
+        {/* Top: Account Switcher & Unified Toggle */}
+        <div className="p-3 border-b border-slate-800/80 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="relative flex-1 min-w-0">
+              <button
+                onClick={() => setAccountMenuOpen(!accountMenuOpen)}
+                className="w-full flex items-center justify-between p-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800/80 transition-colors text-left"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className="w-3 h-3 rounded-full shrink-0"
+                    style={{ backgroundColor: unifiedInboxMode ? '#818cf8' : activeAccount.color }}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-200 truncate">
+                      {unifiedInboxMode ? 'Unified Inbox (All)' : activeAccount.name}
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono truncate">
+                      {unifiedInboxMode ? `${accounts.length} accounts merged` : activeAccount.email}
+                    </div>
                   </div>
                 </div>
-              </div>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0 ml-1" />
-            </button>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0 ml-1" />
+              </button>
 
-            {/* Account Dropdown */}
-            {accountMenuOpen && (
-              <div className="absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-slate-700/80 rounded-lg shadow-2xl p-1.5 z-50">
-                <div className="text-[10px] uppercase font-mono tracking-wider text-slate-500 px-2 py-1">
-                  Connected Accounts
-                </div>
-                {accounts.map((acc) => (
+              {accountMenuOpen && (
+                <div className="absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-slate-700/80 rounded-lg shadow-2xl p-1.5 z-50">
                   <button
-                    key={acc.id}
                     onClick={() => {
-                      onSelectAccount(acc);
+                      if (!unifiedInboxMode) onToggleUnifiedMode();
                       setAccountMenuOpen(false);
                     }}
-                    className={`w-full flex items-center justify-between p-2 rounded-md text-left text-xs transition-colors ${
-                      acc.id === activeAccount.id 
-                        ? 'bg-indigo-600/20 text-indigo-300 font-medium' 
-                        : 'hover:bg-slate-800 text-slate-300'
+                    className={`w-full flex items-center gap-2 p-2 rounded-md text-left text-xs mb-1 ${
+                      unifiedInboxMode ? 'bg-indigo-600/20 text-indigo-300 font-medium' : 'hover:bg-slate-800 text-slate-300'
                     }`}
                   >
-                    <div className="flex items-center gap-2 truncate">
-                      <span 
-                        className="w-2.5 h-2.5 rounded-full shrink-0" 
-                        style={{ backgroundColor: acc.color }} 
-                      />
-                      <div className="truncate">
-                        <div>{acc.name}</div>
-                        <div className="text-[10px] text-slate-500 font-mono">{acc.email}</div>
+                    <Layers className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>All Accounts (Unified)</span>
+                  </button>
+                  <div className="border-t border-slate-800 my-1" />
+                  {accounts.map((acc) => (
+                    <button
+                      key={acc.id}
+                      onClick={() => {
+                        onSelectAccount(acc);
+                        setAccountMenuOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between p-2 rounded-md text-left text-xs ${
+                        !unifiedInboxMode && acc.id === activeAccount.id
+                          ? 'bg-indigo-600/20 text-indigo-300 font-medium'
+                          : 'hover:bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 truncate">
+                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                        <div className="truncate">
+                          <div>{acc.name}</div>
+                          <div className="text-[10px] text-slate-500 font-mono">{acc.email}</div>
+                        </div>
                       </div>
-                    </div>
-                    {acc.unreadCount > 0 && (
-                      <span className="text-[10px] font-mono font-medium px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-300">
-                        {acc.unreadCount}
-                      </span>
-                    )}
-                  </button>
-                ))}
-
-                <div className="border-t border-slate-800 mt-1 pt-1">
-                  <button
-                    onClick={() => {
-                      setAccountMenuOpen(false);
-                      onOpenSecurity();
-                    }}
-                    className="w-full text-left px-2 py-1 text-[11px] text-indigo-400 hover:text-indigo-300 flex items-center gap-1.5"
-                  >
-                    <Network className="w-3 h-3" />
-                    <span>Manage Proxies & E2EE Keys...</span>
-                  </button>
+                    </button>
+                  ))}
                 </div>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
 
-          <button
-            onClick={onCloseMobile}
-            className="md:hidden p-1.5 text-slate-400 hover:text-white"
-          >
-            <X className="w-4 h-4" />
-          </button>
+            <button onClick={onCloseMobile} className="md:hidden p-1.5 text-slate-400 hover:text-white">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        {/* Middle: Navigation Items */}
+        {/* Navigation */}
         <div className="flex-1 overflow-y-auto px-2 py-2 space-y-4">
-          {/* Core Folders */}
+          {/* Folders */}
           <div className="space-y-0.5">
-            <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-slate-500">
-              Mailbox
-            </div>
+            <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-slate-500">Mailbox</div>
             {folders.map((f) => {
               const isActive = activeView === 'folder' && selectedFolder === f.id;
               return (
@@ -206,24 +226,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     onSelectFolder(f.id);
                     onCloseMobile();
                   }}
-                  className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                    isActive
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100'
-                  }`}
+                  className={navBtnClass(isActive)}
                 >
                   <div className="flex items-center gap-2.5">
-                    <span className={isActive ? 'text-white' : 'text-slate-400'}>
-                      {f.icon}
-                    </span>
+                    <span className={isActive ? 'text-white' : 'text-slate-400'}>{f.icon}</span>
                     <span>{f.label}</span>
                   </div>
                   {f.count !== undefined && f.count > 0 && (
-                    <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${
-                      isActive 
-                        ? 'bg-indigo-800 text-white' 
-                        : 'bg-slate-800 text-slate-300'
-                    }`}>
+                    <span
+                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded-full ${
+                        isActive ? 'bg-indigo-800 text-white' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
                       {f.count}
                     </span>
                   )}
@@ -232,47 +246,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
             })}
           </div>
 
-          {/* Superhuman & Hey Suite */}
+          {/* Labels */}
+          {labels.length > 0 && (
+            <div className="space-y-0.5 pt-2 border-t border-slate-900">
+              <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-slate-500">Labels</div>
+              <div className="flex flex-wrap gap-1 px-2">
+                {labels.map((lbl) => (
+                  <button
+                    key={lbl.id}
+                    onClick={() => {
+                      onFilterByLabel(lbl.name);
+                      onCloseMobile();
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[10px] text-slate-300"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: lbl.color }} />
+                    {lbl.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Productivity & AI Suite */}
           <div className="space-y-0.5 pt-2 border-t border-slate-900">
             <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-slate-500">
-              Superhuman & Hey Suite
+              Productivity &amp; AI
             </div>
 
-            {/* Screener */}
-            <button
-              onClick={() => {
-                onSelectView('screener');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                activeView === 'screener'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100'
-              }`}
-            >
+            <button onClick={() => { onSelectView('screener'); onCloseMobile(); }} className={navBtnClass(activeView === 'screener')}>
               <div className="flex items-center gap-2.5">
                 <UserCheck className="w-4 h-4 text-emerald-400" />
                 <span>Contact Screener</span>
               </div>
               {screenerPendingCount > 0 && (
-                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/50">
-                  {screenerPendingCount} new
+                <span className="text-[10px] font-mono px-1.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/50">
+                  {screenerPendingCount}
                 </span>
               )}
             </button>
 
-            {/* Ask Your Mail (RAG AI) */}
-            <button
-              onClick={() => {
-                onSelectView('ask_rag');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                activeView === 'ask_rag'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100'
-              }`}
-            >
+            <button onClick={() => { onSelectView('ask_rag'); onCloseMobile(); }} className={navBtnClass(activeView === 'ask_rag')}>
               <div className="flex items-center gap-2.5">
                 <Sparkles className="w-4 h-4 text-amber-400" />
                 <span>Ask Your Mail (RAG)</span>
@@ -280,160 +294,127 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <span className="text-[10px] font-mono text-amber-300/80">AI</span>
             </button>
 
-            {/* Storage Analyzer & Clean */}
-            <button
-              onClick={() => {
-                onSelectView('storage_analyzer');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                activeView === 'storage_analyzer'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100'
-              }`}
-            >
+            <button onClick={() => { onSelectView('tasks'); onCloseMobile(); }} className={navBtnClass(activeView === 'tasks')}>
               <div className="flex items-center gap-2.5">
-                <HardDrive className="w-4 h-4 text-sky-400" />
-                <span>Storage & Unsubscribe</span>
+                <Kanban className="w-4 h-4 text-indigo-400" />
+                <span>Task Board</span>
+              </div>
+              {openTasksCount > 0 && (
+                <span className="text-[10px] font-mono px-1.5 rounded-full bg-slate-800 text-slate-300">{openTasksCount}</span>
+              )}
+            </button>
+
+            <button onClick={() => { onSelectView('follow_ups'); onCloseMobile(); }} className={navBtnClass(activeView === 'follow_ups')}>
+              <div className="flex items-center gap-2.5">
+                <Clock className="w-4 h-4 text-amber-400" />
+                <span>Follow-Ups &amp; Later</span>
+              </div>
+              {pendingFollowUpsCount > 0 && (
+                <span className="text-[10px] font-mono px-1.5 rounded-full bg-amber-950 text-amber-300">{pendingFollowUpsCount}</span>
+              )}
+            </button>
+
+            <button onClick={() => { onSelectView('analytics'); onCloseMobile(); }} className={navBtnClass(activeView === 'analytics')}>
+              <div className="flex items-center gap-2.5">
+                <BarChart3 className="w-4 h-4 text-sky-400" />
+                <span>Inbox Analytics</span>
               </div>
             </button>
 
-            {/* Attachment Vault */}
-            <button
-              onClick={() => {
-                onSelectView('attachments');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                activeView === 'attachments'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100'
-              }`}
-            >
+            <button onClick={() => { onSelectView('storage_analyzer'); onCloseMobile(); }} className={navBtnClass(activeView === 'storage_analyzer')}>
+              <div className="flex items-center gap-2.5">
+                <HardDrive className="w-4 h-4 text-sky-400" />
+                <span>Storage &amp; Clean</span>
+              </div>
+            </button>
+
+            <button onClick={() => { onSelectView('attachments'); onCloseMobile(); }} className={navBtnClass(activeView === 'attachments')}>
               <div className="flex items-center gap-2.5">
                 <Paperclip className="w-4 h-4 text-slate-400" />
                 <span>Attachment Vault</span>
               </div>
             </button>
 
-            {/* Contacts */}
-            <button
-              onClick={() => {
-                onSelectView('contacts');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                activeView === 'contacts'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100'
-              }`}
-            >
+            <button onClick={() => { onSelectView('contacts'); onCloseMobile(); }} className={navBtnClass(activeView === 'contacts')}>
               <div className="flex items-center gap-2.5">
                 <Users className="w-4 h-4 text-purple-400" />
-                <span>Contacts & VIPs</span>
+                <span>Contacts &amp; VIPs</span>
               </div>
             </button>
 
-            {/* Native Web-Gmail Sandbox (Feature 3 & Trap 2) */}
-            <button
-              onClick={() => {
-                onSelectView('web_sandbox');
-                onCloseMobile();
-              }}
-              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                activeView === 'web_sandbox'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100'
-              }`}
-            >
+            <button onClick={() => { onSelectView('web_sandbox'); onCloseMobile(); }} className={navBtnClass(activeView === 'web_sandbox')}>
               <div className="flex items-center gap-2.5">
                 <Globe className="w-4 h-4 text-red-400" />
                 <span>Web-Gmail Sandbox</span>
               </div>
-              <span className="text-[10px] font-mono text-red-400/80">PWA</span>
             </button>
           </div>
 
-          {/* Open-Source Donor Power Tools */}
+          {/* Power Tools & Donors */}
           <div className="space-y-0.5 pt-2 border-t border-slate-900">
             <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-slate-500">
-              Open-Source Donors
+              Power Tools &amp; Donors
             </div>
 
-            {/* OmniHarness MCP (Local IPC) */}
-            <button
-              onClick={() => {
-                onOpenMcp();
-                onCloseMobile();
-              }}
-              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:bg-slate-900 hover:text-slate-100 transition-colors"
-            >
+            <button onClick={() => { onOpenAliases(); onCloseMobile(); }} className={navBtnClass(false)}>
+              <div className="flex items-center gap-2.5">
+                <Shield className="w-4 h-4 text-emerald-400" />
+                <span>Alias Shield</span>
+              </div>
+            </button>
+
+            <button onClick={() => { onOpenSnippets(); onCloseMobile(); }} className={navBtnClass(false)}>
+              <div className="flex items-center gap-2.5">
+                <FileText className="w-4 h-4 text-amber-400" />
+                <span>Snippets &amp; Signatures</span>
+              </div>
+            </button>
+
+            <button onClick={() => { onOpenSieve(); onCloseMobile(); }} className={navBtnClass(false)}>
+              <div className="flex items-center gap-2.5">
+                <Filter className="w-4 h-4 text-indigo-400" />
+                <span>Sieve &amp; AI Rules</span>
+              </div>
+            </button>
+
+            <button onClick={() => { onOpenMcp(); onCloseMobile(); }} className={navBtnClass(false)}>
               <div className="flex items-center gap-2.5">
                 <Bot className="w-4 h-4 text-indigo-400" />
                 <span>OmniHarness MCP</span>
               </div>
-              <span className="text-[10px] font-mono text-indigo-400">IPC</span>
             </button>
 
-            {/* Sieve Rules (Claws Mail / RFC 5228) */}
-            <button
-              onClick={() => {
-                onOpenSieve();
-                onCloseMobile();
-              }}
-              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:bg-slate-900 hover:text-slate-100 transition-colors"
-            >
-              <div className="flex items-center gap-2.5">
-                <Filter className="w-4 h-4 text-indigo-400" />
-                <span>Sieve Rules (RFC 5228)</span>
-              </div>
-            </button>
-
-            {/* P2P Sync Hub (iroh) */}
-            <button
-              onClick={() => {
-                onOpenP2pSync();
-                onCloseMobile();
-              }}
-              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:bg-slate-900 hover:text-slate-100 transition-colors"
-            >
+            <button onClick={() => { onOpenP2pSync(); onCloseMobile(); }} className={navBtnClass(false)}>
               <div className="flex items-center gap-2.5">
                 <Network className="w-4 h-4 text-emerald-400" />
                 <span>P2P Sync Hub (iroh)</span>
               </div>
             </button>
 
-            {/* Calendar Agenda (pimalaya/io-calendar) */}
-            <button
-              onClick={() => {
-                onOpenCalendar();
-                onCloseMobile();
-              }}
-              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:bg-slate-900 hover:text-slate-100 transition-colors"
-            >
+            <button onClick={() => { onOpenCalendar(); onCloseMobile(); }} className={navBtnClass(false)}>
               <div className="flex items-center gap-2.5">
                 <Calendar className="w-4 h-4 text-sky-400" />
-                <span>.ics Agenda (pimalaya)</span>
+                <span>.ics Agenda</span>
               </div>
             </button>
 
-            {/* Crash-Loop Watchdog & OTA (self_replace) */}
-            <button
-              onClick={() => {
-                onOpenWatchdog();
-                onCloseMobile();
-              }}
-              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:bg-slate-900 hover:text-slate-100 transition-colors"
-            >
+            <button onClick={() => { onOpenWatchdog(); onCloseMobile(); }} className={navBtnClass(false)}>
               <div className="flex items-center gap-2.5">
                 <Cpu className="w-4 h-4 text-amber-400" />
-                <span>Watchdog & DR (.prev)</span>
+                <span>Watchdog &amp; DR</span>
+              </div>
+            </button>
+
+            <button onClick={() => { onExportAllMbox(); onCloseMobile(); }} className={navBtnClass(false)}>
+              <div className="flex items-center gap-2.5">
+                <Download className="w-4 h-4 text-slate-400" />
+                <span>Export Mailbox (.mbox)</span>
               </div>
             </button>
           </div>
         </div>
 
-        {/* Bottom: Vault Health & Security Status */}
+        {/* Footer Vault Info */}
         <div className="p-3 border-t border-slate-800/80 bg-slate-950/90 text-xs space-y-2">
           <div className="flex items-center justify-between text-[11px] text-slate-400">
             <span className="flex items-center gap-1.5">
@@ -442,28 +423,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
             <span className="text-emerald-400 font-mono text-[10px]">AES-256</span>
           </div>
-
-          {/* Quota bar */}
-          <div className="space-y-1">
-            <div className="flex justify-between text-[10px] text-slate-500 font-mono">
-              <span>Storage Used</span>
-              <span>{(activeAccount.quotaUsedMb / 1024).toFixed(1)} / {(activeAccount.quotaTotalMb / 1024).toFixed(0)} GB</span>
-            </div>
-            <div className="w-full bg-slate-800 rounded-full h-1 overflow-hidden">
-              <div 
-                className="bg-indigo-500 h-full rounded-full transition-all"
-                style={{ width: `${(activeAccount.quotaUsedMb / activeAccount.quotaTotalMb) * 100}%` }}
-              />
-            </div>
+          <div className="w-full bg-slate-800 rounded-full h-1 overflow-hidden">
+            <div
+              className="bg-indigo-500 h-full rounded-full"
+              style={{ width: `${Math.min(100, (activeAccount.quotaUsedMb / activeAccount.quotaTotalMb) * 100)}%` }}
+            />
           </div>
-
-          {/* Proxy Router Info */}
-          <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono pt-1">
-            <span>Proxy: <span className="text-slate-300 uppercase">{activeAccount.proxyType}</span></span>
-            <button 
-              onClick={onOpenSecurity}
-              className="text-indigo-400 hover:text-indigo-300 transition-colors"
-            >
+          <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono">
+            <span>Proxy: {activeAccount.proxyType.toUpperCase()}</span>
+            <button onClick={onOpenSecurity} className="text-indigo-400 hover:text-indigo-300">
               Config
             </button>
           </div>

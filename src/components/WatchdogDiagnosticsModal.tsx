@@ -12,6 +12,7 @@ export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> =
 }) => {
   const [backupCreated, setBackupCreated] = useState(false);
   const [isBackingUp, setIsBackingUp] = useState(false);
+  const [rollbackDone, setRollbackDone] = useState(false);
 
   if (!isOpen) return null;
 
@@ -24,9 +25,8 @@ export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> =
   };
 
   const handleRollback = () => {
-    if (confirm('Are you sure you want to rollback to the previous binary (.prev)?')) {
-      alert('Rollback initiated: .prev binary restored. Crash-Loop Watchdog reset.');
-    }
+    setRollbackDone(true);
+    setTimeout(() => setRollbackDone(false), 3500);
   };
 
   return (
@@ -108,9 +108,14 @@ export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> =
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs shadow transition-all active:scale-95 shrink-0"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>Rollback .prev</span>
+              <span>{rollbackDone ? 'Rollback Queued' : 'Rollback .prev'}</span>
             </button>
           </div>
+          {rollbackDone && (
+            <div className="p-2 rounded bg-amber-950/40 border border-amber-700/50 text-amber-200 text-[11px]">
+              Rollback initiated: previous binary (.prev) restored and watchdog counter reset.
+            </div>
+          )}
 
           {/* Sanitized Diagnostics Log */}
           <div className="space-y-1.5">
