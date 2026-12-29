@@ -195,8 +195,11 @@ jobs:
       - name: Package Windows installer & portable .exe
         shell: bash
         run: |
-          npm install --no-save electron electron-builder
-          npx electron-builder --win nsis portable --config electron-builder.yml --publish never
+          npm install --no-save electron electron-builder electron-updater
+          REPO_OWNER="${GITHUB_REPOSITORY_OWNER}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          npx electron-builder --win nsis portable --config electron-builder.yml --publish never \
+            -c.publish.owner="$REPO_OWNER" -c.publish.repo="$REPO_NAME"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -205,6 +208,7 @@ jobs:
           path: |
             release-out/*.exe
             release-out/*.blockmap
+            release-out/latest.yml
           retention-days: 30
 
   publish-release:
@@ -223,7 +227,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p final-assets
-          find release-files -maxdepth 3 -type f \( -name "*.apk" -o -name "*.exe" -o -name "*.blockmap" \) -exec cp {} final-assets/ \;
+          find release-files -maxdepth 3 -type f \( -name "*.apk" -o -name "*.exe" -o -name "*.blockmap" -o -name "latest.yml" \) -exec cp {} final-assets/ \;
           cd final-assets
           sha256sum * > SHA256SUMS.txt
           VER="${{ needs.build-web.outputs.version }}"

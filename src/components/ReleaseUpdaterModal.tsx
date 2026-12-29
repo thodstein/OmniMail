@@ -63,6 +63,8 @@ interface ReleaseUpdaterModalProps {
   privacyMode: PrivacyGateMode;
   swUpdateReady: boolean;
   onApplySwUpdate: () => void;
+  desktopUpdate?: import('../types/updater').DesktopUpdaterStatus | null;
+  onInstallDesktopUpdate?: () => void;
 }
 
 export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
@@ -75,6 +77,8 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
   privacyMode,
   swUpdateReady,
   onApplySwUpdate,
+  desktopUpdate,
+  onInstallDesktopUpdate,
 }) => {
   const [repoInput, setRepoInput] = useState(config.repo);
   const [digest, setDigest] = useState<ReleaseDigest | null>(null);
@@ -203,6 +207,30 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
 
         {/* Body */}
         <div className="p-5 overflow-y-auto space-y-4 text-xs select-text">
+          {/* Desktop In-Place Update Banner (Windows electron-updater) */}
+          {desktopUpdate && (desktopUpdate.state === 'downloading' || desktopUpdate.state === 'downloaded' || desktopUpdate.state === 'available') && (
+            <div className="p-3 rounded-xl bg-sky-950/40 border border-sky-600/50 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-sky-200">
+                <Monitor className="w-4 h-4 text-sky-400 shrink-0" />
+                <span>
+                  {desktopUpdate.state === 'downloaded'
+                    ? `Desktop update v${desktopUpdate.version || ''} downloaded and ready to install in-place.`
+                    : desktopUpdate.state === 'downloading'
+                    ? `Downloading desktop update in background: ${desktopUpdate.percent || 0}%`
+                    : `New desktop version v${desktopUpdate.version || ''} found — downloading automatically.`}
+                </span>
+              </div>
+              {desktopUpdate.state === 'downloaded' && onInstallDesktopUpdate && (
+                <button
+                  onClick={onInstallDesktopUpdate}
+                  className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold shrink-0"
+                >
+                  Restart &amp; Install
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Web/PWA SW Update Banner */}
           {swUpdateReady && (
             <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-600/50 flex items-center justify-between gap-3">

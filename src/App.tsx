@@ -294,6 +294,7 @@ export default function App() {
   });
   const [swUpdateReady, setSwUpdateReady] = useState(false);
   const [waitingSw, setWaitingSw] = useState<ServiceWorker | null>(null);
+  const [desktopUpdate, setDesktopUpdate] = useState<import('./types/updater').DesktopUpdaterStatus | null>(null);
 
   useEffect(() => {
     localStorage.setItem('omnimail_updater_config', JSON.stringify(updaterConfig));
@@ -372,12 +373,14 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Register lightweight auto-updating Service Worker for PWA shell updates
+  // Register lightweight auto-updating Service Worker & check on tab focus
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    let regRef: ServiceWorkerRegistration | null = null;
     navigator.serviceWorker
       .register('/sw.js')
       .then((reg) => {
+        regRef = reg;
         if (reg.waiting) {
           setWaitingSw(reg.waiting);
           setSwUpdateReady(true);
@@ -396,9 +399,29 @@ export default function App() {
       .catch(() => {
         // Service Worker optional in restricted frames
       });
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        regRef?.update().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  const hasUpdateAvailable = releaseCheck.status === 'update_available' || swUpdateReady;
+  // Subscribe to Electron in-place auto-updater when running as Windows desktop app
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.omnimailUpdater : undefined;
+    if (!bridge?.onStatus) return;
+    return bridge.onStatus((status) => setDesktopUpdate(status));
+  }, []);
+
+  const hasUpdateAvailable =
+    releaseCheck.status === 'update_available' ||
+    swUpdateReady ||
+    desktopUpdate?.state === 'available' ||
+    desktopUpdate?.state === 'downloading' ||
+    desktopUpdate?.state === 'downloaded';
 
   // Focus & Sync
   const [focusModeActive, setFocusModeActive] = useState(false);
@@ -1541,6 +1564,10 @@ export default function App() {
         onApplySwUpdate={() => {
           waitingSw?.postMessage({ type: 'SKIP_WAITING' });
           window.location.reload();
+        }}
+        desktopUpdate={desktopUpdate}
+        onInstallDesktopUpdate={() => {
+          window.omnimailUpdater?.quitAndInstall();
         }}
       />
       <McpServerModal isOpen={isMcpOpen} onClose={() => setIsMcpOpen(false)} emails={emails} />
