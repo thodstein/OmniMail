@@ -1,9 +1,20 @@
 import React, { useState } from 'react';
-import { Kanban, Plus, Trash2, ArrowRight, ArrowLeft, Mail, CheckCircle2, Clock } from 'lucide-react';
+import { Kanban, Plus, Trash2, ArrowRight, ArrowLeft, Mail, CheckCircle2, Clock, Download, Sparkles, Loader2, AlertTriangle } from 'lucide-react';
 import { MailTask } from '../types/mail';
+import { computeTaskStats, exportTasksToMarkdown } from '../logic/aliasAndExport';
+import { triggerTextDownload } from '../logic/emlExporter';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+
+interface TaskFocusPlan {
+  focusHeadline: string;
+  orderedIds: string[];
+  quickWins: string[];
+  riskNote: string;
+}
 
 interface TaskBoardViewProps {
   tasks: MailTask[];
+  privacyMode?: PrivacyGateMode;
   onAddTask: (task: Omit<MailTask, 'id' | 'createdAt'>) => void;
   onUpdateStatus: (taskId: string, status: MailTask['status']) => void;
   onDeleteTask: (taskId: string) => void;
@@ -18,6 +29,7 @@ const COLUMNS: Array<{ id: MailTask['status']; title: string; accent: string }> 
 
 export const TaskBoardView: React.FC<TaskBoardViewProps> = ({
   tasks,
+  privacyMode = 'PiiRedactedCloud',
   onAddTask,
   onUpdateStatus,
   onDeleteTask,
@@ -26,6 +38,13 @@ export const TaskBoardView: React.FC<TaskBoardViewProps> = ({
   const [title, setTitle] = useState('');
   const [deadline, setDeadline] = useState('');
   const [priority, setPriority] = useState<MailTask['priority']>('medium');
+  const [priorityFilter, setPriorityFilter] = useState<'all' | MailTask['priority']>('all');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [focusPlan, setFocusPlan] = useState<TaskFocusPlan | null>(null);
+
+  const stats = computeTaskStats(tasks);
+  const visibleTasks = priorityFilter === 'all' ? tasks : tasks.filter((t) => t.priority === priorityFilter);
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -55,10 +74,103 @@ export const TaskBoardView: React.FC<TaskBoardViewProps> = ({
             </p>
           </div>
         </div>
-        <div className="text-xs font-mono text-slate-400">
-          {tasks.filter((t) => t.status !== 'done').length} open · {tasks.filter((t) => t.status === 'done').length} completed
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="text-xs font-mono text-slate-400 mr-1">
+            {stats.open} open · {stats.completionPct}% done
+          </div>
+          <button
+            onClick={() => {
+              const md = exportTasksToMarkdown(tasks);
+              triggerTextDownload('omnimail_tasks.md', md, 'text/markdown;charset=utf-8');
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium"
+            title="Export Kanban board as Markdown checklist"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export .md</span>
+          </button>
+          <button
+            disabled={aiLoading || stats.open === 0}
+            onClick={async () => {
+              setAiLoading(true);
+              setAiError(null);
+              try {
+                const openText = tasks
+                  .filter((t) => t.status !== 'done')
+                  .map((t) => `[ID: ${t.id}] "${t.title}" | Priority: ${t.priority} | Due: ${t.deadline || 'none'} | Status: ${t.status}`)
+                  .join('\n');
+                const res = await runAiTask<TaskFocusPlan>('prioritize_tasks', { text: openText }, privacyMode);
+                if (res.data) setFocusPlan(res.data);
+              } catch (err: unknown) {
+                setAiError(err instanceof Error ? err.message : 'AI prioritization failed.');
+              } finally {
+                setAiLoading(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold shadow"
+          >
+            {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+            <span>AI Focus Plan</span>
+          </button>
         </div>
       </div>
+
+      {/* Progress & Filter Bar */}
+      <div className="px-6 py-2 bg-slate-950/80 border-b border-slate-800/60 flex items-center justify-between gap-4 flex-wrap">
+        <div className="flex items-center gap-1.5 text-[11px]">
+          <span className="text-slate-500 mr-1">Filter:</span>
+          {(['all', 'high', 'medium', 'low'] as const).map((p) => (
+            <button
+              key={p}
+              onClick={() => setPriorityFilter(p)}
+              className={`px-2 py-0.5 rounded capitalize border transition-colors ${
+                priorityFilter === p
+                  ? 'bg-indigo-600 border-indigo-500 text-white'
+                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {p}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-2 min-w-[180px]">
+          <div className="flex-1 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+            <div className="h-full bg-emerald-500 rounded-full transition-all" style={{ width: `${stats.completionPct}%` }} />
+          </div>
+          <span className="text-[10px] font-mono text-emerald-300">{stats.completionPct}%</span>
+        </div>
+      </div>
+
+      {aiError && (
+        <div className="mx-6 mt-3 p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-200 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+          <span>{aiError}</span>
+        </div>
+      )}
+
+      {focusPlan && (
+        <div className="mx-6 mt-3 p-3.5 rounded-xl bg-indigo-950/30 border border-indigo-500/35 text-xs space-y-2 select-text">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-indigo-200 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+              <span>{focusPlan.focusHeadline}</span>
+            </span>
+            <button onClick={() => setFocusPlan(null)} className="text-[11px] text-slate-400 hover:text-slate-200">
+              Dismiss
+            </button>
+          </div>
+          {focusPlan.quickWins.length > 0 && (
+            <div className="text-[11px] text-emerald-200">
+              <strong>Quick wins:</strong> {focusPlan.quickWins.join(' · ')}
+            </div>
+          )}
+          {focusPlan.riskNote && (
+            <div className="text-[11px] text-amber-200">
+              <strong>Risk watch:</strong> {focusPlan.riskNote}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Quick add bar */}
       <form onSubmit={handleCreate} className="px-6 py-3 border-b border-slate-800/70 bg-slate-950 flex items-center gap-2 flex-wrap">
@@ -98,7 +210,7 @@ export const TaskBoardView: React.FC<TaskBoardViewProps> = ({
       <div className="flex-1 overflow-y-auto p-6">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 min-h-full">
           {COLUMNS.map((col) => {
-            const colTasks = tasks.filter((t) => t.status === col.id);
+            const colTasks = visibleTasks.filter((t) => t.status === col.id);
             return (
               <div
                 key={col.id}

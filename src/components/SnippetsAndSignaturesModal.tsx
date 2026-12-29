@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { X, FileText, PenLine, Plus, Trash2, Check } from 'lucide-react';
+import { X, FileText, PenLine, Plus, Trash2, Check, Search, Sparkles, Loader2 } from 'lucide-react';
 import { Account, QuickSnippet } from '../types/mail';
+import { filterSnippets } from '../logic/aliasAndExport';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 
 interface SnippetsAndSignaturesModalProps {
   isOpen: boolean;
@@ -8,6 +10,7 @@ interface SnippetsAndSignaturesModalProps {
   accounts: Account[];
   snippets: QuickSnippet[];
   signatures: Record<string, string>;
+  privacyMode?: PrivacyGateMode;
   onUpdateSnippets: (next: QuickSnippet[]) => void;
   onUpdateSignature: (accountId: string, text: string) => void;
 }
@@ -18,6 +21,7 @@ export const SnippetsAndSignaturesModal: React.FC<SnippetsAndSignaturesModalProp
   accounts,
   snippets,
   signatures,
+  privacyMode = 'PiiRedactedCloud',
   onUpdateSnippets,
   onUpdateSignature,
 }) => {
@@ -27,6 +31,13 @@ export const SnippetsAndSignaturesModal: React.FC<SnippetsAndSignaturesModalProp
   const [body, setBody] = useState('');
   const [category, setCategory] = useState<QuickSnippet['category']>('business');
   const [savedAccId, setSavedAccId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [polishingAccId, setPolishingAccId] = useState<string | null>(null);
+
+  const visibleSnippets = filterSnippets(snippets, searchQuery);
 
   if (!isOpen) return null;
 
@@ -85,6 +96,53 @@ export const SnippetsAndSignaturesModal: React.FC<SnippetsAndSignaturesModalProp
                 Reusable reply templates available inside the Composer. Supports dynamic tokens: <code className="text-indigo-300">{'{{sender_name}}'}</code>, <code className="text-indigo-300">{'{{my_name}}'}</code>, <code className="text-indigo-300">{'{{date}}'}</code>.
               </p>
 
+              {/* AI Snippet Generator */}
+              <div className="p-3.5 rounded-xl bg-indigo-950/30 border border-indigo-500/30 space-y-2">
+                <div className="flex items-center gap-1.5 font-semibold text-indigo-200">
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>AI Template Writer</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={aiPrompt}
+                    onChange={(e) => setAiPrompt(e.target.value)}
+                    placeholder="Describe template (e.g. 'Polite decline for cold sales pitch')..."
+                    className="flex-1 bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    disabled={aiLoading || !aiPrompt.trim()}
+                    onClick={async () => {
+                      setAiLoading(true);
+                      setAiError(null);
+                      try {
+                        const res = await runAiTask<{ name: string; shortcut: string; category: QuickSnippet['category']; body: string }>(
+                          'generate_snippet',
+                          { instruction: aiPrompt.trim() },
+                          privacyMode
+                        );
+                        if (res.data) {
+                          setName(res.data.name);
+                          setShortcut(res.data.shortcut);
+                          setCategory(res.data.category);
+                          setBody(res.data.body);
+                          setAiPrompt('');
+                        }
+                      } catch (err: unknown) {
+                        setAiError(err instanceof Error ? err.message : 'AI template generation failed.');
+                      } finally {
+                        setAiLoading(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold shrink-0"
+                  >
+                    {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                    <span>Generate</span>
+                  </button>
+                </div>
+                {aiError && <div className="text-[11px] text-red-300">{aiError}</div>}
+              </div>
+
               <form onSubmit={handleAddSnippet} className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
@@ -130,8 +188,19 @@ export const SnippetsAndSignaturesModal: React.FC<SnippetsAndSignaturesModalProp
                 </div>
               </form>
 
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Filter snippets by name, /shortcut, or text..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-200 outline-none focus:border-indigo-500"
+                />
+              </div>
+
               <div className="space-y-2">
-                {snippets.map((s) => (
+                {visibleSnippets.map((s) => (
                   <div key={s.id} className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -166,11 +235,43 @@ export const SnippetsAndSignaturesModal: React.FC<SnippetsAndSignaturesModalProp
                       <span className="font-semibold text-slate-100">{acc.name}</span>
                       <span className="text-[11px] font-mono text-slate-400">{acc.email}</span>
                     </div>
-                    {savedAccId === acc.id && (
-                      <span className="flex items-center gap-1 text-[10px] text-emerald-400">
-                        <Check className="w-3 h-3" /> Saved
-                      </span>
-                    )}
+                    <div className="flex items-center gap-2">
+                      {savedAccId === acc.id && (
+                        <span className="flex items-center gap-1 text-[10px] text-emerald-400">
+                          <Check className="w-3 h-3" /> Saved
+                        </span>
+                      )}
+                      <button
+                        disabled={polishingAccId === acc.id}
+                        onClick={async () => {
+                          setPolishingAccId(acc.id);
+                          setAiError(null);
+                          try {
+                            const res = await runAiTask(
+                              'signature_polish',
+                              {
+                                sender: `${acc.name} <${acc.email}> (${acc.provider.toUpperCase()})`,
+                                instruction: signatures[acc.id] || 'Clean, minimal sovereign professional signature',
+                              },
+                              privacyMode
+                            );
+                            if (res.text) {
+                              onUpdateSignature(acc.id, res.text);
+                              setSavedAccId(acc.id);
+                              setTimeout(() => setSavedAccId((prev) => (prev === acc.id ? null : prev)), 1500);
+                            }
+                          } catch (err: unknown) {
+                            setAiError(err instanceof Error ? err.message : 'Signature polish failed.');
+                          } finally {
+                            setPolishingAccId(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/30 text-indigo-200 text-[10px] font-medium disabled:opacity-50"
+                      >
+                        {polishingAccId === acc.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                        <span>AI Polish</span>
+                      </button>
+                    </div>
                   </div>
                   <textarea
                     rows={3}

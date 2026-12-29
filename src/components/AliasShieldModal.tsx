@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { X, Shield, Plus, Copy, Check, Trash2, ToggleLeft, ToggleRight } from 'lucide-react';
+import { X, Shield, Plus, Copy, Check, Trash2, ToggleLeft, ToggleRight, Search, Download } from 'lucide-react';
 import { Account, PrivacyAlias } from '../types/mail';
+import { exportAliasesToJson } from '../logic/aliasAndExport';
+import { triggerTextDownload } from '../logic/emlExporter';
 
 interface AliasShieldModalProps {
   isOpen: boolean;
@@ -25,6 +27,18 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
   const [provider, setProvider] = useState<PrivacyAlias['provider']>('SimpleLogin');
   const [targetAccountId, setTargetAccountId] = useState(accounts[0]?.id || 'acc_personal');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const activeCount = aliases.filter((a) => a.active).length;
+  const visibleAliases = aliases.filter((a) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      a.label.toLowerCase().includes(q) ||
+      a.address.toLowerCase().includes(q) ||
+      a.provider.toLowerCase().includes(q)
+    );
+  });
 
   if (!isOpen) return null;
 
@@ -62,9 +76,25 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
               Alias Shield (SimpleLogin / Addy.io / +Suffix)
             </span>
           </div>
-          <button onClick={onClose} className="p-1 rounded text-slate-400 hover:text-slate-100">
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                triggerTextDownload(
+                  'omnimail_aliases_backup.json',
+                  exportAliasesToJson(aliases),
+                  'application/json;charset=utf-8'
+                );
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium"
+              title="Export alias registry as JSON backup"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Export JSON</span>
+            </button>
+            <button onClick={onClose} className="p-1 rounded text-slate-400 hover:text-slate-100">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <div className="p-5 flex-1 overflow-y-auto space-y-4 text-xs">
@@ -114,8 +144,22 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
           </form>
 
           <div className="space-y-2">
-            <h3 className="font-semibold text-slate-200">Active & Paused Aliases ({aliases.length})</h3>
-            {aliases.map((a) => (
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h3 className="font-semibold text-slate-200">
+                Active &amp; Paused Aliases ({activeCount} active / {aliases.length - activeCount} paused)
+              </h3>
+              <div className="relative w-full sm:w-52">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search aliases..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded px-7 py-1 text-[11px] text-slate-200 outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+            {visibleAliases.map((a) => (
               <div
                 key={a.id}
                 className={`p-3 rounded-lg border flex items-center justify-between gap-3 ${

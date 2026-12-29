@@ -33,12 +33,47 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
   onBlock,
 }) => {
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
   const [aiResults, setAiResults] = useState<Record<string, ColdDetectResult>>({});
   const [aiErrors, setAiErrors] = useState<Record<string, string>>({});
 
   const pendingSenders = senders.filter((s) => s.status === 'pending');
   const acceptedCount = senders.filter((s) => s.status === 'accepted').length;
   const blockedCount = senders.filter((s) => s.status === 'blocked').length;
+
+  const handleBatchAudit = async () => {
+    if (pendingSenders.length === 0) return;
+    setBatchLoading(true);
+    setBatchError(null);
+    try {
+      const listText = pendingSenders
+        .map((s) => `[ID: ${s.id}] ${s.name} <${s.email}> | Snippet: "${s.subjectSnippet}"`)
+        .join('\n');
+      const res = await runAiTask<{ results: Array<ColdDetectResult & { senderId: string }> }>(
+        'screener_batch_audit',
+        { text: listText },
+        privacyMode
+      );
+      if (res.data?.results) {
+        const next: Record<string, ColdDetectResult> = { ...aiResults };
+        for (const r of res.data.results) {
+          next[r.senderId] = {
+            isColdOutreach: r.isColdOutreach,
+            coldScore: r.coldScore,
+            intent: r.intent,
+            recommendation: r.recommendation,
+            reason: r.reason,
+          };
+        }
+        setAiResults(next);
+      }
+    } catch (err: unknown) {
+      setBatchError(err instanceof Error ? err.message : 'Batch screener audit failed.');
+    } finally {
+      setBatchLoading(false);
+    }
+  };
 
   const handleAnalyzeSender = async (sender: ScreenerSender) => {
     setAnalyzingId(sender.id);
@@ -84,13 +119,31 @@ export const ScreenerView: React.FC<ScreenerViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-4 text-xs font-mono text-slate-400 pt-2 border-t border-slate-800">
-          <span className="text-emerald-400 font-semibold">{pendingSenders.length} Pending Approval</span>
-          <span>·</span>
-          <span>{acceptedCount} Approved Senders</span>
-          <span>·</span>
-          <span className="text-red-400">{blockedCount} Blocked</span>
+        <div className="flex items-center justify-between gap-3 flex-wrap pt-2 border-t border-slate-800">
+          <div className="flex items-center gap-4 text-xs font-mono text-slate-400">
+            <span className="text-emerald-400 font-semibold">{pendingSenders.length} Pending Approval</span>
+            <span>·</span>
+            <span>{acceptedCount} Approved Senders</span>
+            <span>·</span>
+            <span className="text-red-400">{blockedCount} Blocked</span>
+          </div>
+          {pendingSenders.length > 0 && (
+            <button
+              onClick={handleBatchAudit}
+              disabled={batchLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold shadow"
+            >
+              {batchLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              <span>AI Audit All ({pendingSenders.length})</span>
+            </button>
+          )}
         </div>
+        {batchError && (
+          <div className="mt-2 p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-200 text-xs flex items-center gap-2">
+            <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+            <span>{batchError}</span>
+          </div>
+        )}
       </div>
 
       {/* Senders Queue */}

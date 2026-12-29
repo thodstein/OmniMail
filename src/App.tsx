@@ -1061,6 +1061,7 @@ export default function App() {
         {activeView === 'tasks' && (
           <TaskBoardView
             tasks={tasks}
+            privacyMode={privacyMode}
             onAddTask={handleAddTask}
             onUpdateStatus={(taskId, status) =>
               setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status } : t)))
@@ -1371,6 +1372,7 @@ export default function App() {
         accounts={accounts}
         snippets={snippets}
         signatures={signatures}
+        privacyMode={privacyMode}
         onUpdateSnippets={setSnippets}
         onUpdateSignature={(accId, text) => setSignatures((prev) => ({ ...prev, [accId]: text }))}
       />

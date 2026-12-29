@@ -40,7 +40,11 @@ type AiTaskType =
   | 'digest_newsletter'
   | 'explain_headers'
   | 'suggest_storage_cleanup'
-  | 'draft_follow_up';
+  | 'draft_follow_up'
+  | 'generate_snippet'
+  | 'prioritize_tasks'
+  | 'screener_batch_audit'
+  | 'signature_polish';
 
 const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
   summarize: {
@@ -333,6 +337,47 @@ const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
     },
     required: ['summary', 'reclaimableEstimate', 'recommendations'],
   },
+  generate_snippet: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' },
+      shortcut: { type: 'string', description: 'Short slash command like /followup or /pricing.' },
+      category: { type: 'string', enum: ['business', 'personal', 'support', 'security'] },
+      body: { type: 'string', description: 'Reusable reply template supporting {{sender_name}}, {{my_name}}, {{date}}.' },
+    },
+    required: ['name', 'shortcut', 'category', 'body'],
+  },
+  prioritize_tasks: {
+    type: 'object',
+    properties: {
+      focusHeadline: { type: 'string' },
+      orderedIds: { type: 'array', items: { type: 'string' }, description: 'Open task IDs sorted in recommended execution order.' },
+      quickWins: { type: 'array', items: { type: 'string' } },
+      riskNote: { type: 'string' },
+    },
+    required: ['focusHeadline', 'orderedIds', 'quickWins', 'riskNote'],
+  },
+  screener_batch_audit: {
+    type: 'object',
+    properties: {
+      results: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            senderId: { type: 'string' },
+            isColdOutreach: { type: 'boolean' },
+            coldScore: { type: 'integer' },
+            intent: { type: 'string' },
+            recommendation: { type: 'string', enum: ['allow', 'screen_carefully', 'block'] },
+            reason: { type: 'string' },
+          },
+          required: ['senderId', 'isColdOutreach', 'coldScore', 'intent', 'recommendation', 'reason'],
+        },
+      },
+    },
+    required: ['results'],
+  },
 };
 
 function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { system: string; input: string } {
@@ -474,6 +519,26 @@ function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { syst
         system: 'You are OmniMail Follow-Up Nudge Writer AI. Write a brief, polite, high-response-rate follow-up reminder message (2-4 short sentences) matching the subject language. Return only the ready-to-send email body text with no commentary or markdown fences.',
         input: `Original Subject: ${subject}\nWaiting On: ${sender}\nContext / Due Note: ${userInstruction || emailText}`,
       };
+    case 'generate_snippet':
+      return {
+        system: 'You are OmniMail Reusable Template Designer AI. Create a concise, natural email snippet template matching the user prompt language, incorporating {{sender_name}}, {{my_name}}, and {{date}} tokens where appropriate, plus a short slash shortcut.',
+        input: `Create a reusable email snippet for:\n"${userInstruction}"`,
+      };
+    case 'prioritize_tasks':
+      return {
+        system: 'You are OmniMail Executive Task Prioritizer AI. Order the provided open Kanban task IDs from highest impact/urgency to lowest, identify 1-3 quick wins, and highlight the biggest deadline/blocker risk. Respond concisely in the predominant language of the tasks.',
+        input: `Open Kanban Tasks:\n${emailText}`,
+      };
+    case 'screener_batch_audit':
+      return {
+        system: 'You are OmniMail Bulk Screener Gatekeeper AI. Evaluate EVERY unknown sender listed below for unsolicited cold sales/spam vs legitimate contact. Return one entry per senderId with coldScore (0-100), intent, recommendation (allow | screen_carefully | block), and crisp reason.',
+        input: `Pending Screener Senders:\n${emailText}`,
+      };
+    case 'signature_polish':
+      return {
+        system: 'You are OmniMail Executive Signature Designer AI. Return a clean, understated, plain-text email signature (3-4 lines max, no markdown fences, no commentary) suitable for the given account name, email, and role context.',
+        input: `Account Identity: ${sender}\nExisting Draft / Style Note: ${userInstruction || emailText || 'Clean sovereign professional signature'}`,
+      };
     default:
       return {
         system: 'You are OmniMail AI Assistant.',
@@ -490,7 +555,7 @@ async function startServer() {
     res.json({
       configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
       model: MODEL,
-      featuresCount: 26,
+      featuresCount: 30,
     });
   });
 

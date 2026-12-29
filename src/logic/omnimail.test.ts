@@ -519,4 +519,57 @@ test('headerForensics: estimates storage savings accurately', () => {
   assert.equal(est.pctOfActive, 67);
 });
 
+import {
+  computeTaskStats,
+  exportTasksToMarkdown,
+  exportAliasesToJson,
+  filterSnippets,
+} from './aliasAndExport.ts';
+
+test('aliasAndExport: computes Kanban task statistics accurately', () => {
+  const stats = computeTaskStats([
+    { id: '1', title: 'A', priority: 'high', status: 'todo', createdAt: '' },
+    { id: '2', title: 'B', priority: 'medium', status: 'in_progress', createdAt: '' },
+    { id: '3', title: 'C', priority: 'low', status: 'done', createdAt: '' },
+    { id: '4', title: 'D', priority: 'high', status: 'done', createdAt: '' },
+  ]);
+  assert.equal(stats.total, 4);
+  assert.equal(stats.open, 2);
+  assert.equal(stats.inProgress, 1);
+  assert.equal(stats.done, 2);
+  assert.equal(stats.highPriorityOpen, 1);
+  assert.equal(stats.completionPct, 50);
+});
+
+test('aliasAndExport: exports GitHub-flavored Markdown checklist', () => {
+  const md = exportTasksToMarkdown([
+    { id: '1', title: 'Approve SSO', priority: 'high', deadline: 'Jan 10', status: 'todo', createdAt: '' },
+    { id: '2', title: 'Ship patch', priority: 'low', status: 'done', createdAt: '' },
+  ]);
+  assert.equal(md.includes('- [ ] Approve SSO (priority:high · due:Jan 10)'), true);
+  assert.equal(md.includes('- [x] Ship patch (priority:low)'), true);
+});
+
+test('aliasAndExport: exports Alias Shield registry as structured JSON', () => {
+  const raw = exportAliasesToJson([
+    { id: 'a1', address: 'shop@slmail.me', label: 'Shop', provider: 'SimpleLogin', targetAccountId: 'acc1', active: true, emailsReceived: 3, createdAt: '' },
+    { id: 'a2', address: 'news@anonaddy.me', label: 'News', provider: 'Addy.io', targetAccountId: 'acc1', active: false, emailsReceived: 9, createdAt: '' },
+  ]);
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed.schema, 'omnimail.aliases.v1');
+  assert.equal(parsed.summary.active, 1);
+  assert.equal(parsed.summary.paused, 1);
+});
+
+test('aliasAndExport: filters snippets across name, shortcut, category, and body', () => {
+  const list = [
+    { id: 's1', name: 'Meeting Thanks', shortcut: '/ty', body: 'Thanks for meeting', category: 'business' as const },
+    { id: 's2', name: 'PGP Key', shortcut: '/pgp', body: 'Attached key fingerprint', category: 'security' as const },
+  ];
+  assert.equal(filterSnippets(list, '/pgp').length, 1);
+  assert.equal(filterSnippets(list, 'fingerprint')[0].id, 's2');
+  assert.equal(filterSnippets(list, '').length, 2);
+});
+
+
 
