@@ -57,6 +57,13 @@ import { buildEmlContent, buildMboxContent, triggerTextDownload } from './logic/
 import { parseEmlToMessage, parseMboxToMessages } from './logic/emlImporter';
 import { CalendarEventItem, CalendarRsvpStatus } from './logic/icsParser';
 import { PrivacyGateMode } from './services/aiClient';
+import { ReleaseUpdaterModal, ReleaseCheckResult } from './components/ReleaseUpdaterModal';
+import {
+  DEFAULT_UPDATER_CONFIG,
+  UpdaterConfig,
+  isValidGithubRepo,
+  shouldAutoCheck,
+} from './logic/releaseUpdater';
 import { RotateCcw, CheckCircle, ArrowLeft } from 'lucide-react';
 
 const DEFAULT_LABELS: CustomLabel[] = [
@@ -272,8 +279,126 @@ export default function App() {
   const [isAliasesOpen, setIsAliasesOpen] = useState(false);
   const [isSnippetsOpen, setIsSnippetsOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const [isUpdatesOpen, setIsUpdatesOpen] = useState(false);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [mobileViewingReader, setMobileViewingReader] = useState(false);
+
+  // Auto-Updater & GitHub Releases State
+  const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfig>(() =>
+    loadJson<UpdaterConfig>('omnimail_updater_config', DEFAULT_UPDATER_CONFIG)
+  );
+  const [releaseCheck, setReleaseCheck] = useState<ReleaseCheckResult>({
+    status: 'idle',
+    latest: null,
+    releases: [],
+  });
+  const [swUpdateReady, setSwUpdateReady] = useState(false);
+  const [waitingSw, setWaitingSw] = useState<ServiceWorker | null>(null);
+
+  useEffect(() => {
+    localStorage.setItem('omnimail_updater_config', JSON.stringify(updaterConfig));
+  }, [updaterConfig]);
+
+  const checkForUpdates = React.useCallback(async (override?: UpdaterConfig) => {
+    const cfg = override || updaterConfig;
+    const repo = cfg.repo.trim();
+    if (!repo || !isValidGithubRepo(repo)) {
+      setReleaseCheck({ status: 'unconfigured', latest: null, releases: [] });
+      return;
+    }
+    setReleaseCheck((prev) => ({ ...prev, status: 'checking' }));
+    try {
+      const qs = new URLSearchParams({ repo, channel: cfg.channel });
+      const res = await fetch(`/api/releases/check?${qs.toString()}`);
+      const data = await res.json().catch(() => ({}));
+      const checkedAt = new Date().toISOString();
+      setUpdaterConfig((prev) => ({ ...prev, lastCheckedAt: checkedAt }));
+      if (!res.ok || !data?.ok) {
+        setReleaseCheck({
+          status: 'error',
+          repo,
+          latest: null,
+          releases: [],
+          error: data?.error || `Update check failed (${res.status})`,
+        });
+        return;
+      }
+      setReleaseCheck({
+        status: data.status,
+        repo: data.repo || repo,
+        latest: data.latest || null,
+        releases: Array.isArray(data.releases) ? data.releases : [],
+      });
+    } catch (err: unknown) {
+      setReleaseCheck({
+        status: 'error',
+        repo,
+        latest: null,
+        releases: [],
+        error: err instanceof Error ? err.message : 'Unable to reach update server.',
+      });
+    }
+  }, [updaterConfig]);
+
+  // Hydrate default GitHub repo from server env & run scheduled auto-check
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/releases/config');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!active) return;
+        const effectiveRepo = updaterConfig.repo.trim() || (typeof data?.defaultRepo === 'string' ? data.defaultRepo : '');
+        if (!updaterConfig.repo.trim() && effectiveRepo) {
+          const nextCfg = { ...updaterConfig, repo: effectiveRepo };
+          setUpdaterConfig(nextCfg);
+          if (nextCfg.autoCheck && shouldAutoCheck(nextCfg.lastCheckedAt, nextCfg.intervalMinutes)) {
+            await checkForUpdates(nextCfg);
+          }
+          return;
+        }
+        if (updaterConfig.autoCheck && effectiveRepo && shouldAutoCheck(updaterConfig.lastCheckedAt, updaterConfig.intervalMinutes)) {
+          await checkForUpdates(updaterConfig);
+        }
+      } catch {
+        // Silently ignore offline startup config fetch
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    // Run once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Register lightweight auto-updating Service Worker for PWA shell updates
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then((reg) => {
+        if (reg.waiting) {
+          setWaitingSw(reg.waiting);
+          setSwUpdateReady(true);
+        }
+        reg.addEventListener('updatefound', () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener('statechange', () => {
+            if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+              setWaitingSw(installing);
+              setSwUpdateReady(true);
+            }
+          });
+        });
+      })
+      .catch(() => {
+        // Service Worker optional in restricted frames
+      });
+  }, []);
+
+  const hasUpdateAvailable = releaseCheck.status === 'update_available' || swUpdateReady;
 
   // Focus & Sync
   const [focusModeActive, setFocusModeActive] = useState(false);
@@ -800,6 +925,8 @@ export default function App() {
           showStatusToast(focusModeActive ? 'Focus Mode disabled.' : 'Focus Mode enabled (VIP bypass only).');
         }}
         onOpenSecurity={() => setIsSecurityModalOpen(true)}
+        onOpenUpdates={() => setIsUpdatesOpen(true)}
+        hasUpdateAvailable={hasUpdateAvailable}
         onToggleMobileSidebar={() => setIsMobileSidebarOpen(!isMobileSidebarOpen)}
       />
 
@@ -843,6 +970,8 @@ export default function App() {
           onImportMailFile={handleImportMailFile}
           onOpenSecurity={() => setIsSecurityModalOpen(true)}
           onOpenSieve={() => setIsSieveOpen(true)}
+          onOpenUpdates={() => setIsUpdatesOpen(true)}
+          hasUpdateAvailable={hasUpdateAvailable}
           onOpenP2pSync={() => setIsP2pSyncOpen(true)}
           onOpenCalendar={() => setIsCalendarOpen(true)}
           onOpenWatchdog={() => setIsWatchdogOpen(true)}
@@ -1314,6 +1443,7 @@ export default function App() {
         onOpenAliases={() => setIsAliasesOpen(true)}
         onOpenSnippets={() => setIsSnippetsOpen(true)}
         onOpenShortcuts={() => setIsShortcutsOpen(true)}
+        onOpenUpdates={() => setIsUpdatesOpen(true)}
         onExportMbox={() => handleExportMbox()}
       />
 
@@ -1394,7 +1524,25 @@ export default function App() {
         }}
         onNotify={showStatusToast}
       />
-      <WatchdogDiagnosticsModal isOpen={isWatchdogOpen} onClose={() => setIsWatchdogOpen(false)} />
+      <WatchdogDiagnosticsModal
+        isOpen={isWatchdogOpen}
+        onClose={() => setIsWatchdogOpen(false)}
+        onOpenUpdates={() => setIsUpdatesOpen(true)}
+      />
+      <ReleaseUpdaterModal
+        isOpen={isUpdatesOpen}
+        onClose={() => setIsUpdatesOpen(false)}
+        config={updaterConfig}
+        onUpdateConfig={setUpdaterConfig}
+        checkResult={releaseCheck}
+        onCheckNow={checkForUpdates}
+        privacyMode={privacyMode}
+        swUpdateReady={swUpdateReady}
+        onApplySwUpdate={() => {
+          waitingSw?.postMessage({ type: 'SKIP_WAITING' });
+          window.location.reload();
+        }}
+      />
       <McpServerModal isOpen={isMcpOpen} onClose={() => setIsMcpOpen(false)} emails={emails} />
 
       <PanicLockOverlay

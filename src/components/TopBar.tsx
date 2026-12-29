@@ -10,7 +10,9 @@ import {
   SlidersHorizontal,
   Menu,
   Keyboard,
+  ArrowUpCircle,
 } from 'lucide-react';
+import { CURRENT_APP_VERSION } from '../logic/releaseUpdater';
 import { Account } from '../types/mail';
 import { PrivacyGateMode } from '../services/aiClient';
 
@@ -29,6 +31,8 @@ interface TopBarProps {
   focusModeActive: boolean;
   onToggleFocusMode: () => void;
   onOpenSecurity: () => void;
+  onOpenUpdates?: () => void;
+  hasUpdateAvailable?: boolean;
   onToggleMobileSidebar: () => void;
 }
 
@@ -48,6 +52,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   focusModeActive,
   onToggleFocusMode,
   onOpenSecurity,
+  onOpenUpdates,
+  hasUpdateAvailable,
   onToggleMobileSidebar,
 }) => {
   const [showOpsHint, setShowOpsHint] = React.useState(false);
@@ -163,6 +169,21 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin text-indigo-400' : ''}`} />
         </button>
+
+        {onOpenUpdates && (
+          <button
+            onClick={onOpenUpdates}
+            className={`hidden md:flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-mono border transition-colors ${
+              hasUpdateAvailable
+                ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/70'
+                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+            }`}
+            title={hasUpdateAvailable ? 'Update available — open Auto-Updater & Releases' : 'Auto-Updater & GitHub Releases'}
+          >
+            <ArrowUpCircle className={`w-3.5 h-3.5 ${hasUpdateAvailable ? 'text-emerald-400 animate-pulse' : ''}`} />
+            <span>{hasUpdateAvailable ? 'Update' : `v${CURRENT_APP_VERSION}`}</span>
+          </button>
+        )}
 
         <button
           onClick={onOpenSecurity}

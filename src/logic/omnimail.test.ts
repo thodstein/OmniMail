@@ -571,5 +571,49 @@ test('aliasAndExport: filters snippets across name, shortcut, category, and body
   assert.equal(filterSnippets(list, '').length, 2);
 });
 
+import {
+  isValidGithubRepo,
+  compareSemver,
+  classifyReleaseAssets,
+  shouldAutoCheck,
+} from './releaseUpdater.ts';
 
+test('releaseUpdater: validates GitHub owner/repo slugs safely', () => {
+  assert.equal(isValidGithubRepo('acme-org/omnimail'), true);
+  assert.equal(isValidGithubRepo('user_1/Omni.Mail-2'), true);
+  assert.equal(isValidGithubRepo('https://github.com/acme/omnimail'), false);
+  assert.equal(isValidGithubRepo('../evil/repo'), false);
+  assert.equal(isValidGithubRepo('only-one-part'), false);
+});
 
+test('releaseUpdater: compares semantic versions including prerelease tags', () => {
+  assert.equal(compareSemver('v1.8.0', '1.7.0') > 0, true);
+  assert.equal(compareSemver('1.7.0', '1.7.0'), 0);
+  assert.equal(compareSemver('1.7.0-beta.2', '1.7.0-beta.10') < 0, true);
+  assert.equal(compareSemver('1.7.0', '1.7.0-beta.1') > 0, true);
+  assert.equal(compareSemver('1.6.9', '1.7.0') < 0, true);
+});
+
+test('releaseUpdater: classifies Android APK, Windows installers, and checksum assets', () => {
+  const classified = classifyReleaseAssets([
+    { name: 'OmniMail-v1.8.0-android-debug.apk', sizeBytes: 1000, downloadUrl: 'https://github.com/a/b/debug.apk' },
+    { name: 'OmniMail-v1.8.0-android.apk', sizeBytes: 2000, downloadUrl: 'https://github.com/a/b/release.apk' },
+    { name: 'OmniMail-1.8.0-win-x64-nsis.exe', sizeBytes: 3000, downloadUrl: 'https://github.com/a/b/setup.exe' },
+    { name: 'OmniMail-1.8.0-win-x64-portable.exe', sizeBytes: 2500, downloadUrl: 'https://github.com/a/b/portable.exe' },
+    { name: 'SHA256SUMS.txt', sizeBytes: 200, downloadUrl: 'https://github.com/a/b/SHA256SUMS.txt' },
+    { name: 'latest.json', sizeBytes: 120, downloadUrl: 'https://github.com/a/b/latest.json' },
+  ]);
+  assert.equal(classified.androidApk?.name, 'OmniMail-v1.8.0-android.apk');
+  assert.equal(classified.windowsInstaller?.name, 'OmniMail-1.8.0-win-x64-nsis.exe');
+  assert.equal(classified.windowsPortable?.name, 'OmniMail-1.8.0-win-x64-portable.exe');
+  assert.equal(classified.checksums?.name, 'SHA256SUMS.txt');
+  assert.equal(classified.other.length, 1);
+});
+
+test('releaseUpdater: schedules automatic update checks properly', () => {
+  const now = Date.parse('2026-12-29T12:00:00Z');
+  assert.equal(shouldAutoCheck(null, 60, now), true);
+  assert.equal(shouldAutoCheck('2026-12-29T11:30:00Z', 60, now), false);
+  assert.equal(shouldAutoCheck('2026-12-29T10:30:00Z', 60, now), true);
+  assert.equal(shouldAutoCheck(null, 0, now), false);
+});

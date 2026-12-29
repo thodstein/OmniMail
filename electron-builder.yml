@@ -1,0 +1,26 @@
+appId: app.omnimail.sovereign
+productName: OmniMail
+directories:
+  output: release-out
+files:
+  - dist/**/*
+  - electron/main.cjs
+  - package.json
+extraMetadata:
+  main: electron/main.cjs
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: OmniMail-${version}-win-${arch}-${target}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+publish:
+  provider: github
+  releaseType: release

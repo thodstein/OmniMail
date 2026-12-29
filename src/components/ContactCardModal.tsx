@@ -21,6 +21,14 @@ interface ContactInsights {
   suggestedNextStep: string;
 }
 
+interface ContactCategoryResult {
+  suggestedGroup: string;
+  recommendVip: boolean;
+  confidence: number;
+  dossierNote: string;
+  reason: string;
+}
+
 interface ContactCardModalProps {
   contact: Contact | null;
   isOpen: boolean;
@@ -47,12 +55,15 @@ export const ContactCardModal: React.FC<ContactCardModalProps> = ({
   const [insights, setInsights] = useState<ContactInsights | null>(null);
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsError, setInsightsError] = useState<string | null>(null);
+  const [categoryResult, setCategoryResult] = useState<ContactCategoryResult | null>(null);
+  const [categoryLoading, setCategoryLoading] = useState(false);
 
   useEffect(() => {
     setNotes(contact?.notes || '');
     setIsEditingNotes(false);
     setInsights(null);
     setInsightsError(null);
+    setCategoryResult(null);
   }, [contact?.id, contact?.notes]);
 
   if (!isOpen || !contact) return null;
@@ -145,20 +156,94 @@ export const ContactCardModal: React.FC<ContactCardModalProps> = ({
 
           {/* AI Relationship Intelligence (#13) */}
           <div className="p-3.5 rounded-xl bg-indigo-950/30 border border-indigo-500/30 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <span className="font-semibold text-indigo-200 flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
                 <span>AI Relationship Dossier</span>
               </span>
-              <button
-                onClick={handleAnalyzeRelationship}
-                disabled={insightsLoading}
-                className="flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-semibold"
-              >
-                {insightsLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
-                <span>{insights ? 'Refresh' : 'Analyze History'}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={async () => {
+                    setCategoryLoading(true);
+                    setInsightsError(null);
+                    try {
+                      const history = emailsWithContact
+                        .slice(0, 6)
+                        .map((m) => `${m.subject}: ${m.bodyPlain.slice(0, 220)}`)
+                        .join('\n---\n');
+                      const res = await runAiTask<ContactCategoryResult>(
+                        'categorize_contact',
+                        {
+                          sender: `${contact.name} <${contact.email}>`,
+                          organization: contact.organization || 'unknown',
+                          text: history || `Contact name: ${contact.name}, email: ${contact.email}`,
+                        },
+                        privacyMode
+                      );
+                      if (res.data) setCategoryResult(res.data);
+                    } catch (err: unknown) {
+                      setInsightsError(err instanceof Error ? err.message : 'Contact classification failed.');
+                    } finally {
+                      setCategoryLoading(false);
+                    }
+                  }}
+                  disabled={categoryLoading}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 disabled:opacity-50 text-emerald-200 text-[11px] font-semibold"
+                >
+                  {categoryLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Star className="w-3 h-3" />}
+                  <span>AI Auto-Tag</span>
+                </button>
+                <button
+                  onClick={handleAnalyzeRelationship}
+                  disabled={insightsLoading}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-semibold"
+                >
+                  {insightsLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                  <span>{insights ? 'Refresh' : 'Analyze History'}</span>
+                </button>
+              </div>
             </div>
+
+            {categoryResult && (
+              <div className="p-2.5 rounded-lg bg-slate-950 border border-emerald-700/40 space-y-1.5 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/50 font-mono text-[10px]">
+                      {categoryResult.suggestedGroup}
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {categoryResult.confidence}% conf
+                    </span>
+                    {categoryResult.recommendVip && (
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700/50">
+                        VIP Recommended
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {categoryResult.recommendVip && !contact.vip && (
+                      <button
+                        onClick={() => onToggleVip(contact.id)}
+                        className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-semibold"
+                      >
+                        Mark VIP
+                      </button>
+                    )}
+                    <button
+                      onClick={() => {
+                        setNotes(categoryResult.dossierNote);
+                        onSaveNotes(contact.id, categoryResult.dossierNote);
+                      }}
+                      className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-semibold"
+                    >
+                      Save Note
+                    </button>
+                  </div>
+                </div>
+                <div className="text-slate-300">{categoryResult.reason}</div>
+                <div className="text-slate-400 font-mono text-[10px]">{categoryResult.dossierNote}</div>
+              </div>
+            )}
 
             {insightsError && (
               <div className="p-2 rounded bg-red-500/10 border border-red-500/30 text-red-200 flex items-start gap-1.5 text-[11px]">

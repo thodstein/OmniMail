@@ -130,6 +130,7 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
     trustVerdict: 'authentic' | 'review' | 'spoof_risk';
   } | null>(null);
   const [copiedHeaders, setCopiedHeaders] = useState(false);
+  const [quickReplyAiLoading, setQuickReplyAiLoading] = useState(false);
 
   useEffect(() => {
     setUnsubscribed(false);
@@ -1028,6 +1029,37 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
               placeholder={`Quick reply to ${email.from.name}... (Enter to queue Undo-Send)`}
               className="flex-1 bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none px-1.5"
             />
+            <button
+              type="button"
+              disabled={quickReplyAiLoading}
+              onClick={async () => {
+                setQuickReplyAiLoading(true);
+                try {
+                  const res = await runAiTask(
+                    'compose_quick_reply',
+                    {
+                      sender: `${email.from.name} <${email.from.email}>`,
+                      subject: email.subject,
+                      text: email.bodyPlain.slice(0, 1200),
+                      instruction: quickReplyText.trim() || undefined,
+                    },
+                    privacyMode
+                  );
+                  if (res.text) {
+                    setQuickReplyText(res.text.trim());
+                  }
+                } catch (err: unknown) {
+                  onNotify(err instanceof Error ? err.message : 'Quick reply AI failed.');
+                } finally {
+                  setQuickReplyAiLoading(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/30 text-[11px] text-indigo-200 font-medium disabled:opacity-50 shrink-0"
+              title="Draft a short AI reply (uses your text as a hint if present)"
+            >
+              {quickReplyAiLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+              <span>AI Reply</span>
+            </button>
             <button
               onClick={() => onReply(email, quickReplyText || undefined)}
               className="px-2 py-1 rounded text-[11px] text-slate-400 hover:text-slate-100 hover:bg-slate-800"

@@ -4,11 +4,13 @@ import { X, ShieldAlert, RotateCcw, Database, CheckCircle2, FileText, Cpu, Downl
 interface WatchdogDiagnosticsModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onOpenUpdates?: () => void;
 }
 
 export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> = ({
   isOpen,
-  onClose
+  onClose,
+  onOpenUpdates,
 }) => {
   const [backupCreated, setBackupCreated] = useState(false);
   const [isBackingUp, setIsBackingUp] = useState(false);
@@ -56,7 +58,7 @@ export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> =
           <div className="grid grid-cols-2 gap-3 p-4 rounded-xl bg-slate-950 border border-slate-800 font-mono text-[11px]">
             <div>
               <span className="text-slate-500 block">Current Version</span>
-              <span className="text-slate-200 font-bold">OmniMail v1.4.2-sovereign</span>
+              <span className="text-slate-200 font-bold">OmniMail v1.7.0-sovereign</span>
             </div>
             <div>
               <span className="text-slate-500 block">Release Signature</span>
@@ -66,9 +68,22 @@ export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> =
               <span className="text-slate-500 block">Watchdog State</span>
               <span className="text-emerald-400">0 Crashes in 30s (Healthy)</span>
             </div>
-            <div>
-              <span className="text-slate-500 block">Binary Rollback (.prev)</span>
-              <span className="text-slate-400">v1.4.1 (Ready)</span>
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <span className="text-slate-500 block">Binary Rollback (.prev)</span>
+                <span className="text-slate-400">v1.6.0 (Ready)</span>
+              </div>
+              {onOpenUpdates && (
+                <button
+                  onClick={() => {
+                    onClose();
+                    onOpenUpdates();
+                  }}
+                  className="px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 font-sans font-semibold text-[11px] shrink-0"
+                >
+                  Auto-Updater
+                </button>
+              )}
             </div>
           </div>
 

@@ -32,6 +32,7 @@ import {
   Layers,
   Newspaper,
   Plus,
+  ArrowUpCircle,
 } from 'lucide-react';
 import { Account, CustomLabel, EmailFolder } from '../types/mail';
 
@@ -76,6 +77,8 @@ interface SidebarProps {
   onOpenMcp: () => void;
   onOpenAliases: () => void;
   onOpenSnippets: () => void;
+  onOpenUpdates?: () => void;
+  hasUpdateAvailable?: boolean;
   onExportAllMbox: () => void;
   onImportMailFile: (file: File) => void;
   isMobileOpen: boolean;
@@ -109,6 +112,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenMcp,
   onOpenAliases,
   onOpenSnippets,
+  onOpenUpdates,
+  hasUpdateAvailable,
   onExportAllMbox,
   onImportMailFile,
   isMobileOpen,
@@ -487,6 +492,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <span>Watchdog &amp; DR</span>
               </div>
             </button>
+
+            {onOpenUpdates && (
+              <button onClick={() => { onOpenUpdates(); onCloseMobile(); }} className={navBtnClass(false)}>
+                <div className="flex items-center gap-2.5">
+                  <ArrowUpCircle className={`w-4 h-4 ${hasUpdateAvailable ? 'text-emerald-400' : 'text-sky-400'}`} />
+                  <span>Updates &amp; Releases</span>
+                </div>
+                {hasUpdateAvailable && (
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-600/50">
+                    NEW
+                  </span>
+                )}
+              </button>
+            )}
 
             <input
               ref={fileInputRef}

@@ -24,6 +24,7 @@ import {
   Keyboard,
   Download,
   Newspaper,
+  ArrowUpCircle,
 } from 'lucide-react';
 import { EmailFolder } from '../types/mail';
 import { ActiveView } from './Sidebar';
@@ -44,6 +45,7 @@ interface CommandPaletteProps {
   onOpenAliases?: () => void;
   onOpenSnippets?: () => void;
   onOpenShortcuts?: () => void;
+  onOpenUpdates?: () => void;
   onExportMbox?: () => void;
 }
 
@@ -63,6 +65,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenAliases,
   onOpenSnippets,
   onOpenShortcuts,
+  onOpenUpdates,
   onExportMbox,
 }) => {
   const [search, setSearch] = useState('');
@@ -105,6 +108,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     { id: 'p2p_sync', label: 'P2P Mesh Sync Hub (iroh)', icon: <Network className="w-4 h-4 text-emerald-400" />, run: () => { onClose(); onOpenP2pSync?.(); } },
     { id: 'calendar_agenda', label: 'Personal Calendar Agenda (.ics PIM)', icon: <Calendar className="w-4 h-4 text-sky-400" />, run: () => { onClose(); onOpenCalendar?.(); } },
     { id: 'watchdog_dr', label: 'Crash-Loop Watchdog & Disaster Recovery', icon: <Cpu className="w-4 h-4 text-amber-400" />, run: () => { onClose(); onOpenWatchdog?.(); } },
+    { id: 'updates_releases', label: 'Check Updates & GitHub Releases (APK / Windows)', icon: <ArrowUpCircle className="w-4 h-4 text-emerald-400" />, run: () => { onClose(); onOpenUpdates?.(); } },
     { id: 'export_mbox', label: 'Export Full Mailbox (.mbox)', icon: <Download className="w-4 h-4 text-emerald-400" />, run: () => { onClose(); onExportMbox?.(); } },
     { id: 'shortcuts', label: 'Keyboard Shortcuts & Search Operators (?)', icon: <Keyboard className="w-4 h-4 text-slate-300" />, run: () => { onClose(); onOpenShortcuts?.(); } },
     { id: 'panic_lock', label: 'PANIC LOCK (Immediate Memory Zeroize)', icon: <Lock className="w-4 h-4 text-red-400" />, run: () => { onClose(); onTriggerPanicLock(); } },

@@ -1,0 +1,250 @@
+name: Build & Release (Android APK / Windows EXE / Web)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v1.7.0 or v1.7.1-beta.1)"
+        required: true
+        default: "v1.7.0"
+        type: string
+      channel:
+        description: "Update channel"
+        required: true
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - beta
+      build_android:
+        description: "Build Android APK"
+        required: false
+        default: true
+        type: boolean
+      build_windows:
+        description: "Build Windows Desktop (.exe installer + portable)"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "Create/Update GitHub Release tab entry"
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    name: Test & Build Web Bundle
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      do_android: ${{ steps.meta.outputs.do_android }}
+      do_windows: ${{ steps.meta.outputs.do_windows }}
+      do_publish: ${{ steps.meta.outputs.do_publish }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER="${{ github.event.inputs.version }}"
+            CHAN="${{ github.event.inputs.channel }}"
+            DO_ANDROID="${{ github.event.inputs.build_android }}"
+            DO_WINDOWS="${{ github.event.inputs.build_windows }}"
+            DO_PUBLISH="${{ github.event.inputs.publish_release }}"
+          else
+            VER="${GITHUB_REF_NAME}"
+            if [[ "$VER" == *"-"* ]]; then CHAN="beta"; else CHAN="stable"; fi
+            DO_ANDROID="true"
+            DO_WINDOWS="true"
+            DO_PUBLISH="true"
+          fi
+          case "$VER" in v*) ;; *) VER="v$VER" ;; esac
+          if [ "$CHAN" = "beta" ] || [[ "$VER" == *"-"* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "do_android=$DO_ANDROID" >> "$GITHUB_OUTPUT"
+          echo "do_windows=$DO_WINDOWS" >> "$GITHUB_OUTPUT"
+          echo "do_publish=$DO_PUBLISH" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Run unit tests
+        run: npx --yes tsx --test src/logic/omnimail.test.ts
+
+      - name: Type-check
+        run: npm run lint
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Upload web bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnimail-web-dist
+          path: dist/
+          retention-days: 14
+
+  build-android-apk:
+    name: Build Android APK
+    needs: build-web
+    if: needs.build-web.outputs.do_android == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Download built web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: omnimail-web-dist
+          path: dist
+
+      - name: Install Capacitor CLI & Android platform
+        run: |
+          npm install --no-save @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Build APK with Gradle
+        working-directory: android
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > app/release.keystore
+            ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="$PWD/app/release.keystore" \
+              -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="${KEY_PASS:-$KEYSTORE_PASS}"
+            cp app/build/outputs/apk/release/app-release.apk ../OmniMail-${{ needs.build-web.outputs.version }}-android.apk
+            rm -f app/release.keystore
+          else
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk ../OmniMail-${{ needs.build-web.outputs.version }}-android-debug.apk
+          fi
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnimail-android-apk
+          path: OmniMail-*.apk
+          retention-days: 30
+
+  build-windows-exe:
+    name: Build Windows Desktop (.exe)
+    needs: build-web
+    if: needs.build-web.outputs.do_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download built web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: omnimail-web-dist
+          path: dist
+
+      - name: Package Windows installer & portable .exe
+        shell: bash
+        run: |
+          npm install --no-save electron electron-builder
+          npx electron-builder --win nsis portable --config electron-builder.yml --publish never
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnimail-windows-exe
+          path: |
+            release-out/*.exe
+            release-out/*.blockmap
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-web, build-android-apk, build-windows-exe]
+    if: always() && needs.build-web.result == 'success' && needs.build-web.outputs.do_publish == 'true' && (needs.build-android-apk.result == 'success' || needs.build-android-apk.result == 'skipped') && (needs.build-windows-exe.result == 'success' || needs.build-windows-exe.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums & update manifest
+        shell: bash
+        run: |
+          mkdir -p final-assets
+          find release-files -maxdepth 3 -type f \( -name "*.apk" -o -name "*.exe" -o -name "*.blockmap" \) -exec cp {} final-assets/ \;
+          cd final-assets
+          sha256sum * > SHA256SUMS.txt
+          VER="${{ needs.build-web.outputs.version }}"
+          PREREL="${{ needs.build-web.outputs.is_prerelease }}"
+          cat > latest.json <<EOF
+          {
+            "version": "${VER#v}",
+            "tag": "${VER}",
+            "prerelease": ${PREREL},
+            "publishedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          }
+          EOF
+          ls -la
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-web.outputs.version }}
+          name: OmniMail ${{ needs.build-web.outputs.version }}
+          prerelease: ${{ needs.build-web.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: final-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -44,7 +44,11 @@ type AiTaskType =
   | 'generate_snippet'
   | 'prioritize_tasks'
   | 'screener_batch_audit'
-  | 'signature_polish';
+  | 'signature_polish'
+  | 'summarize_release'
+  | 'draft_out_of_office'
+  | 'categorize_contact'
+  | 'compose_quick_reply';
 
 const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
   summarize: {
@@ -378,6 +382,28 @@ const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
     },
     required: ['results'],
   },
+  summarize_release: {
+    type: 'object',
+    properties: {
+      headline: { type: 'string', description: 'Short plain-language summary of the release.' },
+      highlights: { type: 'array', items: { type: 'string' }, description: '3-5 key features or fixes.' },
+      securityFixes: { type: 'array', items: { type: 'string' } },
+      breakingChanges: { type: 'array', items: { type: 'string' } },
+      upgradeUrgency: { type: 'string', enum: ['recommended', 'optional', 'critical'] },
+    },
+    required: ['headline', 'highlights', 'securityFixes', 'breakingChanges', 'upgradeUrgency'],
+  },
+  categorize_contact: {
+    type: 'object',
+    properties: {
+      suggestedGroup: { type: 'string', enum: ['VIP / Executive', 'Engineering', 'Finance / Legal', 'Vendor / Support', 'Newsletter', 'Personal', 'External Prospect'] },
+      recommendVip: { type: 'boolean' },
+      confidence: { type: 'integer', description: '0 to 100 confidence.' },
+      dossierNote: { type: 'string', description: 'One concise private CRM note for this contact.' },
+      reason: { type: 'string' },
+    },
+    required: ['suggestedGroup', 'recommendVip', 'confidence', 'dossierNote', 'reason'],
+  },
 };
 
 function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { system: string; input: string } {
@@ -539,6 +565,26 @@ function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { syst
         system: 'You are OmniMail Executive Signature Designer AI. Return a clean, understated, plain-text email signature (3-4 lines max, no markdown fences, no commentary) suitable for the given account name, email, and role context.',
         input: `Account Identity: ${sender}\nExisting Draft / Style Note: ${userInstruction || emailText || 'Clean sovereign professional signature'}`,
       };
+    case 'summarize_release':
+      return {
+        system: 'You are OmniMail Release Notes Analyst AI. Translate raw GitHub release notes into concise, user-friendly highlights, security fixes, breaking changes, and upgrade urgency. Respond in Russian unless the user explicitly asks for English.',
+        input: `Release Tag: ${subject}\nRelease Notes:\n${emailText || userInstruction}`,
+      };
+    case 'draft_out_of_office':
+      return {
+        system: `You are OmniMail Out-of-Office Auto-Responder AI. Write a polite, crisp, ready-to-use vacation/OOO auto-reply (3-5 sentences, plain text, no markdown fences) in a "${tone}" tone matching the prompt language.`,
+        input: `OOO Instructions (dates, backup contact, expectations):\n${userInstruction || emailText}\n\nAccount Identity: ${sender}`,
+      };
+    case 'categorize_contact':
+      return {
+        system: 'You are OmniMail CRM Contact Classifier AI. Classify the contact into the best group, decide whether to recommend VIP status (bypass Quiet Hours), and write a one-line private dossier note based strictly on the provided metadata and message snippets. Respond in the predominant message language.',
+        input: `Contact: ${sender}\nOrganization: ${String(payload.organization || 'unknown')}\nRecent History:\n${emailText}`,
+      };
+    case 'compose_quick_reply':
+      return {
+        system: `You are OmniMail Inline Quick Reply AI. Write a single concise, natural, ready-to-send reply (1-3 short sentences, plain text, no subject line, no markdown fences) matching the email language. Preserve any [REDACTED_*] tokens verbatim.`,
+        input: `Replying to:\nFrom: ${sender}\nSubject: ${subject}\nBody:\n${emailText}\n\nUser Hint: ${userInstruction || 'Acknowledge clearly and propose the logical next step.'}`,
+      };
     default:
       return {
         system: 'You are OmniMail AI Assistant.',
@@ -551,12 +597,195 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
+  const APP_VERSION = '1.7.0';
+  const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+
+  const isSafeGithubRepo = (slug: string): boolean => {
+    const trimmed = slug.trim();
+    if (!GITHUB_REPO_RE.test(trimmed)) return false;
+    const [owner, repo] = trimmed.split('/');
+    return Boolean(owner && repo && owner !== '.' && owner !== '..' && repo !== '.' && repo !== '..');
+  };
+
+  const compareSemverServer = (a: string, b: string): number => {
+    const parse = (raw: string) => {
+      const m = raw.trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+      return m ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), pre: m[4] ? m[4].split('.') : [] } : null;
+    };
+    const pa = parse(a);
+    const pb = parse(b);
+    if (!pa || !pb) return 0;
+    if (pa.major !== pb.major) return pa.major - pb.major;
+    if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+    if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+    if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+    if (pa.pre.length === 0) return 1;
+    if (pb.pre.length === 0) return -1;
+    const len = Math.max(pa.pre.length, pb.pre.length);
+    for (let i = 0; i < len; i++) {
+      const ia = pa.pre[i];
+      const ib = pb.pre[i];
+      if (ia === undefined) return -1;
+      if (ib === undefined) return 1;
+      const na = /^\d+$/.test(ia) ? Number(ia) : NaN;
+      const nb = /^\d+$/.test(ib) ? Number(ib) : NaN;
+      if (!Number.isNaN(na) && !Number.isNaN(nb) && na !== nb) return na - nb;
+      if (ia !== ib) return ia.localeCompare(ib);
+    }
+    return 0;
+  };
+
+  const isHttpsUrl = (raw: unknown): raw is string => {
+    if (typeof raw !== 'string') return false;
+    try {
+      return new URL(raw).protocol === 'https:';
+    } catch {
+      return false;
+    }
+  };
+
   app.get('/api/ai/status', (_req, res) => {
     res.json({
       configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
       model: MODEL,
-      featuresCount: 30,
+      featuresCount: 34,
+      appVersion: APP_VERSION,
     });
+  });
+
+  app.get('/api/releases/config', (_req, res) => {
+    const rawRepo = (process.env.OMNIMAIL_GITHUB_REPO || '').trim();
+    res.json({
+      currentVersion: APP_VERSION,
+      defaultRepo: isSafeGithubRepo(rawRepo) ? rawRepo : '',
+      hasServerToken: Boolean(process.env.GITHUB_TOKEN),
+    });
+  });
+
+  app.get('/api/releases/check', async (req, res) => {
+    const rawRepo = String(req.query.repo || process.env.OMNIMAIL_GITHUB_REPO || '').trim();
+    const channel = String(req.query.channel || 'stable').trim().toLowerCase();
+
+    if (channel !== 'stable' && channel !== 'beta') {
+      res.status(400).json({ ok: false, error: 'Invalid channel. Use "stable" or "beta".' });
+      return;
+    }
+
+    if (!rawRepo) {
+      res.json({
+        ok: true,
+        status: 'unconfigured',
+        currentVersion: APP_VERSION,
+        channel,
+        latest: null,
+        releases: [],
+      });
+      return;
+    }
+
+    if (!isSafeGithubRepo(rawRepo)) {
+      res.status(400).json({ ok: false, error: 'Invalid repository slug. Expected "owner/repo".' });
+      return;
+    }
+
+    const [owner, repo] = rawRepo.split('/');
+    const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases?per_page=10`;
+    const headers: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': `OmniMail-Updater/${APP_VERSION}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    if (process.env.GITHUB_TOKEN) {
+      headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const ghRes = await fetch(apiUrl, { headers, signal: controller.signal });
+      if (ghRes.status === 404) {
+        res.json({
+          ok: true,
+          status: 'repo_not_found',
+          currentVersion: APP_VERSION,
+          repo: `${owner}/${repo}`,
+          channel,
+          latest: null,
+          releases: [],
+        });
+        return;
+      }
+      if (!ghRes.ok) {
+        res.status(ghRes.status >= 400 && ghRes.status < 600 ? ghRes.status : 502).json({
+          ok: false,
+          error: `GitHub Releases API returned HTTP ${ghRes.status}.`,
+        });
+        return;
+      }
+
+      const rawList = await ghRes.json();
+      if (!Array.isArray(rawList)) {
+        res.status(502).json({ ok: false, error: 'Unexpected GitHub API response format.' });
+        return;
+      }
+
+      const normalized = rawList
+        .filter((r: any) => r && !r.draft && (channel === 'beta' || !r.prerelease))
+        .map((r: any) => ({
+          tag: String(r.tag_name || ''),
+          version: String(r.tag_name || '').replace(/^v/i, ''),
+          name: String(r.name || r.tag_name || 'Release'),
+          body: String(r.body || ''),
+          prerelease: Boolean(r.prerelease),
+          publishedAt: String(r.published_at || r.created_at || ''),
+          htmlUrl: isHttpsUrl(r.html_url) ? r.html_url : '',
+          assets: Array.isArray(r.assets)
+            ? r.assets
+                .filter((a: any) => a && typeof a.name === 'string' && isHttpsUrl(a.browser_download_url))
+                .map((a: any) => ({
+                  name: String(a.name),
+                  sizeBytes: Number(a.size || 0),
+                  downloadUrl: String(a.browser_download_url),
+                  contentType: typeof a.content_type === 'string' ? a.content_type : undefined,
+                }))
+            : [],
+        }))
+        .slice(0, 5);
+
+      if (normalized.length === 0) {
+        res.json({
+          ok: true,
+          status: 'no_releases',
+          currentVersion: APP_VERSION,
+          repo: `${owner}/${repo}`,
+          channel,
+          latest: null,
+          releases: [],
+        });
+        return;
+      }
+
+      const latest = normalized[0];
+      const hasUpdate = compareSemverServer(latest.version, APP_VERSION) > 0;
+      res.json({
+        ok: true,
+        status: hasUpdate ? 'update_available' : 'up_to_date',
+        currentVersion: APP_VERSION,
+        repo: `${owner}/${repo}`,
+        channel,
+        latest,
+        releases: normalized,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error && err.name === 'AbortError'
+        ? 'Timed out while contacting GitHub Releases API.'
+        : err instanceof Error
+        ? err.message
+        : 'Unable to reach GitHub Releases API.';
+      res.status(502).json({ ok: false, error: msg });
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   app.post('/api/ai/task', async (req, res) => {
