@@ -66,6 +66,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onExportMbox,
 }) => {
   const [search, setSearch] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [search, isOpen]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -117,6 +122,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             placeholder="Type a command or jump to view..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setActiveIndex((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setActiveIndex((prev) => (filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0));
+              } else if (e.key === 'Enter' && filtered[activeIndex]) {
+                e.preventDefault();
+                filtered[activeIndex].run();
+              }
+            }}
             autoFocus
             className="flex-1 bg-transparent border-none text-sm text-slate-100 placeholder-slate-500 outline-none"
           />
@@ -129,11 +146,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           {filtered.length === 0 ? (
             <div className="p-4 text-center text-xs text-slate-500">No matching commands found.</div>
           ) : (
-            filtered.map((action) => (
+            filtered.map((action, idx) => (
               <button
                 key={action.id}
+                onMouseEnter={() => setActiveIndex(idx)}
                 onClick={action.run}
-                className="w-full flex items-center gap-3 p-2.5 rounded-lg hover:bg-slate-800 text-left text-xs font-medium text-slate-200 transition-colors"
+                className={`w-full flex items-center gap-3 p-2.5 rounded-lg text-left text-xs font-medium transition-colors ${
+                  idx === activeIndex
+                    ? 'bg-indigo-600/25 text-white border border-indigo-500/40'
+                    : 'text-slate-200 hover:bg-slate-800 border border-transparent'
+                }`}
               >
                 {action.icon}
                 <span>{action.label}</span>
@@ -143,7 +165,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         </div>
 
         <div className="p-2 border-t border-slate-800 bg-slate-950 text-[10px] font-mono text-slate-500 flex justify-between">
-          <span>Navigate with mouse or keys</span>
+          <span>↑/↓ navigate · Enter execute · Esc close</span>
           <span>OmniMail Command Center</span>
         </div>
       </div>

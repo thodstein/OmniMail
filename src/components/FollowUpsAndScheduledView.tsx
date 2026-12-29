@@ -1,10 +1,12 @@
-import React from 'react';
-import { Clock, Send, CheckCircle2, XCircle, Mail } from 'lucide-react';
+import React, { useState } from 'react';
+import { Clock, Send, CheckCircle2, XCircle, Mail, Sparkles, Loader2, Copy, Check } from 'lucide-react';
 import { FollowUpItem, ScheduledEmailItem } from '../types/mail';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 
 interface FollowUpsAndScheduledViewProps {
   followUps: FollowUpItem[];
   scheduledEmails: ScheduledEmailItem[];
+  privacyMode?: PrivacyGateMode;
   onResolveFollowUp: (id: string) => void;
   onCancelScheduled: (id: string) => void;
   onSendScheduledNow: (id: string) => void;
@@ -14,13 +16,42 @@ interface FollowUpsAndScheduledViewProps {
 export const FollowUpsAndScheduledView: React.FC<FollowUpsAndScheduledViewProps> = ({
   followUps,
   scheduledEmails,
+  privacyMode = 'PiiRedactedCloud',
   onResolveFollowUp,
   onCancelScheduled,
   onSendScheduledNow,
   onOpenEmail,
 }) => {
+  const [nudgeLoadingId, setNudgeLoadingId] = useState<string | null>(null);
+  const [nudges, setNudges] = useState<Record<string, string>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [nudgeError, setNudgeError] = useState<string | null>(null);
+
   const pendingFollowUps = followUps.filter((f) => !f.resolved);
   const queuedScheduled = scheduledEmails.filter((s) => s.status === 'scheduled');
+
+  const handleDraftNudge = async (f: FollowUpItem) => {
+    setNudgeLoadingId(f.id);
+    setNudgeError(null);
+    try {
+      const res = await runAiTask(
+        'draft_follow_up',
+        {
+          subject: f.subject,
+          sender: f.recipient,
+          instruction: `Gentle reminder due ${new Date(f.dueDate).toLocaleDateString()}.`,
+        },
+        privacyMode
+      );
+      if (res.text) {
+        setNudges((prev) => ({ ...prev, [f.id]: res.text! }));
+      }
+    } catch (err: unknown) {
+      setNudgeError(err instanceof Error ? err.message : 'Failed to draft follow-up nudge.');
+    } finally {
+      setNudgeLoadingId(null);
+    }
+  };
 
   return (
     <div className="flex-1 overflow-y-auto bg-slate-950 p-6 space-y-6 select-none">
@@ -89,6 +120,12 @@ export const FollowUpsAndScheduledView: React.FC<FollowUpsAndScheduledViewProps>
           <span>Awaiting Reply Follow-Ups ({pendingFollowUps.length})</span>
         </h3>
 
+        {nudgeError && (
+          <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-200 text-xs">
+            {nudgeError}
+          </div>
+        )}
+
         {pendingFollowUps.length === 0 ? (
           <div className="py-6 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-lg">
             No pending follow-up reminders. Click &ldquo;Follow Up&rdquo; inside any email to track a reply deadline.
@@ -96,26 +133,54 @@ export const FollowUpsAndScheduledView: React.FC<FollowUpsAndScheduledViewProps>
         ) : (
           <div className="space-y-2">
             {pendingFollowUps.map((f) => (
-              <div key={f.id} className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between gap-3 flex-wrap">
-                <div className="min-w-0 space-y-0.5">
-                  <button
-                    onClick={() => onOpenEmail(f.emailId)}
-                    className="text-xs font-semibold text-indigo-300 hover:underline flex items-center gap-1.5 text-left"
-                  >
-                    <Mail className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">{f.subject}</span>
-                  </button>
-                  <div className="text-[11px] text-slate-400">
-                    Waiting on: {f.recipient} · Due: {new Date(f.dueDate).toLocaleDateString()}
+              <div key={f.id} className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="min-w-0 space-y-0.5">
+                    <button
+                      onClick={() => onOpenEmail(f.emailId)}
+                      className="text-xs font-semibold text-indigo-300 hover:underline flex items-center gap-1.5 text-left"
+                    >
+                      <Mail className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{f.subject}</span>
+                    </button>
+                    <div className="text-[11px] text-slate-400">
+                      Waiting on: {f.recipient} · Due: {new Date(f.dueDate).toLocaleDateString()}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      onClick={() => handleDraftNudge(f)}
+                      disabled={nudgeLoadingId === f.id}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-200 text-xs font-medium border border-indigo-500/30 disabled:opacity-50"
+                    >
+                      {nudgeLoadingId === f.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                      <span>AI Nudge</span>
+                    </button>
+                    <button
+                      onClick={() => onResolveFollowUp(f.id)}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 text-xs font-medium border border-emerald-500/30"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Mark Resolved</span>
+                    </button>
                   </div>
                 </div>
-                <button
-                  onClick={() => onResolveFollowUp(f.id)}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 text-xs font-medium border border-emerald-500/30"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Mark Resolved</span>
-                </button>
+                {nudges[f.id] && (
+                  <div className="p-2.5 rounded bg-slate-900 border border-indigo-500/30 text-xs text-slate-200 space-y-2 select-text">
+                    <p className="whitespace-pre-wrap leading-relaxed">{nudges[f.id]}</p>
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(nudges[f.id]);
+                        setCopiedId(f.id);
+                        setTimeout(() => setCopiedId(null), 1500);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px]"
+                    >
+                      {copiedId === f.id ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedId === f.id ? 'Copied!' : 'Copy Nudge'}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>

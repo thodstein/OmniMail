@@ -366,3 +366,157 @@ test('icsParser: estimates reading time accurately', () => {
   const longText = new Array(450).fill('word').join(' ');
   assert.equal(estimateReadingTimeMinutes(longText), 3);
 });
+
+import {
+  computeSenderTrustScore,
+  auditUnsubscribeHeader,
+  scanAttachmentRisk,
+  exportSieveRulesScript,
+} from './dnsAndTemplates.ts';
+
+test('dnsAndTemplates: computes sender trust grades accurately', () => {
+  const clean = computeSenderTrustScore({
+    dkim: 'pass', spf: 'pass', dmarc: 'pass', arc: 'pass',
+    trackingPixelsBlocked: 0, trackersStripped: [],
+    hasHomoglyphSpoof: false, fromReplyToMismatch: false, isEncrypted: true, encryptionType: 'OpenPGP',
+  });
+  assert.equal(clean.grade, 'A+');
+  assert.equal(clean.score, 100);
+
+  const spoofed = computeSenderTrustScore({
+    dkim: 'fail', spf: 'fail', dmarc: 'fail', arc: 'none',
+    trackingPixelsBlocked: 1, trackersStripped: [],
+    hasHomoglyphSpoof: true, fromReplyToMismatch: true, isEncrypted: false,
+  });
+  assert.equal(spoofed.grade, 'F');
+  assert.equal(spoofed.score, 0);
+});
+
+test('dnsAndTemplates: audits RFC 8058 List-Unsubscribe safety and domain alignment', () => {
+  const safe = auditUnsubscribeHeader(
+    { httpUrl: 'https://mail.github.com/unsubscribe?token=abc' },
+    'notifications@github.com'
+  );
+  assert.equal(safe.status, 'one_click_https');
+  assert.equal(safe.domainMismatch, false);
+
+  const mismatch = auditUnsubscribeHeader(
+    { httpUrl: 'https://evil-tracker.ru/unsub' },
+    'news@stripe.com'
+  );
+  assert.equal(mismatch.status, 'suspicious_link');
+  assert.equal(mismatch.domainMismatch, true);
+
+  const insecure = auditUnsubscribeHeader(
+    { httpUrl: 'http://stripe.com/unsub' },
+    'news@stripe.com'
+  );
+  assert.equal(insecure.status, 'suspicious_link');
+});
+
+test('dnsAndTemplates: scans attachment extensions for risky executables and macros', () => {
+  const exe = scanAttachmentRisk('invoice.pdf.exe');
+  assert.equal(exe.isRisky, true);
+  assert.equal(exe.riskLevel, 'danger');
+
+  const macro = scanAttachmentRisk('Q4_Budget.xlsm');
+  assert.equal(macro.isRisky, true);
+  assert.equal(macro.riskLevel, 'warning');
+
+  const pdf = scanAttachmentRisk('report.pdf');
+  assert.equal(pdf.isRisky, false);
+  assert.equal(pdf.riskLevel, 'safe');
+});
+
+test('dnsAndTemplates: exports valid RFC 5228 .sieve multi-rule script', () => {
+  const customRules: SieveRule[] = [
+    ...DEFAULT_SIEVE_RULES,
+    {
+      id: 'sieve_rx',
+      name: 'Mute noisy CI regex',
+      enabled: true,
+      field: 'body',
+      operator: 'regex',
+      value: 'build #[0-9]+',
+      action: { type: 'mute' },
+    },
+  ];
+  const script = exportSieveRulesScript(customRules);
+  assert.equal(script.includes('require ["fileinto", "imap4flags", "regex", "body"];'), true);
+  assert.equal(script.includes('if address :contains "From" "github.com"'), true);
+  assert.equal(script.includes('addflag "$Muted";'), true);
+});
+
+import {
+  parseReceivedHops,
+  analyzeNewsletterCadence,
+  buildPgpKeyringAsc,
+  estimateStorageSavings,
+} from './headerForensics.ts';
+
+test('headerForensics: parses multi-hop SMTP Received chain chronologically', () => {
+  const hops = parseReceivedHops({
+    'Received': 'from mx-edge.corp.internal by imap.omnimail.local with ESMTPS; Tue, 29 Dec 2026 10:02:00 GMT',
+    'Received-1': 'from smtp.github.com by mx-edge.corp.internal with TLS; Tue, 29 Dec 2026 10:01:00 GMT',
+  });
+  assert.equal(hops.length, 2);
+  assert.equal(hops[0].fromHost, 'smtp.github.com');
+  assert.equal(hops[0].byHost, 'mx-edge.corp.internal');
+  assert.equal(hops[0].protocol, 'TLS');
+  assert.equal(hops[1].fromHost, 'mx-edge.corp.internal');
+  assert.equal(hops[1].protocol, 'ESMTPS');
+});
+
+test('headerForensics: analyzes newsletter cadence and tracker density', () => {
+  const sample = [
+    {
+      sizeBytes: 1024 * 1024,
+      securityRadar: { trackingPixelsBlocked: 3 },
+      unsubscribeHeader: { httpUrl: 'https://example.com/unsub' },
+    },
+    {
+      sizeBytes: 512 * 1024,
+      securityRadar: { trackingPixelsBlocked: 1 },
+    },
+  ] as unknown as EmailMessage[];
+
+  const stats = analyzeNewsletterCadence(sample);
+  assert.equal(stats.totalIssues, 2);
+  assert.equal(stats.totalMb, 1.5);
+  assert.equal(stats.totalTrackersBlocked, 4);
+  assert.equal(stats.avgTrackersPerIssue, 2);
+  assert.equal(stats.withOneClickUnsub, 1);
+});
+
+test('headerForensics: exports ASCII-armored OpenPGP keyring backup', () => {
+  const asc = buildPgpKeyringAsc([
+    {
+      id: 'k1',
+      name: 'Alex',
+      email: 'alex@example.com',
+      fingerprint: 'ABCD 1234',
+      type: 'Ed25519',
+      created: '2026-12-29',
+      isDefault: true,
+      publicKeyArmored: '-----BEGIN PGP PUBLIC KEY BLOCK-----\nTEST\n-----END PGP PUBLIC KEY BLOCK-----',
+    },
+  ]);
+  assert.equal(asc.includes('Exported keys: 1'), true);
+  assert.equal(asc.includes('Fingerprint: ABCD 1234'), true);
+  assert.equal(asc.includes('BEGIN PGP PUBLIC KEY BLOCK'), true);
+});
+
+test('headerForensics: estimates storage savings accurately', () => {
+  const emails = [
+    { id: 'e1', folder: 'inbox', sizeBytes: 10 * 1024 * 1024 },
+    { id: 'e2', folder: 'inbox', sizeBytes: 5 * 1024 * 1024 },
+    { id: 'e3', folder: 'trash', sizeBytes: 20 * 1024 * 1024 },
+  ] as unknown as EmailMessage[];
+
+  const est = estimateStorageSavings(emails, ['e1', 'e3']);
+  assert.equal(est.removedCount, 1);
+  assert.equal(est.mbSaved, 10);
+  assert.equal(est.pctOfActive, 67);
+});
+
+

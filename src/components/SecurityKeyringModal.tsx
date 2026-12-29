@@ -8,17 +8,19 @@ import {
   Plus, 
   Copy, 
   Check, 
-  Download, 
-  Sliders,
-  CheckCircle2
+  Download,
+  Trash2,
 } from 'lucide-react';
 import { PgpKey, Account, ProxyRouting } from '../types/mail';
+import { buildPgpKeyringAsc } from '../logic/headerForensics';
+import { triggerTextDownload } from '../logic/emlExporter';
 
 interface SecurityKeyringModalProps {
   isOpen: boolean;
   onClose: () => void;
   pgpKeys: PgpKey[];
   onAddKey: (key: PgpKey) => void;
+  onDeleteKey?: (keyId: string) => void;
   accounts: Account[];
   onUpdateAccountProxy: (accountId: string, proxyType: ProxyRouting, address?: string) => void;
   onTriggerPanicLock: () => void;
@@ -29,6 +31,7 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
   onClose,
   pgpKeys,
   onAddKey,
+  onDeleteKey,
   accounts,
   onUpdateAccountProxy,
   onTriggerPanicLock
@@ -137,13 +140,24 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
           {/* Tab 1: PGP Keyring */}
           {activeTab === 'keys' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div>
                   <h3 className="font-semibold text-slate-100">Configured PGP & S/MIME Keys</h3>
                   <p className="text-slate-400 text-[11px]">
                     Zero-Knowledge key storage powered by Rust rpgp & Autocrypt 1.1 specs.
                   </p>
                 </div>
+                <button
+                  onClick={() => {
+                    const asc = buildPgpKeyringAsc(pgpKeys);
+                    triggerTextDownload('omnimail_public_keyring.asc', asc, 'application/pgp-keys;charset=utf-8');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-medium"
+                  title="Download ASCII-armored OpenPGP public keyring backup"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export .asc</span>
+                </button>
               </div>
 
               {/* Key List */}
@@ -177,6 +191,15 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
                         {copiedKeyId === k.id ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                         <span>{copiedKeyId === k.id ? 'Copied' : 'Copy Armored Key'}</span>
                       </button>
+                      {!k.isDefault && onDeleteKey && (
+                        <button
+                          onClick={() => onDeleteKey(k.id)}
+                          className="p-1 rounded text-slate-500 hover:text-red-400 hover:bg-red-950/40"
+                          title="Delete keypair"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

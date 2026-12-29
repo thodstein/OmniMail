@@ -11,8 +11,11 @@ import {
   Loader2,
   AlertTriangle,
   Code,
+  Download,
 } from 'lucide-react';
 import { SieveRule, SieveField, SieveOperator, SieveActionType } from '../logic/sieveRules';
+import { exportSieveRulesScript } from '../logic/dnsAndTemplates';
+import { triggerTextDownload } from '../logic/emlExporter';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 
 interface SieveRulesModalProps {
@@ -166,6 +169,17 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                const script = exportSieveRulesScript(rules);
+                triggerTextDownload('omnimail_rules.sieve', script, 'application/sieve;charset=utf-8');
+              }}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium text-xs transition-colors"
+              title="Export active rules as RFC 5228 .sieve script for Dovecot/Cyrus/Proton"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Export .sieve</span>
+            </button>
             <button
               onClick={onRunBatchSieve}
               className="flex items-center gap-1.5 px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs shadow transition-all active:scale-95"

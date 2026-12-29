@@ -18,6 +18,8 @@ import {
   CalendarClock,
   Wand2,
   BookmarkPlus,
+  Mic,
+  MicOff,
 } from 'lucide-react';
 import { Account, EmailMessage, QuickSnippet } from '../types/mail';
 import {
@@ -108,7 +110,23 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     improvedDraft: string;
   } | null>(null);
 
+  const [isDictating, setIsDictating] = useState(false);
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!isOpen && recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore stop errors
+      }
+      recognitionRef.current = null;
+      setIsDictating(false);
+    }
+  }, [isOpen]);
 
   // Initialize reply / prefill / restored draft
   useEffect(() => {
@@ -300,6 +318,110 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       if (res.data) setToneCoachResult(res.data);
     } catch (err: unknown) {
       setAiError(err instanceof Error ? err.message : 'Clarity coach analysis failed.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleToggleDictation = () => {
+    if (isDictating && recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+      setIsDictating(false);
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: ((ev: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: ((ev: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+
+    const SpeechCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechCtor) {
+      setVoiceNotice('Voice dictation is not supported in this browser. Type rough notes above and click "Notes → Email".');
+      return;
+    }
+
+    setVoiceNotice(null);
+    setAiError(null);
+    try {
+      const recognition = new SpeechCtor();
+      recognition.lang = navigator.language || 'ru-RU';
+      recognition.continuous = true;
+      recognition.interimResults = false;
+      recognition.onresult = (event) => {
+        let spoken = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const item = event.results[i]?.[0]?.transcript;
+          if (item) spoken += `${item} `;
+        }
+        if (spoken.trim()) {
+          setAiPrompt((prev) => `${prev ? `${prev.trim()} ` : ''}${spoken.trim()}`);
+        }
+      };
+      recognition.onerror = (ev) => {
+        setVoiceNotice(`Microphone status: ${ev.error || 'unavailable'}.`);
+        setIsDictating(false);
+      };
+      recognition.onend = () => {
+        setIsDictating(false);
+      };
+      recognition.start();
+      recognitionRef.current = recognition;
+      setIsDictating(true);
+    } catch (err: unknown) {
+      setVoiceNotice(err instanceof Error ? err.message : 'Unable to start microphone.');
+      setIsDictating(false);
+    }
+  };
+
+  const handleVoiceNotesToEmail = async () => {
+    const rawNotes = aiPrompt.trim() || bodyText.trim();
+    if (!rawNotes) {
+      setAiError('Dictate or type shorthand notes first to expand into a polished email.');
+      return;
+    }
+    setAiLoading(true);
+    setAiError(null);
+    setVoiceNotice(null);
+    try {
+      const res = await runAiTask(
+        'voice_to_email',
+        {
+          instruction: rawNotes,
+          tone: aiTone,
+          sender: initialReplyTo ? `${initialReplyTo.from.name} <${initialReplyTo.from.email}>` : toInput,
+        },
+        privacyMode
+      );
+      if (res.text) {
+        setBodyText(res.text);
+        setAiPrompt('');
+      }
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : 'Voice-to-Email conversion failed.');
     } finally {
       setAiLoading(false);
     }
@@ -558,6 +680,19 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 className="flex-1 min-w-[180px] bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-100 outline-none focus:border-indigo-500"
               />
               <button
+                onClick={handleToggleDictation}
+                type="button"
+                className={`px-2 py-1 rounded border text-[11px] font-medium flex items-center gap-1 transition-colors ${
+                  isDictating
+                    ? 'bg-red-600/20 border-red-500/60 text-red-200 animate-pulse'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
+                }`}
+                title={isDictating ? 'Stop voice dictation' : 'Start voice dictation (Web Speech API)'}
+              >
+                {isDictating ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">{isDictating ? 'Listening' : 'Dictate'}</span>
+              </button>
+              <button
                 onClick={handleAiDraftFromPrompt}
                 disabled={aiLoading || !aiPrompt.trim()}
                 className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-semibold flex items-center gap-1"
@@ -566,6 +701,11 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 <span>Draft</span>
               </button>
             </div>
+            {voiceNotice && (
+              <div className="text-[11px] text-amber-300 bg-amber-950/30 border border-amber-700/40 rounded px-2 py-1">
+                {voiceNotice}
+              </div>
+            )}
             <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
               <span className="text-slate-400">Rewrite tone:</span>
               {(['professional', 'friendly', 'concise', 'executive'] as const).map((t) => (
@@ -593,6 +733,15 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
               >
                 <Sparkles className="w-3 h-3" />
                 <span>Clarity Coach</span>
+              </button>
+              <button
+                disabled={aiLoading}
+                onClick={handleVoiceNotesToEmail}
+                className="px-2 py-0.5 rounded bg-fuchsia-950/70 hover:bg-fuchsia-900/70 border border-fuchsia-700/50 text-fuchsia-200 disabled:opacity-50 inline-flex items-center gap-1"
+                title="Convert dictated speech or shorthand notes into a polished email"
+              >
+                <Mic className="w-3 h-3" />
+                <span>Notes → Email</span>
               </button>
             </div>
             {subjectSuggestions && (

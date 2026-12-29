@@ -1,9 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import { Newspaper, Archive, Trash2, CheckCircle2, ArrowRight, Ban } from 'lucide-react';
+import { Newspaper, Trash2, CheckCircle2, ArrowRight, Ban, Sparkles, Loader2, AlertTriangle } from 'lucide-react';
 import { EmailMessage } from '../types/mail';
+import { analyzeNewsletterCadence } from '../logic/headerForensics';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+
+interface NewsletterDigestResult {
+  headline: string;
+  topTakeaways: string[];
+  worthReadingScore: number;
+  verdict: 'must_read' | 'skim' | 'skip_and_archive';
+}
 
 interface SenderFeedViewProps {
   emails: EmailMessage[];
+  privacyMode?: PrivacyGateMode;
   onOpenEmail: (email: EmailMessage) => void;
   onUnsubscribeAndArchive: (senderEmail: string) => void;
   onDeleteFromSender: (senderEmail: string) => void;
@@ -11,10 +21,14 @@ interface SenderFeedViewProps {
 
 export const SenderFeedView: React.FC<SenderFeedViewProps> = ({
   emails,
+  privacyMode = 'PiiRedactedCloud',
   onOpenEmail,
   onUnsubscribeAndArchive,
   onDeleteFromSender,
 }) => {
+  const [digests, setDigests] = useState<Record<string, NewsletterDigestResult>>({});
+  const [digestLoadingId, setDigestLoadingId] = useState<string | null>(null);
+  const [digestError, setDigestError] = useState<string | null>(null);
   const [unsubbed, setUnsubbed] = useState<Record<string, boolean>>({});
   const [selectedSender, setSelectedSender] = useState<string | null>(null);
 
@@ -50,6 +64,27 @@ export const SenderFeedView: React.FC<SenderFeedViewProps> = ({
     return Array.from(map.values()).sort((a, b) => b.totalBytes - a.totalBytes);
   }, [feedMessages]);
 
+  const cadence = useMemo(() => analyzeNewsletterCadence(feedMessages), [feedMessages]);
+
+  const handleDigestIssue = async (msg: EmailMessage) => {
+    setDigestLoadingId(msg.id);
+    setDigestError(null);
+    try {
+      const res = await runAiTask<NewsletterDigestResult>(
+        'digest_newsletter',
+        { subject: msg.subject, sender: `${msg.from.name} <${msg.from.email}>`, text: msg.bodyPlain },
+        privacyMode
+      );
+      if (res.data) {
+        setDigests((prev) => ({ ...prev, [msg.id]: res.data! }));
+      }
+    } catch (err: unknown) {
+      setDigestError(err instanceof Error ? err.message : 'Failed to summarize newsletter.');
+    } finally {
+      setDigestLoadingId(null);
+    }
+  };
+
   const visibleMessages = selectedSender
     ? feedMessages.filter((m) => m.from.email.toLowerCase() === selectedSender.toLowerCase())
     : feedMessages;
@@ -78,6 +113,35 @@ export const SenderFeedView: React.FC<SenderFeedViewProps> = ({
             </button>
           )}
         </div>
+
+        {/* Newsletter Cadence Stats Strip */}
+        {feedMessages.length > 0 && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+              <div className="text-slate-400 text-[10px] uppercase tracking-wider">Issues</div>
+              <div className="text-lg font-mono font-bold text-slate-100">{cadence.totalIssues}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+              <div className="text-slate-400 text-[10px] uppercase tracking-wider">Footprint</div>
+              <div className="text-lg font-mono font-bold text-sky-300">{cadence.totalMb} MB</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+              <div className="text-slate-400 text-[10px] uppercase tracking-wider">Trackers Blocked</div>
+              <div className="text-lg font-mono font-bold text-emerald-300">{cadence.totalTrackersBlocked}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+              <div className="text-slate-400 text-[10px] uppercase tracking-wider">RFC 8058 Safe</div>
+              <div className="text-lg font-mono font-bold text-indigo-300">{cadence.withOneClickUnsub}</div>
+            </div>
+          </div>
+        )}
+
+        {digestError && (
+          <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-200 text-xs flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{digestError}</span>
+          </div>
+        )}
 
         {/* Sender subscription cards */}
         {senderGroups.length === 0 ? (
@@ -155,17 +219,46 @@ export const SenderFeedView: React.FC<SenderFeedViewProps> = ({
                   </span>
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed line-clamp-3">{msg.bodyPlain}</p>
-                <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
+                {digests[msg.id] && (
+                  <div className="p-3 rounded-lg bg-indigo-950/30 border border-indigo-500/30 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-semibold text-indigo-200">{digests[msg.id].headline}</span>
+                      <span className={`px-2 py-0.5 rounded font-mono text-[10px] border uppercase ${
+                        digests[msg.id].verdict === 'must_read'
+                          ? 'bg-emerald-950 text-emerald-300 border-emerald-700/50'
+                          : digests[msg.id].verdict === 'skip_and_archive'
+                          ? 'bg-amber-950 text-amber-300 border-amber-700/50'
+                          : 'bg-sky-950 text-sky-300 border-sky-700/50'
+                      }`}>
+                        {digests[msg.id].verdict.replace(/_/g, ' ')} · {digests[msg.id].worthReadingScore}/100
+                      </span>
+                    </div>
+                    <ul className="list-disc list-inside space-y-1 text-slate-300 text-[11px]">
+                      {digests[msg.id].topTakeaways.map((pt, i) => <li key={i}>{pt}</li>)}
+                    </ul>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80 flex-wrap">
                   <span className="text-[10px] font-mono text-slate-500">
                     {msg.securityRadar.trackingPixelsBlocked} trackers stripped · {(msg.sizeBytes / 1024).toFixed(0)} KB
                   </span>
-                  <button
-                    onClick={() => onOpenEmail(msg)}
-                    className="flex items-center gap-1 text-xs text-indigo-400 hover:text-indigo-300 font-medium"
-                  >
-                    <span>Read Full Issue</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <button
+                      onClick={() => handleDigestIssue(msg)}
+                      disabled={digestLoadingId === msg.id}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/30 text-indigo-300 text-[11px] font-medium disabled:opacity-50"
+                    >
+                      {digestLoadingId === msg.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                      <span>AI Digest</span>
+                    </button>
+                    <button
+                      onClick={() => onOpenEmail(msg)}
+                      className="flex items-center gap-1 text-xs text-indigo-400 hover:text-indigo-300 font-medium"
+                    >
+                      <span>Read Full Issue</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               </article>
             ))}

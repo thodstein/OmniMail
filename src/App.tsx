@@ -1019,6 +1019,7 @@ export default function App() {
         {activeView === 'feed' && (
           <SenderFeedView
             emails={emails}
+            privacyMode={privacyMode}
             onOpenEmail={(msg) => {
               setActiveView('folder');
               setSelectedEmailId(msg.id);
@@ -1077,6 +1078,7 @@ export default function App() {
           <InboxAnalyticsView
             emails={emails}
             accounts={accounts}
+            privacyMode={privacyMode}
             onFilterBySender={(senderEmail) => {
               setActiveView('folder');
               setSelectedFolder('inbox');
@@ -1089,6 +1091,7 @@ export default function App() {
           <FollowUpsAndScheduledView
             followUps={followUps}
             scheduledEmails={scheduledEmails}
+            privacyMode={privacyMode}
             onResolveFollowUp={(id) => {
               setFollowUps((prev) => prev.map((f) => (f.id === id ? { ...f, resolved: true } : f)));
               showStatusToast('Follow-up marked resolved.');
@@ -1123,7 +1126,12 @@ export default function App() {
           <StorageAnalyzerView
             emails={emails}
             accounts={accounts}
+            privacyMode={privacyMode}
             onDeleteEmail={handleDeleteEmail}
+            onArchiveEmail={(emailId) => {
+              setEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, folder: 'archive' } : m)));
+              showStatusToast('Archived message to reclaim inbox focus.');
+            }}
             onBatchCleanNewsletters={() => {
               setEmails((prev) => prev.map((m) => (m.category === 'newsletters' ? { ...m, folder: 'trash' } : m)));
               showStatusToast('Newsletters moved to Trash.');
@@ -1273,6 +1281,10 @@ export default function App() {
         onClose={() => setIsSecurityModalOpen(false)}
         pgpKeys={pgpKeys}
         onAddKey={(k) => setPgpKeys((prev) => [...prev, k])}
+        onDeleteKey={(keyId) => {
+          setPgpKeys((prev) => prev.filter((k) => k.id !== keyId));
+          showStatusToast('Removed OpenPGP keypair from vault.');
+        }}
         accounts={accounts}
         onUpdateAccountProxy={(accId, proxyType, address) => {
           setAccounts((prev) => prev.map((a) => (a.id === accId ? { ...a, proxyType, proxyAddress: address } : a)));

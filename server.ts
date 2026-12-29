@@ -32,7 +32,15 @@ type AiTaskType =
   | 'extract_meeting'
   | 'suggest_labels'
   | 'polish_subject'
-  | 'tone_coach';
+  | 'tone_coach'
+  | 'summarize_thread'
+  | 'draft_contract_risk'
+  | 'voice_to_email'
+  | 'weekly_insights'
+  | 'digest_newsletter'
+  | 'explain_headers'
+  | 'suggest_storage_cleanup'
+  | 'draft_follow_up';
 
 const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
   summarize: {
@@ -242,6 +250,89 @@ const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
     },
     required: ['clarityScore', 'detectedTone', 'strengths', 'improvements', 'improvedDraft'],
   },
+  summarize_thread: {
+    type: 'object',
+    properties: {
+      overview: { type: 'string', description: 'Crisp catch-up summary of the whole conversation thread.' },
+      timeline: { type: 'array', items: { type: 'string' }, description: 'Chronological bullet milestones.' },
+      agreements: { type: 'array', items: { type: 'string' }, description: 'Decisions or agreements reached.' },
+      openQuestions: { type: 'array', items: { type: 'string' }, description: 'Unresolved questions or blockers.' },
+      suggestedNextReply: { type: 'string', description: 'Ready-to-send next reply advancing the thread.' },
+    },
+    required: ['overview', 'timeline', 'agreements', 'openQuestions', 'suggestedNextReply'],
+  },
+  draft_contract_risk: {
+    type: 'object',
+    properties: {
+      riskLevel: { type: 'string', enum: ['low', 'medium', 'high'] },
+      summary: { type: 'string' },
+      financialObligations: { type: 'array', items: { type: 'string' } },
+      keyDates: { type: 'array', items: { type: 'string' } },
+      hiddenClauses: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['riskLevel', 'summary', 'financialObligations', 'keyDates', 'hiddenClauses'],
+  },
+  weekly_insights: {
+    type: 'object',
+    properties: {
+      healthScore: { type: 'integer', description: '0 to 100 inbox health score.' },
+      headline: { type: 'string' },
+      focusStrategy: { type: 'string' },
+      muteCandidates: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            senderEmail: { type: 'string' },
+            reason: { type: 'string' },
+          },
+          required: ['senderEmail', 'reason'],
+        },
+      },
+      weeklyGoals: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['healthScore', 'headline', 'focusStrategy', 'muteCandidates', 'weeklyGoals'],
+  },
+  digest_newsletter: {
+    type: 'object',
+    properties: {
+      headline: { type: 'string', description: 'Crisp one-sentence magazine TL;DR.' },
+      topTakeaways: { type: 'array', items: { type: 'string' }, description: '3-4 key stories or insights.' },
+      worthReadingScore: { type: 'integer', description: '0 to 100 signal-to-noise score.' },
+      verdict: { type: 'string', enum: ['must_read', 'skim', 'skip_and_archive'] },
+    },
+    required: ['headline', 'topTakeaways', 'worthReadingScore', 'verdict'],
+  },
+  explain_headers: {
+    type: 'object',
+    properties: {
+      summary: { type: 'string', description: 'Plain-language forensic explanation of delivery headers.' },
+      routingAssessment: { type: 'string', description: 'Assessment of SMTP hops and relays.' },
+      anomalies: { type: 'array', items: { type: 'string' } },
+      trustVerdict: { type: 'string', enum: ['authentic', 'review', 'spoof_risk'] },
+    },
+    required: ['summary', 'routingAssessment', 'anomalies', 'trustVerdict'],
+  },
+  suggest_storage_cleanup: {
+    type: 'object',
+    properties: {
+      summary: { type: 'string' },
+      reclaimableEstimate: { type: 'string', description: 'Human estimate like ~18.5 MB.' },
+      recommendations: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            emailId: { type: 'string' },
+            action: { type: 'string', enum: ['delete', 'archive', 'keep'] },
+            reason: { type: 'string' },
+          },
+          required: ['emailId', 'action', 'reason'],
+        },
+      },
+    },
+    required: ['summary', 'reclaimableEstimate', 'recommendations'],
+  },
 };
 
 function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { system: string; input: string } {
@@ -343,6 +434,46 @@ function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { syst
         system: 'You are OmniMail Executive Writing & Empathy Coach AI. Critique the draft for tone balance, ambiguity, missing CTA, and conciseness. Provide a clarityScore (0-100), detectedTone, 2-3 strengths, 2-3 improvements, and a polished improvedDraft preserving facts and [REDACTED_*] tokens. Match the draft language.',
         input: `Subject: ${subject}\nDraft Body:\n${emailText}`,
       };
+    case 'summarize_thread':
+      return {
+        system: 'You are OmniMail Conversation Thread Catch-Up AI. Synthesize the entire multi-message thread chronologically into an overview, timeline milestones, agreements reached, open questions, and a ready-to-send suggestedNextReply. Match the predominant language of the thread. Preserve [REDACTED_*] tokens verbatim.',
+        input: `Thread Subject: ${subject}\n\nMessages:\n${emailText}`,
+      };
+    case 'draft_contract_risk':
+      return {
+        system: 'You are OmniMail Legal, Invoice & Clause Risk Auditor AI. Examine the email text for payment obligations, renewal traps, strict deadlines, penalties, liability terms, or anomalies. Be grounded strictly in the provided text. Respond in the email language. Preserve [REDACTED_*] tokens.',
+        input: `Audit legal/financial risk in:\nSubject: ${subject}\nFrom: ${sender}\nBody:\n${emailText}`,
+      };
+    case 'voice_to_email':
+      return {
+        system: `You are OmniMail Voice-to-Email Transcriber & Polisher AI. Convert rough spoken dictation or shorthand notes into a clear, natural, ready-to-send email body in a "${tone}" tone matching the language of the notes. Return only the polished email body text (no subject line prefix, no markdown fences).`,
+        input: `Raw spoken notes / dictation:\n${userInstruction || emailText}\n\nRecipient context: ${sender || 'Colleague'}`,
+      };
+    case 'weekly_insights':
+      return {
+        system: 'You are OmniMail Inbox Productivity & Burnout Coach AI. Analyze the user\'s live mailbox KPIs and sender breakdown to produce an inbox healthScore (0-100), headline, actionable focusStrategy, concrete muteCandidates (referencing exact sender emails from the stats), and 3 weeklyGoals. Respond concisely in Russian if most senders/context appear Russian, otherwise English.',
+        input: `Inbox Statistics & Sender Breakdown:\n${emailText}`,
+      };
+    case 'digest_newsletter':
+      return {
+        system: 'You are OmniMail Newsletter Magazine Editor AI. Distill a newsletter or digest issue into a crisp TL;DR headline, 3-4 top takeaways, a signal-to-noise worthReadingScore (0-100), and a verdict (must_read | skim | skip_and_archive). Match the newsletter language.',
+        input: `Newsletter Subject: ${subject}\nSender: ${sender}\n\nBody:\n${emailText}`,
+      };
+    case 'explain_headers':
+      return {
+        system: 'You are OmniMail RFC 822 Header Forensics Analyst AI. Translate raw email headers into plain language explaining delivery path, DKIM/SPF/DMARC/ARC alignment, mailer agent, and any spoofing anomalies. Match Russian if the user subject is Russian, otherwise English.',
+        input: `Subject: ${subject}\nFrom: ${sender}\n\nRaw RFC 822 Headers:\n${emailText}`,
+      };
+    case 'suggest_storage_cleanup':
+      return {
+        system: 'You are OmniMail Storage Reclamation Advisor AI. Analyze the listed heavy messages and newsletters, estimate reclaimable space, and return concrete per-emailId recommendations (delete | archive | keep) with brief rationale. Never recommend deleting encrypted or critical operational alerts unless redundant.',
+        input: `Mailbox Storage Inventory:\n${emailText}`,
+      };
+    case 'draft_follow_up':
+      return {
+        system: 'You are OmniMail Follow-Up Nudge Writer AI. Write a brief, polite, high-response-rate follow-up reminder message (2-4 short sentences) matching the subject language. Return only the ready-to-send email body text with no commentary or markdown fences.',
+        input: `Original Subject: ${subject}\nWaiting On: ${sender}\nContext / Due Note: ${userInstruction || emailText}`,
+      };
     default:
       return {
         system: 'You are OmniMail AI Assistant.',
@@ -359,7 +490,7 @@ async function startServer() {
     res.json({
       configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
       model: MODEL,
-      featuresCount: 18,
+      featuresCount: 26,
     });
   });
 

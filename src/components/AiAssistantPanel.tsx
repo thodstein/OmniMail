@@ -17,6 +17,8 @@ import {
   CalendarPlus,
   Tag,
   Download,
+  GitBranch,
+  Scale,
 } from 'lucide-react';
 import { CustomLabel, EmailMessage, MailTask } from '../types/mail';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
@@ -74,11 +76,42 @@ export interface AiLabelSuggestions {
   sieveSuggestion: string;
 }
 
+export interface AiThreadDigest {
+  overview: string;
+  timeline: string[];
+  agreements: string[];
+  openQuestions: string[];
+  suggestedNextReply: string;
+}
+
+export interface AiClauseRiskResult {
+  riskLevel: 'low' | 'medium' | 'high';
+  summary: string;
+  financialObligations: string[];
+  keyDates: string[];
+  hiddenClauses: string[];
+}
+
+export type AiCopilotTab =
+  | 'summary'
+  | 'thread'
+  | 'replies'
+  | 'actions'
+  | 'meeting'
+  | 'labels'
+  | 'clause'
+  | 'translate'
+  | 'phish'
+  | 'triage';
+
 interface AiAssistantPanelProps {
   email: EmailMessage;
+  threadMessages?: EmailMessage[];
   privacyMode: PrivacyGateMode;
   labels?: CustomLabel[];
   assignedLabelIds?: string[];
+  initialTab?: AiCopilotTab;
+  autoRunToken?: number;
   onToggleLabel?: (emailId: string, labelId: string) => void;
   onAddCalendarEvent?: (event: CalendarEventItem) => void;
   onInsertReply: (replyText: string) => void;
@@ -87,13 +120,16 @@ interface AiAssistantPanelProps {
   onClose: () => void;
 }
 
-type AiTab = 'summary' | 'replies' | 'actions' | 'translate' | 'phish' | 'triage' | 'meeting' | 'labels';
+type AiTab = AiCopilotTab;
 
 export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   email,
+  threadMessages = [],
   privacyMode,
   labels = [],
   assignedLabelIds = [],
+  initialTab = 'summary',
+  autoRunToken = 0,
   onToggleLabel,
   onAddCalendarEvent,
   onInsertReply,
@@ -101,13 +137,15 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   onTriageComplete,
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<AiTab>('summary');
+  const [activeTab, setActiveTab] = useState<AiTab>(initialTab);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showPiiPreview, setShowPiiPreview] = useState(false);
   const [lastMeta, setLastMeta] = useState<{ piiRedacted: number; threats: number; model: string } | null>(null);
 
   const [summary, setSummary] = useState<AiSummaryResult | null>(null);
+  const [threadDigest, setThreadDigest] = useState<AiThreadDigest | null>(null);
+  const [clauseRisk, setClauseRisk] = useState<AiClauseRiskResult | null>(null);
   const [replies, setReplies] = useState<AiSmartReply[] | null>(null);
   const [actions, setActions] = useState<AiActionItem[] | null>(null);
   const [addedActionIdx, setAddedActionIdx] = useState<Record<number, boolean>>({});
@@ -119,6 +157,13 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
   const [meetingAdded, setMeetingAdded] = useState(false);
   const [labelSuggestions, setLabelSuggestions] = useState<AiLabelSuggestions | null>(null);
   const [copiedReplyIdx, setCopiedReplyIdx] = useState<number | null>(null);
+
+  React.useEffect(() => {
+    if (autoRunToken > 0 && initialTab === 'thread') {
+      executeTab('thread');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRunToken]);
 
   const piiPreview = redactPii(`${email.subject}\n${email.bodyPlain}`);
 
@@ -186,6 +231,27 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
         );
         if (res.data) setLabelSuggestions(res.data);
         setLastMeta({ piiRedacted: res.piiRedactedCount, threats: res.threatsNeutralized, model: res.model });
+      } else if (tab === 'thread') {
+        const ordered = (threadMessages.length > 0 ? threadMessages : [email])
+          .slice()
+          .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+        const threadText = ordered
+          .map(
+            (m, i) =>
+              `[${i + 1}] ${new Date(m.date).toLocaleString()} | From: ${m.from.name} <${m.from.email}>\n${m.bodyPlain}`
+          )
+          .join('\n\n---\n\n');
+        const res = await runAiTask<AiThreadDigest>(
+          'summarize_thread',
+          { subject: email.subject, text: threadText },
+          privacyMode
+        );
+        if (res.data) setThreadDigest(res.data);
+        setLastMeta({ piiRedacted: res.piiRedactedCount, threats: res.threatsNeutralized, model: res.model });
+      } else if (tab === 'clause') {
+        const res = await runAiTask<AiClauseRiskResult>('draft_contract_risk', basePayload, privacyMode);
+        if (res.data) setClauseRisk(res.data);
+        setLastMeta({ piiRedacted: res.piiRedactedCount, threats: res.threatsNeutralized, model: res.model });
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'AI request failed.');
@@ -196,10 +262,12 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
 
   const tabs: Array<{ id: AiTab; label: string; icon: React.ReactNode }> = [
     { id: 'summary', label: 'Summarize', icon: <Sparkles className="w-3.5 h-3.5" /> },
+    { id: 'thread', label: 'Thread Digest', icon: <GitBranch className="w-3.5 h-3.5" /> },
     { id: 'replies', label: 'Smart Replies', icon: <MessageSquareReply className="w-3.5 h-3.5" /> },
     { id: 'actions', label: 'Action Items', icon: <ListChecks className="w-3.5 h-3.5" /> },
     { id: 'meeting', label: 'Event / .ics', icon: <CalendarPlus className="w-3.5 h-3.5" /> },
     { id: 'labels', label: 'Auto-Label', icon: <Tag className="w-3.5 h-3.5" /> },
+    { id: 'clause', label: 'Clause Risk', icon: <Scale className="w-3.5 h-3.5" /> },
     { id: 'translate', label: 'Translate', icon: <Languages className="w-3.5 h-3.5" /> },
     { id: 'phish', label: 'Phish Audit', icon: <ShieldAlert className="w-3.5 h-3.5" /> },
     { id: 'triage', label: 'Triage Score', icon: <Gauge className="w-3.5 h-3.5" /> },
@@ -633,6 +701,92 @@ export const AiAssistantPanel: React.FC<AiAssistantPanelProps> = ({
             {labelSuggestions.sieveSuggestion && (
               <div className="p-2.5 rounded-lg bg-indigo-950/30 border border-indigo-500/30 text-[11px] text-indigo-200">
                 <strong className="text-indigo-300">Auto-filing Rule Idea:</strong> {labelSuggestions.sieveSuggestion}
+              </div>
+            )}
+          </div>
+        )}
+
+        {!loading && !error && activeTab === 'thread' && threadDigest && (
+          <div className="space-y-3">
+            <p className="text-sm text-slate-100 font-medium leading-relaxed">{threadDigest.overview}</p>
+            {threadDigest.timeline.length > 0 && (
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-indigo-300 font-semibold mb-1">Timeline</div>
+                <ul className="space-y-1 list-disc list-inside text-slate-300">
+                  {threadDigest.timeline.map((item, i) => <li key={i}>{item}</li>)}
+                </ul>
+              </div>
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {threadDigest.agreements.length > 0 && (
+                <div className="p-2.5 rounded-lg bg-slate-950 border border-emerald-500/25">
+                  <div className="text-[10px] uppercase tracking-wider text-emerald-300 font-semibold mb-1">Agreements</div>
+                  <ul className="space-y-1 list-disc list-inside text-emerald-100/90 text-[11px]">
+                    {threadDigest.agreements.map((a, i) => <li key={i}>{a}</li>)}
+                  </ul>
+                </div>
+              )}
+              {threadDigest.openQuestions.length > 0 && (
+                <div className="p-2.5 rounded-lg bg-slate-950 border border-amber-500/25">
+                  <div className="text-[10px] uppercase tracking-wider text-amber-300 font-semibold mb-1">Open Questions</div>
+                  <ul className="space-y-1 list-disc list-inside text-amber-100/90 text-[11px]">
+                    {threadDigest.openQuestions.map((q, i) => <li key={i}>{q}</li>)}
+                  </ul>
+                </div>
+              )}
+            </div>
+            {threadDigest.suggestedNextReply && (
+              <div className="p-3 rounded-lg bg-slate-950 border border-indigo-500/30 space-y-2">
+                <div className="text-[10px] uppercase tracking-wider text-indigo-300 font-semibold">Suggested Next Reply</div>
+                <p className="text-[11px] text-slate-200 whitespace-pre-wrap leading-relaxed">{threadDigest.suggestedNextReply}</p>
+                <button
+                  onClick={() => onInsertReply(threadDigest.suggestedNextReply)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>Insert Reply</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {!loading && !error && activeTab === 'clause' && clauseRisk && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className={`px-2.5 py-0.5 rounded border font-semibold uppercase text-[11px] ${
+                clauseRisk.riskLevel === 'high'
+                  ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                  : clauseRisk.riskLevel === 'medium'
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+              }`}>
+                Contract / Invoice Risk: {clauseRisk.riskLevel}
+              </span>
+            </div>
+            <p className="text-slate-200 leading-relaxed">{clauseRisk.summary}</p>
+            {clauseRisk.financialObligations.length > 0 && (
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-sky-300 font-semibold mb-1">Financial Obligations</div>
+                <ul className="space-y-1 list-disc list-inside text-slate-300">
+                  {clauseRisk.financialObligations.map((f, i) => <li key={i}>{f}</li>)}
+                </ul>
+              </div>
+            )}
+            {clauseRisk.keyDates.length > 0 && (
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-indigo-300 font-semibold mb-1">Key Deadlines &amp; Renewals</div>
+                <ul className="space-y-1 list-disc list-inside text-slate-300">
+                  {clauseRisk.keyDates.map((d, i) => <li key={i}>{d}</li>)}
+                </ul>
+              </div>
+            )}
+            {clauseRisk.hiddenClauses.length > 0 && (
+              <div className="p-2.5 rounded-lg bg-amber-950/20 border border-amber-500/30">
+                <div className="text-[10px] uppercase tracking-wider text-amber-300 font-semibold mb-1">Watchouts / Fine Print</div>
+                <ul className="space-y-1 list-disc list-inside text-amber-100/90 text-[11px]">
+                  {clauseRisk.hiddenClauses.map((c, i) => <li key={i}>{c}</li>)}
+                </ul>
               </div>
             )}
           </div>

@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Paperclip, FileText, Download, FileSpreadsheet, FileArchive, Search } from 'lucide-react';
+import { Paperclip, FileText, Download, FileSpreadsheet, FileArchive, Search, AlertTriangle } from 'lucide-react';
 import { EmailMessage } from '../types/mail';
 import { triggerTextDownload } from '../logic/emlExporter';
+import { scanAttachmentRisk } from '../logic/dnsAndTemplates';
 
 interface AttachmentGalleryViewProps {
   emails: EmailMessage[];
@@ -120,18 +121,41 @@ export const AttachmentGalleryView: React.FC<AttachmentGalleryViewProps> = ({
 
         {/* Grid of Attachments */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {filtered.map((att, idx) => (
+          {filtered.map((att, idx) => {
+            const risk = scanAttachmentRisk(att.name);
+            return (
             <div
               key={idx}
-              className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 hover:border-slate-700 transition-all flex flex-col justify-between gap-3 text-xs"
+              className={`p-4 rounded-xl bg-slate-900/60 border transition-all flex flex-col justify-between gap-3 text-xs ${
+                risk.riskLevel === 'danger'
+                  ? 'border-red-700/60'
+                  : risk.riskLevel === 'warning'
+                  ? 'border-amber-700/50'
+                  : 'border-slate-800 hover:border-slate-700'
+              }`}
             >
               <div className="flex items-start gap-3">
                 <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 shrink-0">
                   {getFileIcon(att.name)}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="font-semibold text-slate-100 truncate text-sm">
-                    {att.name}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-semibold text-slate-100 truncate text-sm">
+                      {att.name}
+                    </span>
+                    {risk.isRisky && (
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                          risk.riskLevel === 'danger'
+                            ? 'bg-red-950/80 text-red-300 border-red-700/60'
+                            : 'bg-amber-950/80 text-amber-300 border-amber-700/50'
+                        }`}
+                        title={risk.reason}
+                      >
+                        <AlertTriangle className="w-2.5 h-2.5" />
+                        {risk.riskLevel === 'danger' ? 'High Risk' : 'Caution'}
+                      </span>
+                    )}
                   </div>
                   <div className="text-[11px] font-mono text-slate-500 mt-0.5">
                     {(att.size / 1024).toFixed(0)} KB {att.isTnefExtracted && '· Unpacked from winmail.dat'}
@@ -165,7 +189,8 @@ export const AttachmentGalleryView: React.FC<AttachmentGalleryViewProps> = ({
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>

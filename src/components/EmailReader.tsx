@@ -29,14 +29,22 @@ import {
   Send,
   Maximize2,
   Minimize2,
+  Loader2,
+  ArrowRight,
 } from 'lucide-react';
 import { EmailMessage, Contact, CustomLabel, MailTask } from '../types/mail';
 import { detectAndNeutralizeTrackingPixels } from '../logic/antiTracking';
 import { CalendarEventItem, estimateReadingTimeMinutes } from '../logic/icsParser';
-import { PrivacyGateMode } from '../services/aiClient';
+import {
+  computeSenderTrustScore,
+  auditUnsubscribeHeader,
+  scanAttachmentRisk,
+} from '../logic/dnsAndTemplates';
+import { parseReceivedHops } from '../logic/headerForensics';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 import { ConversationThreadTree } from './ConversationThreadTree';
 import { SnoozeModal } from './SnoozeModal';
-import { AiAssistantPanel, AiPriorityTriage } from './AiAssistantPanel';
+import { AiAssistantPanel, AiCopilotTab, AiPriorityTriage } from './AiAssistantPanel';
 
 interface EmailReaderProps {
   email: EmailMessage | null;
@@ -107,15 +115,28 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   const [isSnoozeModalOpen, setIsSnoozeModalOpen] = useState(false);
   const [isThreadMuted, setIsThreadMuted] = useState(false);
   const [showAiPanel, setShowAiPanel] = useState(false);
+  const [aiInitialTab, setAiInitialTab] = useState<AiCopilotTab>('summary');
+  const [aiAutoRunToken, setAiAutoRunToken] = useState(0);
   const [paperLightMode, setPaperLightMode] = useState(false);
   const [fontScale, setFontScale] = useState<'sm' | 'base' | 'lg'>('sm');
   const [showLabelMenu, setShowLabelMenu] = useState(false);
   const [quickReplyText, setQuickReplyText] = useState('');
+  const [headerForensicsLoading, setHeaderForensicsLoading] = useState(false);
+  const [headerForensicsError, setHeaderForensicsError] = useState<string | null>(null);
+  const [headerForensics, setHeaderForensics] = useState<{
+    summary: string;
+    routingAssessment: string;
+    anomalies: string[];
+    trustVerdict: 'authentic' | 'review' | 'spoof_risk';
+  } | null>(null);
+  const [copiedHeaders, setCopiedHeaders] = useState(false);
 
   useEffect(() => {
     setUnsubscribed(false);
     setShowLabelMenu(false);
     setQuickReplyText('');
+    setHeaderForensics(null);
+    setHeaderForensicsError(null);
   }, [email?.id]);
 
   useEffect(() => {
@@ -156,6 +177,17 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   }
 
   const senderContact = contacts.find((c) => c.email.toLowerCase() === email.from.email.toLowerCase());
+  const trustGrade = computeSenderTrustScore(email.securityRadar);
+  const unsubAudit = auditUnsubscribeHeader(email.unsubscribeHeader, email.from.email);
+  const threadMessages = allEmails.filter((m) => m.threadId === email.threadId);
+  const trustGradeBadgeClass =
+    trustGrade.grade === 'A+' || trustGrade.grade === 'A'
+      ? 'bg-emerald-950 text-emerald-300 border-emerald-600/60'
+      : trustGrade.grade === 'B'
+      ? 'bg-sky-950 text-sky-300 border-sky-600/60'
+      : trustGrade.grade === 'C'
+      ? 'bg-amber-950 text-amber-300 border-amber-600/60'
+      : 'bg-red-950 text-red-300 border-red-600/60';
 
   const handleCopyOtp = (code: string) => {
     navigator.clipboard.writeText(code);
@@ -355,13 +387,16 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
       {/* Scrollable Content Area */}
       <div className="flex-1 min-h-0 overflow-y-auto">
         <div className={`p-6 space-y-4 ${zenReadMode ? 'max-w-5xl mx-auto' : 'max-w-4xl'}`}>
-        {/* AI Assistant Panel (8 in-reader real Gemini features) */}
+        {/* AI Assistant Panel (10 in-reader real Gemini features) */}
         {showAiPanel && (
           <AiAssistantPanel
             email={email}
+            threadMessages={threadMessages}
             privacyMode={privacyMode}
             labels={labels}
             assignedLabelIds={assignedLabelIds}
+            initialTab={aiInitialTab}
+            autoRunToken={aiAutoRunToken}
             onToggleLabel={onToggleLabel}
             onAddCalendarEvent={onAddCalendarEvent}
             onInsertReply={(replyText) => onReply(email, replyText)}
@@ -376,6 +411,11 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           currentEmail={email}
           allEmails={allEmails}
           onSelectEmail={(id) => onSelectEmail && onSelectEmail(id)}
+          onCatchUpThread={() => {
+            setAiInitialTab('thread');
+            setShowAiPanel(true);
+            setAiAutoRunToken((n) => n + 1);
+          }}
         />
 
         {/* Subject & Assigned Labels */}
@@ -475,7 +515,13 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                 )}
                 <span>Security Radar:</span>
               </span>
-              <div className="flex items-center gap-1.5 font-mono text-[11px]">
+              <div className="flex items-center gap-1.5 font-mono text-[11px] flex-wrap">
+                <span
+                  className={`px-2 py-0.5 rounded border font-bold ${trustGradeBadgeClass}`}
+                  title={`Sender Trust Score: ${trustGrade.score}/100 (${trustGrade.summary})`}
+                >
+                  Trust: {trustGrade.grade} ({trustGrade.score})
+                </span>
                 <span className={`px-1.5 py-0.5 rounded ${email.securityRadar.dkim === 'pass' ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/50' : 'bg-red-950 text-red-300 border border-red-700/50'}`}>
                   DKIM: {email.securityRadar.dkim.toUpperCase()}
                 </span>
@@ -617,16 +663,35 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           </div>
         )}
 
-        {/* 1-Click Unsubscribe */}
+        {/* 1-Click Unsubscribe with RFC 8058 Safety Audit */}
         {email.unsubscribeHeader && !unsubscribed && (
-          <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between text-xs text-slate-400">
-            <span>This newsletter supports RFC 8058 one-click unsubscription.</span>
+          <div className={`p-2.5 rounded-lg border flex items-center justify-between gap-2 flex-wrap text-xs ${
+            unsubAudit.status === 'suspicious_link'
+              ? 'bg-amber-950/25 border-amber-700/50 text-amber-200'
+              : 'bg-slate-900 border-slate-800 text-slate-400'
+          }`}>
+            <div className="flex items-center gap-2 flex-wrap min-w-0">
+              <span className={`px-1.5 py-0.5 rounded font-mono text-[10px] border shrink-0 ${
+                unsubAudit.status === 'one_click_https'
+                  ? 'bg-emerald-950 text-emerald-300 border-emerald-700/50'
+                  : unsubAudit.status === 'suspicious_link'
+                  ? 'bg-red-950 text-red-300 border-red-700/50'
+                  : 'bg-sky-950 text-sky-300 border-sky-700/50'
+              }`}>
+                {unsubAudit.status === 'one_click_https'
+                  ? 'RFC 8058 HTTPS Safe'
+                  : unsubAudit.status === 'suspicious_link'
+                  ? 'Domain Mismatch / Unverified'
+                  : 'Mailto Unsub'}
+              </span>
+              <span className="truncate">{unsubAudit.details}</span>
+            </div>
             <button
               onClick={() => {
                 setUnsubscribed(true);
                 onNotify(`Unsubscribed from ${email.from.name} via List-Unsubscribe header.`);
               }}
-              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
+              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium shrink-0"
             >
               1-Click Unsubscribe
             </button>
@@ -680,16 +745,129 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           </div>
         )}
 
-        {activeTab === 'headers' && (
-          <div className="bg-slate-900/60 p-4 rounded-lg border border-slate-800/80 text-xs font-mono text-slate-300 overflow-x-auto space-y-1">
-            {Object.entries(email.rawHeaders).map(([k, v]) => (
-              <div key={k} className="flex gap-2">
-                <span className="text-indigo-400 font-semibold shrink-0">{k}:</span>
-                <span className="text-slate-300 break-all">{v}</span>
+        {activeTab === 'headers' && (() => {
+          const hops = parseReceivedHops(email.rawHeaders);
+          const rawHeaderDump = Object.entries(email.rawHeaders)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join('\n');
+
+          const runHeaderForensics = async () => {
+            setHeaderForensicsLoading(true);
+            setHeaderForensicsError(null);
+            try {
+              const res = await runAiTask<{
+                summary: string;
+                routingAssessment: string;
+                anomalies: string[];
+                trustVerdict: 'authentic' | 'review' | 'spoof_risk';
+              }>(
+                'explain_headers',
+                { subject: email.subject, sender: `${email.from.name} <${email.from.email}>`, text: rawHeaderDump },
+                privacyMode
+              );
+              if (res.data) setHeaderForensics(res.data);
+            } catch (err: unknown) {
+              setHeaderForensicsError(err instanceof Error ? err.message : 'Header forensics failed.');
+            } finally {
+              setHeaderForensicsLoading(false);
+            }
+          };
+
+          return (
+            <div className="space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-slate-400 font-medium">
+                  RFC 822 Delivery Headers ({Object.keys(email.rawHeaders).length})
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={runHeaderForensics}
+                    disabled={headerForensicsLoading}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 font-semibold disabled:opacity-50"
+                  >
+                    {headerForensicsLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                    <span>AI Forensics</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      navigator.clipboard.writeText(rawHeaderDump);
+                      setCopiedHeaders(true);
+                      setTimeout(() => setCopiedHeaders(false), 1500);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                  >
+                    {copiedHeaders ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedHeaders ? 'Copied' : 'Copy Raw'}</span>
+                  </button>
+                </div>
               </div>
-            ))}
-          </div>
-        )}
+
+              {headerForensicsError && (
+                <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-200">
+                  {headerForensicsError}
+                </div>
+              )}
+
+              {headerForensics && (
+                <div className="p-3 rounded-lg bg-indigo-950/30 border border-indigo-500/35 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-indigo-200 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                      <span>AI Header Forensics</span>
+                    </span>
+                    <span className={`px-2 py-0.5 rounded font-mono text-[10px] uppercase border ${
+                      headerForensics.trustVerdict === 'authentic'
+                        ? 'bg-emerald-950 text-emerald-300 border-emerald-700/50'
+                        : headerForensics.trustVerdict === 'spoof_risk'
+                        ? 'bg-red-950 text-red-300 border-red-700/50'
+                        : 'bg-amber-950 text-amber-300 border-amber-700/50'
+                    }`}>
+                      {headerForensics.trustVerdict.replace(/_/g, ' ')}
+                    </span>
+                  </div>
+                  <p className="text-slate-200 leading-relaxed">{headerForensics.summary}</p>
+                  <p className="text-slate-400 text-[11px]">{headerForensics.routingAssessment}</p>
+                  {headerForensics.anomalies.length > 0 && (
+                    <ul className="list-disc list-inside text-amber-200 text-[11px] space-y-0.5">
+                      {headerForensics.anomalies.map((a, i) => <li key={i}>{a}</li>)}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {hops.length > 0 && (
+                <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 space-y-2">
+                  <div className="text-[10px] uppercase tracking-wider font-semibold text-slate-400">
+                    SMTP Routing Path ({hops.length} hop{hops.length > 1 ? 's' : ''})
+                  </div>
+                  <div className="space-y-1.5">
+                    {hops.map((hop) => (
+                      <div key={hop.index} className="flex items-center gap-2 text-[11px] font-mono bg-slate-950 px-2.5 py-1.5 rounded border border-slate-800 flex-wrap">
+                        <span className="text-indigo-400 font-bold">#{hop.index}</span>
+                        <span className="text-slate-200">{hop.fromHost}</span>
+                        <ArrowRight className="w-3 h-3 text-slate-500 shrink-0" />
+                        <span className="text-emerald-300">{hop.byHost}</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">
+                          {hop.protocol}
+                        </span>
+                        {hop.timestamp && <span className="text-slate-500 ml-auto">{hop.timestamp}</span>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-slate-900/60 p-4 rounded-lg border border-slate-800/80 text-xs font-mono text-slate-300 overflow-x-auto space-y-1">
+                {Object.entries(email.rawHeaders).map(([k, v]) => (
+                  <div key={k} className="flex gap-2">
+                    <span className="text-indigo-400 font-semibold shrink-0">{k}:</span>
+                    <span className="text-slate-300 break-all">{v}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
 
         {activeTab === 'radar' && (
           <div className="bg-slate-900/40 p-4 rounded-lg border border-slate-800/60 space-y-3 text-xs">
@@ -727,15 +905,37 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
               </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {email.attachments.map((att) => (
+              {email.attachments.map((att) => {
+                const risk = scanAttachmentRisk(att.name);
+                return (
                 <div
                   key={att.id}
-                  className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between gap-3 text-xs"
+                  className={`p-2.5 rounded-lg bg-slate-900 border flex items-center justify-between gap-3 text-xs ${
+                    risk.riskLevel === 'danger'
+                      ? 'border-red-700/60'
+                      : risk.riskLevel === 'warning'
+                      ? 'border-amber-700/50'
+                      : 'border-slate-800'
+                  }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <FileText className="w-4 h-4 text-indigo-400 shrink-0" />
+                    <FileText className={`w-4 h-4 shrink-0 ${risk.riskLevel === 'danger' ? 'text-red-400' : risk.riskLevel === 'warning' ? 'text-amber-400' : 'text-indigo-400'}`} />
                     <div className="min-w-0">
-                      <div className="font-medium text-slate-200 truncate">{att.name}</div>
+                      <div className="font-medium text-slate-200 truncate flex items-center gap-1.5">
+                        <span className="truncate">{att.name}</span>
+                        {risk.isRisky && (
+                          <span
+                            className={`px-1 py-0.2 rounded font-mono text-[9px] border shrink-0 ${
+                              risk.riskLevel === 'danger'
+                                ? 'bg-red-950 text-red-300 border-red-700/50'
+                                : 'bg-amber-950 text-amber-300 border-amber-700/50'
+                            }`}
+                            title={risk.reason}
+                          >
+                            {risk.riskLevel === 'danger' ? 'RISK' : 'WARN'}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[10px] font-mono text-slate-500 flex items-center gap-2">
                         <span>{(att.size / 1024).toFixed(0)} KB</span>
                         {att.isTnefExtracted && <span className="text-amber-400">winmail.dat unpacked</span>}
@@ -750,7 +950,8 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                     <Download className="w-4 h-4" />
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}

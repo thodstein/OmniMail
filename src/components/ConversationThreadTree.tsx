@@ -1,18 +1,20 @@
 import React from 'react';
 import { EmailMessage } from '../types/mail';
 import { buildJwzThreads, ThreadNode } from '../logic/jwzThreading';
-import { GitBranch, Clock, User, ChevronRight, CornerDownRight } from 'lucide-react';
+import { GitBranch, Sparkles } from 'lucide-react';
 
 interface ConversationThreadTreeProps {
   currentEmail: EmailMessage;
   allEmails: EmailMessage[];
   onSelectEmail: (emailId: string) => void;
+  onCatchUpThread?: () => void;
 }
 
 export const ConversationThreadTree: React.FC<ConversationThreadTreeProps> = ({
   currentEmail,
   allEmails,
-  onSelectEmail
+  onSelectEmail,
+  onCatchUpThread,
 }) => {
   // Find all messages in the same thread
   const threadEmails = allEmails.filter(
@@ -97,9 +99,21 @@ export const ConversationThreadTree: React.FC<ConversationThreadTreeProps> = ({
           <GitBranch className="w-3.5 h-3.5 text-indigo-400" />
           <span>JWZ Conversation Hierarchy ({threadEmails.length} messages)</span>
         </div>
-        <span className="text-[10px] font-mono text-slate-500">
-          Jamie Zawinski Tree
-        </span>
+        <div className="flex items-center gap-2">
+          {onCatchUpThread && (
+            <button
+              onClick={onCatchUpThread}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-300 text-[10px] font-semibold transition-colors"
+              title="Summarize the entire thread chronologically with AI"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>AI Catch-Up</span>
+            </button>
+          )}
+          <span className="text-[10px] font-mono text-slate-500">
+            Jamie Zawinski Tree
+          </span>
+        </div>
       </div>
 
       <div className="space-y-1.5 pt-1">
