@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { Newspaper, Trash2, CheckCircle2, ArrowRight, Ban, Sparkles, Loader2, AlertTriangle } from 'lucide-react';
+import { Newspaper, Trash2, CheckCircle2, ArrowRight, Ban, Sparkles, Loader2, AlertTriangle, ShieldOff, Copy, Check, Mail } from 'lucide-react';
 import { EmailMessage } from '../types/mail';
 import { analyzeNewsletterCadence } from '../logic/headerForensics';
+import { buildGdprUnsubscribeMailto } from '../logic/scheduleAndDigest';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 
 interface NewsletterDigestResult {
@@ -31,6 +32,9 @@ export const SenderFeedView: React.FC<SenderFeedViewProps> = ({
   const [digestError, setDigestError] = useState<string | null>(null);
   const [unsubbed, setUnsubbed] = useState<Record<string, boolean>>({});
   const [selectedSender, setSelectedSender] = useState<string | null>(null);
+  const [gdprDrafts, setGdprDrafts] = useState<Record<string, string>>({});
+  const [gdprLoading, setGdprLoading] = useState<string | null>(null);
+  const [copiedSender, setCopiedSender] = useState<string | null>(null);
 
   const feedMessages = useMemo(
     () =>
@@ -82,6 +86,30 @@ export const SenderFeedView: React.FC<SenderFeedViewProps> = ({
       setDigestError(err instanceof Error ? err.message : 'Failed to summarize newsletter.');
     } finally {
       setDigestLoadingId(null);
+    }
+  };
+
+  const handleDraftGdpr = async (group: { email: string; name: string; messages: EmailMessage[] }) => {
+    setGdprLoading(group.email);
+    setDigestError(null);
+    try {
+      const latest = group.messages[0];
+      const res = await runAiTask<string>(
+        'draft_unsubscribe_request',
+        {
+          sender: `${group.name} <${group.email}>`,
+          subject: latest?.subject || 'Subscription removal',
+          instruction: 'Unsubscribe permanently and delete my email address from marketing lists under GDPR Article 17.',
+        },
+        privacyMode
+      );
+      if (typeof res.data === 'string' && res.data.trim()) {
+        setGdprDrafts((prev) => ({ ...prev, [group.email]: res.data!.trim() }));
+      }
+    } catch (err: unknown) {
+      setDigestError(err instanceof Error ? err.message : 'Failed to draft GDPR unsubscribe request.');
+    } finally {
+      setGdprLoading(null);
     }
   };
 
@@ -173,7 +201,7 @@ export const SenderFeedView: React.FC<SenderFeedViewProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <button
                     disabled={unsubbed[group.email]}
                     onClick={() => {
@@ -186,6 +214,15 @@ export const SenderFeedView: React.FC<SenderFeedViewProps> = ({
                     <span>{unsubbed[group.email] ? 'Unsubscribed' : 'Unsub & Archive'}</span>
                   </button>
                   <button
+                    onClick={() => handleDraftGdpr(group)}
+                    disabled={gdprLoading === group.email}
+                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-700/50 text-emerald-200 text-[10px] font-medium disabled:opacity-50"
+                    title="Generate a formal GDPR unsubscribe & data-deletion email draft with AI"
+                  >
+                    {gdprLoading === group.email ? <Loader2 className="w-3 h-3 animate-spin" /> : <ShieldOff className="w-3 h-3" />}
+                    <span>AI GDPR</span>
+                  </button>
+                  <button
                     onClick={() => onDeleteFromSender(group.email)}
                     className="p-1.5 rounded-lg bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300"
                     title="Trash all editions from this sender"
@@ -193,6 +230,41 @@ export const SenderFeedView: React.FC<SenderFeedViewProps> = ({
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
+
+                {gdprDrafts[group.email] && (() => {
+                  const mailtoHref = buildGdprUnsubscribeMailto(
+                    group.email,
+                    'Unsubscribe and Data Deletion Request (GDPR Art. 17)',
+                    gdprDrafts[group.email]
+                  );
+                  return (
+                    <div className="p-2.5 rounded-lg bg-slate-950 border border-emerald-700/40 space-y-2 text-[10px] select-text">
+                      <p className="text-slate-300 leading-relaxed whitespace-pre-wrap">{gdprDrafts[group.email]}</p>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          onClick={() => {
+                            navigator.clipboard?.writeText(gdprDrafts[group.email]);
+                            setCopiedSender(group.email);
+                            setTimeout(() => setCopiedSender(null), 1600);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                        >
+                          {copiedSender === group.email ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedSender === group.email ? 'Copied' : 'Copy'}</span>
+                        </button>
+                        {mailtoHref && (
+                          <a
+                            href={mailtoHref}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-600/40 text-emerald-200"
+                          >
+                            <Mail className="w-3 h-3" />
+                            <span>Open Mailto</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             ))}
           </div>

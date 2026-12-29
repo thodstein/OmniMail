@@ -294,6 +294,8 @@ export default function App() {
   });
   const [swUpdateReady, setSwUpdateReady] = useState(false);
   const [waitingSw, setWaitingSw] = useState<ServiceWorker | null>(null);
+  const swRegRef = React.useRef<ServiceWorkerRegistration | null>(null);
+  const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [desktopUpdate, setDesktopUpdate] = useState<import('./types/updater').DesktopUpdaterStatus | null>(null);
 
   useEffect(() => {
@@ -376,11 +378,10 @@ export default function App() {
   // Register lightweight auto-updating Service Worker & check on tab focus
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
-    let regRef: ServiceWorkerRegistration | null = null;
     navigator.serviceWorker
       .register('/sw.js')
       .then((reg) => {
-        regRef = reg;
+        swRegRef.current = reg;
         if (reg.waiting) {
           setWaitingSw(reg.waiting);
           setSwUpdateReady(true);
@@ -402,7 +403,7 @@ export default function App() {
 
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        regRef?.update().catch(() => {});
+        swRegRef.current?.update().catch(() => {});
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -415,6 +416,8 @@ export default function App() {
     if (!bridge?.onStatus) return;
     return bridge.onStatus((status) => setDesktopUpdate(status));
   }, []);
+
+  const updateReadyToInstall = swUpdateReady || desktopUpdate?.state === 'downloaded';
 
   const hasUpdateAvailable =
     releaseCheck.status === 'update_available' ||
@@ -443,6 +446,66 @@ export default function App() {
     setTimeout(() => {
       setStatusNotification((prev) => (prev === msg ? null : prev));
     }, 4500);
+  };
+
+  const handleInAppUpdateNow = async () => {
+    if (desktopUpdate?.state === 'downloaded') {
+      window.omnimailUpdater?.quitAndInstall();
+      return;
+    }
+    if (swUpdateReady) {
+      waitingSw?.postMessage({ type: 'SKIP_WAITING' });
+      window.location.reload();
+      return;
+    }
+    setIsCheckingUpdates(true);
+    try {
+      await swRegRef.current?.update().catch(() => {});
+      if (window.omnimailUpdater?.checkForUpdates) {
+        await window.omnimailUpdater.checkForUpdates().catch(() => {});
+      }
+      const repo = updaterConfig.repo.trim();
+      if (!repo || !isValidGithubRepo(repo)) {
+        showStatusToast('Checked web cache. Connect a GitHub repo to check APK/EXE releases.');
+        setIsUpdatesOpen(true);
+        return;
+      }
+      const qs = new URLSearchParams({ repo, channel: updaterConfig.channel });
+      const res = await fetch(`/api/releases/check?${qs.toString()}`);
+      const data = await res.json().catch(() => ({}));
+      const checkedAt = new Date().toISOString();
+      setUpdaterConfig((prev) => ({ ...prev, lastCheckedAt: checkedAt }));
+      if (!res.ok || !data?.ok) {
+        setReleaseCheck({
+          status: 'error',
+          repo,
+          latest: null,
+          releases: [],
+          error: data?.error || `Update check failed (${res.status})`,
+        });
+        showStatusToast(data?.error || 'Could not reach GitHub Releases.');
+        setIsUpdatesOpen(true);
+        return;
+      }
+      setReleaseCheck({
+        status: data.status,
+        repo: data.repo || repo,
+        latest: data.latest || null,
+        releases: Array.isArray(data.releases) ? data.releases : [],
+      });
+      if (data.status === 'update_available') {
+        showStatusToast(`Update v${data.latest?.version || ''} available!`);
+        setIsUpdatesOpen(true);
+      } else if (data.status === 'up_to_date') {
+        showStatusToast('App is already up to date (v1.7.0).');
+      } else {
+        setIsUpdatesOpen(true);
+      }
+    } catch {
+      showStatusToast('Unable to check for updates right now.');
+    } finally {
+      setIsCheckingUpdates(false);
+    }
   };
 
   // Undo Send countdown
@@ -949,7 +1012,10 @@ export default function App() {
         }}
         onOpenSecurity={() => setIsSecurityModalOpen(true)}
         onOpenUpdates={() => setIsUpdatesOpen(true)}
+        onQuickUpdate={handleInAppUpdateNow}
+        isCheckingUpdates={isCheckingUpdates}
         hasUpdateAvailable={hasUpdateAvailable}
+        updateReadyToInstall={updateReadyToInstall}
         onToggleMobileSidebar={() => setIsMobileSidebarOpen(!isMobileSidebarOpen)}
       />
 
@@ -1060,6 +1126,12 @@ export default function App() {
                   setSelectedCategory('all');
                   setFilterOnlyUnread(false);
                   setFilterOnlyStarred(false);
+                }}
+                privacyMode={privacyMode}
+                onSelectEmailById={(id) => {
+                  setSelectedEmailId(id);
+                  setMobileViewingReader(true);
+                  setEmails((prev) => prev.map((m) => (m.id === id ? { ...m, isRead: true } : m)));
                 }}
               />
             </div>
@@ -1213,6 +1285,7 @@ export default function App() {
         {activeView === 'tasks' && (
           <TaskBoardView
             tasks={tasks}
+            calendarEvents={calendarEvents}
             privacyMode={privacyMode}
             onAddTask={handleAddTask}
             onUpdateStatus={(taskId, status) =>
@@ -1536,6 +1609,7 @@ export default function App() {
         isOpen={isCalendarOpen}
         onClose={() => setIsCalendarOpen(false)}
         events={calendarEvents}
+        privacyMode={privacyMode}
         onAddEvents={(newEvs) => setCalendarEvents((prev) => [...newEvs, ...prev])}
         onUpdateRsvp={(eventId, status: CalendarRsvpStatus) => {
           setCalendarEvents((prev) => prev.map((ev) => (ev.id === eventId ? { ...ev, rsvp: status } : ev)));
@@ -1546,6 +1620,11 @@ export default function App() {
           showStatusToast('Calendar event removed.');
         }}
         onNotify={showStatusToast}
+        onDraftEmail={(body) => {
+          setComposeInitialReply(null);
+          setComposeBodyPrefill(body);
+          setIsComposeOpen(true);
+        }}
       />
       <WatchdogDiagnosticsModal
         isOpen={isWatchdogOpen}

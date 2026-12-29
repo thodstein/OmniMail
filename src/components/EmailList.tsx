@@ -17,8 +17,20 @@ import {
   AlignJustify,
   Plus,
   X,
+  Sparkles,
+  Loader2,
+  AlertTriangle,
 } from 'lucide-react';
 import { EmailMessage, EmailCategory, Account, CustomLabel, SmartSplit } from '../types/mail';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+import { summarizeFilteredMailboxStats } from '../logic/scheduleAndDigest';
+
+interface FilteredDigestResult {
+  headline: string;
+  keyFindings: string[];
+  urgentItems: string[];
+  citedEmailIds: string[];
+}
 
 interface EmailListProps {
   emails: EmailMessage[];
@@ -53,6 +65,8 @@ interface EmailListProps {
   onQuickArchive?: (emailId: string) => void;
   onQuickDelete?: (emailId: string) => void;
   onClearFilters?: () => void;
+  privacyMode?: PrivacyGateMode;
+  onSelectEmailById?: (emailId: string) => void;
 }
 
 export const EmailList: React.FC<EmailListProps> = ({
@@ -87,10 +101,45 @@ export const EmailList: React.FC<EmailListProps> = ({
   onQuickArchive,
   onQuickDelete,
   onClearFilters,
+  privacyMode = 'PiiRedactedCloud',
+  onSelectEmailById,
 }) => {
   const [showNewSplit, setShowNewSplit] = React.useState(false);
   const [splitName, setSplitName] = React.useState('');
   const [splitQuery, setSplitQuery] = React.useState('');
+  const [digestLoading, setDigestLoading] = React.useState(false);
+  const [digestError, setDigestError] = React.useState<string | null>(null);
+  const [filteredDigest, setFilteredDigest] = React.useState<FilteredDigestResult | null>(null);
+
+  const handleSummarizeVisible = async () => {
+    if (emails.length === 0) return;
+    setDigestLoading(true);
+    setDigestError(null);
+    try {
+      const payloadText = emails
+        .slice(0, 12)
+        .map(
+          (m) =>
+            `[ID: ${m.id}] From: ${m.from.name} <${m.from.email}> | Subject: ${m.subject} | Unread: ${!m.isRead}\nSnippet: ${m.previewSnippet}`
+        )
+        .join('\n\n');
+      const res = await runAiTask<FilteredDigestResult>(
+        'summarize_search_results',
+        {
+          instruction: activeSearchQuery.trim() || `Category: ${selectedCategory}${filterOnlyUnread ? ' (unread)' : ''}`,
+          text: payloadText,
+        },
+        privacyMode
+      );
+      if (res.data) setFilteredDigest(res.data);
+    } catch (err: unknown) {
+      setDigestError(err instanceof Error ? err.message : 'Digest failed.');
+    } finally {
+      setDigestLoading(false);
+    }
+  };
+
+  const visibleStats = React.useMemo(() => summarizeFilteredMailboxStats(emails), [emails]);
   const categories: Array<{ id: EmailCategory; label: string }> = [
     { id: 'all', label: 'All' },
     { id: 'primary', label: 'Primary' },
@@ -242,7 +291,74 @@ export const EmailList: React.FC<EmailListProps> = ({
             <Plus className="w-3 h-3" />
             <span>Split</span>
           </button>
+          {emails.length > 0 && (
+            <button
+              onClick={handleSummarizeVisible}
+              disabled={digestLoading}
+              className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-200 disabled:opacity-50 whitespace-nowrap"
+              title="Summarize currently filtered messages with AI"
+            >
+              {digestLoading ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Sparkles className="w-2.5 h-2.5" />}
+              <span>AI Digest</span>
+            </button>
+          )}
         </div>
+
+        {digestError && (
+          <div className="p-2 rounded-lg bg-red-950/40 border border-red-700/40 text-[10px] text-red-200 flex items-center gap-1.5">
+            <AlertTriangle className="w-3 h-3 text-red-400 shrink-0" />
+            <span className="truncate">{digestError}</span>
+          </div>
+        )}
+
+        {filteredDigest && (
+          <div className="p-2.5 rounded-lg bg-indigo-950/35 border border-indigo-500/35 text-[11px] space-y-1.5 select-text">
+            <div className="flex items-start justify-between gap-2">
+              <div className="font-semibold text-indigo-200 leading-snug">{filteredDigest.headline}</div>
+              <button
+                onClick={() => setFilteredDigest(null)}
+                className="text-slate-400 hover:text-slate-200 shrink-0"
+                title="Dismiss digest"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+            <div className="text-[9px] font-mono text-slate-400">
+              {visibleStats.totalCount} msgs · {visibleStats.unreadCount} unread · {visibleStats.uniqueSenders} senders
+              {visibleStats.flaggedCount > 0 ? ` · ${visibleStats.flaggedCount} flagged` : ''}
+            </div>
+            {filteredDigest.keyFindings.length > 0 && (
+              <ul className="list-disc list-inside text-[10px] text-slate-200 space-y-0.5">
+                {filteredDigest.keyFindings.map((item, i) => (
+                  <li key={i}>{item}</li>
+                ))}
+              </ul>
+            )}
+            {filteredDigest.urgentItems.length > 0 && (
+              <div className="text-[10px] text-amber-200">
+                <strong>Urgent:</strong> {filteredDigest.urgentItems.join(' · ')}
+              </div>
+            )}
+            {filteredDigest.citedEmailIds.length > 0 && (
+              <div className="flex items-center flex-wrap gap-1 pt-0.5">
+                {filteredDigest.citedEmailIds.map((cid) => {
+                  const found = emails.find((e) => e.id === cid);
+                  if (!found) return null;
+                  return (
+                    <button
+                      key={cid}
+                      onClick={() => (onSelectEmailById ? onSelectEmailById(cid) : onSelectEmail(found))}
+                      className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-900 hover:bg-indigo-600/30 border border-slate-700 text-indigo-300 truncate max-w-[140px]"
+                      title={found.subject}
+                    >
+                      {found.from.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {showNewSplit && (
           <div className="flex items-center gap-1.5 pt-1">

@@ -1,5 +1,5 @@
 /**
- * Client-side gateway for OmniMail's 34 server-side Gemini AI features.
+ * Client-side gateway for OmniMail's 38 server-side Gemini AI features.
  * Enforces the active Privacy Gate (AirgappedLocalOnly / StrictLocal / PiiRedactedCloud / OpenCloudAllowed),
  * Prompt Injection Guard, and Godwit-style local PII redaction BEFORE sending any text to /api/ai/task.
  */
@@ -47,7 +47,11 @@ export type AiTaskType =
   | 'summarize_release'
   | 'draft_out_of_office'
   | 'categorize_contact'
-  | 'compose_quick_reply';
+  | 'compose_quick_reply'
+  | 'detect_deadline_conflicts'
+  | 'draft_unsubscribe_request'
+  | 'summarize_search_results'
+  | 'generate_calendar_reply';
 
 export interface AiTaskResponse<T = unknown> {
   data?: T;

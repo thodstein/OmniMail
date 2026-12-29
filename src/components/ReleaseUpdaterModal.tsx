@@ -262,14 +262,54 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
               )}
             </div>
 
-            <button
-              onClick={() => onCheckNow()}
-              disabled={checkResult.status === 'checking' || !activeRepo}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white font-semibold transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${checkResult.status === 'checking' ? 'animate-spin' : ''}`} />
-              <span>Check Now</span>
-            </button>
+            <div className="flex items-center gap-2 flex-wrap">
+              {(swUpdateReady || desktopUpdate?.state === 'downloaded') && (
+                <button
+                  onClick={() => {
+                    if (desktopUpdate?.state === 'downloaded' && onInstallDesktopUpdate) {
+                      onInstallDesktopUpdate();
+                    } else {
+                      onApplySwUpdate();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors shadow-sm"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Update App Now</span>
+                </button>
+              )}
+              {!swUpdateReady &&
+                desktopUpdate?.state !== 'downloaded' &&
+                checkResult.status === 'update_available' &&
+                classified &&
+                (classified.androidApk || classified.windowsInstaller || classified.windowsPortable) && (
+                  <a
+                    href={
+                      classified.windowsInstaller && isSafeHttpsUrl(classified.windowsInstaller.downloadUrl)
+                        ? classified.windowsInstaller.downloadUrl
+                        : classified.androidApk && isSafeHttpsUrl(classified.androidApk.downloadUrl)
+                        ? classified.androidApk.downloadUrl
+                        : classified.windowsPortable && isSafeHttpsUrl(classified.windowsPortable.downloadUrl)
+                        ? classified.windowsPortable.downloadUrl
+                        : '#'
+                    }
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors shadow-sm"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Update App Now</span>
+                  </a>
+                )}
+              <button
+                onClick={() => onCheckNow()}
+                disabled={checkResult.status === 'checking' || !activeRepo}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white font-semibold transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkResult.status === 'checking' ? 'animate-spin' : ''}`} />
+                <span>Check Now</span>
+              </button>
+            </div>
           </div>
 
           {/* GitHub Repository & Channel Settings */}

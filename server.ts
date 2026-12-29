@@ -48,7 +48,11 @@ type AiTaskType =
   | 'summarize_release'
   | 'draft_out_of_office'
   | 'categorize_contact'
-  | 'compose_quick_reply';
+  | 'compose_quick_reply'
+  | 'detect_deadline_conflicts'
+  | 'draft_unsubscribe_request'
+  | 'summarize_search_results'
+  | 'generate_calendar_reply';
 
 const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
   summarize: {
@@ -404,6 +408,37 @@ const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
     },
     required: ['suggestedGroup', 'recommendVip', 'confidence', 'dossierNote', 'reason'],
   },
+  detect_deadline_conflicts: {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['clear', 'warning', 'conflict'] },
+      summary: { type: 'string' },
+      conflicts: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            items: { type: 'string' },
+            risk: { type: 'string' },
+            suggestion: { type: 'string' },
+          },
+          required: ['items', 'risk', 'suggestion'],
+        },
+      },
+      recommendedAction: { type: 'string' },
+    },
+    required: ['status', 'summary', 'conflicts', 'recommendedAction'],
+  },
+  summarize_search_results: {
+    type: 'object',
+    properties: {
+      headline: { type: 'string' },
+      keyFindings: { type: 'array', items: { type: 'string' } },
+      urgentItems: { type: 'array', items: { type: 'string' } },
+      citedEmailIds: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['headline', 'keyFindings', 'urgentItems', 'citedEmailIds'],
+  },
 };
 
 function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { system: string; input: string } {
@@ -585,6 +620,26 @@ function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { syst
         system: `You are OmniMail Inline Quick Reply AI. Write a single concise, natural, ready-to-send reply (1-3 short sentences, plain text, no subject line, no markdown fences) matching the email language. Preserve any [REDACTED_*] tokens verbatim.`,
         input: `Replying to:\nFrom: ${sender}\nSubject: ${subject}\nBody:\n${emailText}\n\nUser Hint: ${userInstruction || 'Acknowledge clearly and propose the logical next step.'}`,
       };
+    case 'detect_deadline_conflicts':
+      return {
+        system: 'You are OmniMail Schedule & Deadline Conflict Auditor AI. Compare the open Kanban tasks and upcoming calendar events to detect overlapping commitments, tight travel/deadline collisions, or overloaded days. Respond concisely in the predominant language of the items.',
+        input: `Tasks & Calendar Events:\n${emailText}`,
+      };
+    case 'draft_unsubscribe_request':
+      return {
+        system: 'You are OmniMail Privacy & GDPR Rights Writer AI. Draft a polite, firm, ready-to-send unsubscribe and data deletion request email body (3-4 short sentences, plain text, no subject prefix, no markdown fences) referencing standard unsubscribe/GDPR Article 17 rights. Match the sender language.',
+        input: `Sender: ${sender}\nRecent Subject: ${subject}\nRequest Note: ${userInstruction || 'Unsubscribe me permanently and remove my address from marketing lists.'}`,
+      };
+    case 'summarize_search_results':
+      return {
+        system: 'You are OmniMail Filtered Mailbox Digest AI. Synthesize ONLY the provided list of currently filtered emails into a crisp headline, 3-4 key findings, urgent items needing action, and exact citedEmailIds from [ID: ...] markers. Match the user query or predominant email language. Preserve [REDACTED_*] tokens verbatim.',
+        input: `Active Filter / Query: ${userInstruction || 'All visible messages'}\n\nMessages:\n${emailText}`,
+      };
+    case 'generate_calendar_reply':
+      return {
+        system: `You are OmniMail Calendar RSVP Reply Writer AI. Draft a concise, polite RSVP reply (2-3 sentences, plain text, no subject prefix, no markdown fences) in a "${tone}" tone matching the event title language.`,
+        input: `Event: ${subject}\nDetails:\n${emailText}\n\nRSVP Intent: ${userInstruction || 'Accept and confirm attendance'}`,
+      };
     default:
       return {
         system: 'You are OmniMail AI Assistant.',
@@ -648,7 +703,7 @@ async function startServer() {
     res.json({
       configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
       model: MODEL,
-      featuresCount: 34,
+      featuresCount: 38,
       appVersion: APP_VERSION,
     });
   });

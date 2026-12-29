@@ -617,3 +617,58 @@ test('releaseUpdater: schedules automatic update checks properly', () => {
   assert.equal(shouldAutoCheck('2026-12-29T10:30:00Z', 60, now), true);
   assert.equal(shouldAutoCheck(null, 0, now), false);
 });
+
+import {
+  findCalendarOverlaps,
+  buildGdprUnsubscribeMailto,
+  summarizeFilteredMailboxStats,
+  computeInboxZeroHealth,
+} from './scheduleAndDigest.ts';
+
+test('scheduleAndDigest: detects overlapping calendar event intervals', () => {
+  const overlaps = findCalendarOverlaps([
+    { id: '1', title: 'Design Sync', startIso: '2027-01-10T10:00:00Z', durationMinutes: 60, dateLabel: '', location: '', source: '', type: 'meeting', rsvp: 'accepted' },
+    { id: '2', title: 'Budget Call', startIso: '2027-01-10T10:30:00Z', durationMinutes: 60, dateLabel: '', location: '', source: '', type: 'meeting', rsvp: 'pending' },
+    { id: '3', title: 'Flight', startIso: '2027-01-10T14:00:00Z', durationMinutes: 120, dateLabel: '', location: '', source: '', type: 'travel', rsvp: 'accepted' },
+  ]);
+  assert.equal(overlaps.length, 1);
+  assert.equal(overlaps[0].overlapMinutes, 30);
+  assert.equal(overlaps[0].firstEventId, '1');
+  assert.equal(overlaps[0].secondEventId, '2');
+});
+
+test('scheduleAndDigest: validates email before generating RFC 6068 mailto link', () => {
+  const ok = buildGdprUnsubscribeMailto('privacy@newsletter.example', 'Unsubscribe Request', 'Please remove me.');
+  assert.equal(ok?.startsWith('mailto:privacy@newsletter.example?'), true);
+  assert.equal(ok?.includes('Unsubscribe%20Request'), true);
+  assert.equal(buildGdprUnsubscribeMailto('javascript:alert(1)', 'x', 'y'), null);
+  assert.equal(buildGdprUnsubscribeMailto('not-an-email', 'x', 'y'), null);
+});
+
+test('scheduleAndDigest: summarizes filtered mailbox statistics accurately', () => {
+  const stats = summarizeFilteredMailboxStats([
+    { from: { email: 'a@x.com' }, isRead: false, sizeBytes: 1024 * 1024, securityRadar: { hasHomoglyphSpoof: false, fromReplyToMismatch: false } },
+    { from: { email: 'A@x.com' }, isRead: true, sizeBytes: 512 * 1024, securityRadar: { hasHomoglyphSpoof: true, fromReplyToMismatch: false } },
+    { from: { email: 'b@y.com' }, isRead: false, sizeBytes: 512 * 1024, securityRadar: { hasHomoglyphSpoof: false, fromReplyToMismatch: false } },
+  ] as unknown as EmailMessage[]);
+  assert.equal(stats.totalCount, 3);
+  assert.equal(stats.unreadCount, 2);
+  assert.equal(stats.uniqueSenders, 2);
+  assert.equal(stats.totalMb, 2);
+  assert.equal(stats.flaggedCount, 1);
+});
+
+test('scheduleAndDigest: computes Inbox Zero health score and status bands', () => {
+  const zen = computeInboxZeroHealth([{ folder: 'archive', isRead: true }] as unknown as EmailMessage[]);
+  assert.equal(zen.score, 100);
+  assert.equal(zen.status, 'zen');
+
+  const focused = computeInboxZeroHealth([
+    { folder: 'inbox', isRead: false },
+    { folder: 'inbox', isRead: false },
+    { folder: 'inbox', isRead: true },
+  ] as unknown as EmailMessage[]);
+  assert.equal(focused.score, 72);
+  assert.equal(focused.status, 'focused');
+});
+

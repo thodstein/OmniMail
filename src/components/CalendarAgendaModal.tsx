@@ -12,6 +12,11 @@ import {
   HelpCircle,
   Ban,
   Users,
+  Sparkles,
+  Loader2,
+  AlertTriangle,
+  Copy,
+  Send,
 } from 'lucide-react';
 import { triggerTextDownload } from '../logic/emlExporter';
 import {
@@ -22,25 +27,31 @@ import {
   parseIcsContent,
   formatEventDateLabel,
 } from '../logic/icsParser';
+import { findCalendarOverlaps } from '../logic/scheduleAndDigest';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 
 interface CalendarAgendaModalProps {
   isOpen: boolean;
   onClose: () => void;
   events: CalendarEventItem[];
+  privacyMode?: PrivacyGateMode;
   onAddEvents: (newEvents: CalendarEventItem[]) => void;
   onUpdateRsvp: (eventId: string, status: CalendarRsvpStatus) => void;
   onDeleteEvent: (eventId: string) => void;
   onNotify: (msg: string) => void;
+  onDraftEmail?: (body: string) => void;
 }
 
 export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
   isOpen,
   onClose,
   events,
+  privacyMode = 'PiiRedactedCloud',
   onAddEvents,
   onUpdateRsvp,
   onDeleteEvent,
   onNotify,
+  onDraftEmail,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
   const [showAddForm, setShowAddForm] = useState(false);
@@ -48,8 +59,41 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
   const [newDate, setNewDate] = useState('');
   const [newLocation, setNewLocation] = useState('');
   const [newType, setNewType] = useState<CalendarEventType>('meeting');
+  const [aiReplies, setAiReplies] = useState<Record<string, string>>({});
+  const [aiLoadingId, setAiLoadingId] = useState<string | null>(null);
 
   if (!isOpen) return null;
+
+  const overlaps = findCalendarOverlaps(events);
+
+  const handleGenerateRsvpReply = async (ev: CalendarEventItem) => {
+    setAiLoadingId(ev.id);
+    try {
+      const intent =
+        ev.rsvp === 'declined'
+          ? 'Politely decline and offer to reschedule asynchronously.'
+          : ev.rsvp === 'maybe'
+          ? 'Respond tentatively and ask for agenda details to confirm.'
+          : 'Accept warmly and confirm attendance.';
+      const res = await runAiTask<string>(
+        'generate_calendar_reply',
+        {
+          subject: ev.title,
+          text: `When: ${ev.dateLabel}\nLocation: ${ev.location}\nAttendees: ${(ev.attendees || []).join(', ') || 'organizer'}`,
+          tone: 'professional',
+          instruction: intent,
+        },
+        privacyMode
+      );
+      if (typeof res.data === 'string' && res.data.trim()) {
+        setAiReplies((prev) => ({ ...prev, [ev.id]: res.data!.trim() }));
+      }
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'AI RSVP reply failed.');
+    } finally {
+      setAiLoadingId(null);
+    }
+  };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -153,8 +197,18 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
         {/* Content Body */}
         <div className="p-5 overflow-y-auto space-y-4 text-xs select-text">
           <p className="text-slate-400">
-            Bidirectional RFC 5545 iCalendar (<code className="text-indigo-400 font-mono">.ics</code>) manager with RSVP tracking, file import/export, and AI meeting extraction from any email.
+            Bidirectional RFC 5545 iCalendar (<code className="text-indigo-400 font-mono">.ics</code>) manager with RSVP tracking, overlap alerts, AI RSVP replies, and file import/export.
           </p>
+
+          {overlaps.length > 0 && (
+            <div className="p-3 rounded-lg bg-amber-950/35 border border-amber-500/40 text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                <strong>Schedule conflict detected:</strong>{' '}
+                {overlaps.map((o) => `"${o.firstTitle}" overlaps "${o.secondTitle}" (${o.overlapMinutes} min)`).join(' · ')}
+              </span>
+            </div>
+          )}
 
           {showAddForm && (
             <div className="p-3.5 rounded-xl bg-slate-950 border border-indigo-500/40 space-y-2.5">
@@ -285,16 +339,57 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
                       </button>
                     </div>
 
-                    <button
-                      onClick={() => {
-                        triggerTextDownload(`${ev.id}.ics`, buildIcsCalendar([ev]), 'text/calendar;charset=utf-8');
-                        onNotify(`Downloaded ${ev.id}.ics`);
-                      }}
-                      className="text-[10px] font-mono text-indigo-400 hover:text-indigo-300"
-                    >
-                      Save .ics →
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => handleGenerateRsvpReply(ev)}
+                        disabled={aiLoadingId === ev.id}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/35 text-indigo-300 text-[10px] font-medium disabled:opacity-50"
+                        title="Generate a ready-to-send RSVP reply matching your selected status"
+                      >
+                        {aiLoadingId === ev.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                        <span>AI Reply</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          triggerTextDownload(`${ev.id}.ics`, buildIcsCalendar([ev]), 'text/calendar;charset=utf-8');
+                          onNotify(`Downloaded ${ev.id}.ics`);
+                        }}
+                        className="text-[10px] font-mono text-indigo-400 hover:text-indigo-300"
+                      >
+                        Save .ics →
+                      </button>
+                    </div>
                   </div>
+
+                  {aiReplies[ev.id] && (
+                    <div className="p-2.5 rounded-lg bg-indigo-950/30 border border-indigo-500/30 space-y-2 text-[11px]">
+                      <p className="text-slate-200 leading-relaxed whitespace-pre-wrap">{aiReplies[ev.id]}</p>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          onClick={() => {
+                            navigator.clipboard?.writeText(aiReplies[ev.id]);
+                            onNotify('RSVP reply copied to clipboard.');
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px]"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>Copy</span>
+                        </button>
+                        {onDraftEmail && (
+                          <button
+                            onClick={() => {
+                              onDraftEmail(aiReplies[ev.id]);
+                              onClose();
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-semibold"
+                          >
+                            <Send className="w-3 h-3" />
+                            <span>Open in Composer</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="text-[10px] text-slate-500">Source: {ev.source}</div>
                 </div>
