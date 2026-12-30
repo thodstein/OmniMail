@@ -1,15 +1,26 @@
-import React, { useState } from 'react';
-import { X, Shield, Plus, Copy, Check, Trash2, ToggleLeft, ToggleRight, Search, Download } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { X, Shield, Plus, Copy, Check, Trash2, ToggleLeft, ToggleRight, Search, Download, Upload, Sparkles, Loader2, AlertTriangle } from 'lucide-react';
 import { Account, PrivacyAlias } from '../types/mail';
 import { exportAliasesToJson } from '../logic/aliasAndExport';
 import { triggerTextDownload } from '../logic/emlExporter';
+import { parseAliasesImportJson } from '../logic/vaultAndAudit';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+
+interface AliasExposureReport {
+  privacyScore: number;
+  summary: string;
+  atRiskLabels: string[];
+  recommendations: string[];
+}
 
 interface AliasShieldModalProps {
   isOpen: boolean;
   onClose: () => void;
   accounts: Account[];
   aliases: PrivacyAlias[];
+  privacyMode?: PrivacyGateMode;
   onCreateAlias: (alias: Omit<PrivacyAlias, 'id' | 'createdAt' | 'emailsReceived'>) => void;
+  onImportAliases?: (imported: PrivacyAlias[]) => void;
   onToggleAlias: (id: string) => void;
   onDeleteAlias: (id: string) => void;
 }
@@ -19,15 +30,21 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
   onClose,
   accounts,
   aliases,
+  privacyMode = 'PiiRedactedCloud',
   onCreateAlias,
+  onImportAliases,
   onToggleAlias,
   onDeleteAlias,
 }) => {
+  const importRef = useRef<HTMLInputElement>(null);
   const [label, setLabel] = useState('');
   const [provider, setProvider] = useState<PrivacyAlias['provider']>('SimpleLogin');
   const [targetAccountId, setTargetAccountId] = useState(accounts[0]?.id || 'acc_personal');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditReport, setAuditReport] = useState<AliasExposureReport | null>(null);
 
   const activeCount = aliases.filter((a) => a.active).length;
   const visibleAliases = aliases.filter((a) => {
@@ -76,7 +93,38 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
               Alias Shield (SimpleLogin / Addy.io / +Suffix)
             </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            {onImportAliases && (
+              <>
+                <input
+                  ref={importRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const text = await file.text();
+                    const res = parseAliasesImportJson(text, targetAccountId);
+                    if (res.error) {
+                      setAuditError(res.error);
+                    } else {
+                      setAuditError(null);
+                      onImportAliases(res.aliases);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  onClick={() => importRef.current?.click()}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium"
+                  title="Import aliases from JSON backup"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Import</span>
+                </button>
+              </>
+            )}
             <button
               onClick={() => {
                 triggerTextDownload(
@@ -85,11 +133,33 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
                   'application/json;charset=utf-8'
                 );
               }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium"
               title="Export alias registry as JSON backup"
             >
               <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Export JSON</span>
+              <span className="hidden sm:inline">Export</span>
+            </button>
+            <button
+              disabled={auditLoading || aliases.length === 0}
+              onClick={async () => {
+                setAuditLoading(true);
+                setAuditError(null);
+                try {
+                  const text = aliases
+                    .map((a) => `- ${a.label} (${a.provider}) | active=${a.active} | received=${a.emailsReceived}`)
+                    .join('\n');
+                  const res = await runAiTask<AliasExposureReport>('audit_alias_exposure', { text }, privacyMode);
+                  if (res.data) setAuditReport(res.data);
+                } catch (err: unknown) {
+                  setAuditError(err instanceof Error ? err.message : 'Alias audit failed.');
+                } finally {
+                  setAuditLoading(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-xs font-semibold disabled:opacity-50"
+            >
+              {auditLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">AI Audit</span>
             </button>
             <button onClick={onClose} className="p-1 rounded text-slate-400 hover:text-slate-100">
               <X className="w-4 h-4" />
@@ -101,6 +171,34 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
           <p className="text-slate-400">
             Generate masked email aliases per service to hide your real inbox address and kill spam instantly by pausing a leaked alias.
           </p>
+
+          {auditError && (
+            <div className="p-2.5 rounded-lg bg-red-950/40 border border-red-700/50 text-red-200 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{auditError}</span>
+            </div>
+          )}
+
+          {auditReport && (
+            <div className="p-3.5 rounded-xl bg-indigo-950/30 border border-indigo-500/35 space-y-2 select-text">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-semibold text-indigo-200">{auditReport.summary}</span>
+                <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-emerald-300">
+                  Hygiene: {auditReport.privacyScore}/100
+                </span>
+              </div>
+              {auditReport.atRiskLabels.length > 0 && (
+                <div className="text-[11px] text-amber-200">
+                  <strong>Watch closely:</strong> {auditReport.atRiskLabels.join(' · ')}
+                </div>
+              )}
+              {auditReport.recommendations.length > 0 && (
+                <ul className="list-disc list-inside text-[11px] text-slate-200 space-y-0.5">
+                  {auditReport.recommendations.map((r, i) => <li key={i}>{r}</li>)}
+                </ul>
+              )}
+            </div>
+          )}
 
           <form onSubmit={handleAdd} className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
             <div className="font-semibold text-slate-200">Create Masked Alias</div>

@@ -52,7 +52,11 @@ type AiTaskType =
   | 'detect_deadline_conflicts'
   | 'draft_unsubscribe_request'
   | 'summarize_search_results'
-  | 'generate_calendar_reply';
+  | 'generate_calendar_reply'
+  | 'optimize_send_time'
+  | 'audit_attachment_safety'
+  | 'audit_alias_exposure'
+  | 'explain_diagnostics_log';
 
 const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
   summarize: {
@@ -439,6 +443,46 @@ const JSON_SCHEMAS: Partial<Record<AiTaskType, Record<string, unknown>>> = {
     },
     required: ['headline', 'keyFindings', 'urgentItems', 'citedEmailIds'],
   },
+  optimize_send_time: {
+    type: 'object',
+    properties: {
+      recommendedIso: { type: 'string', description: 'ISO 8601 UTC timestamp for optimal send window.' },
+      recommendedLabel: { type: 'string', description: 'Short human-friendly window label (e.g. Tomorrow 09:30 local).' },
+      confidence: { type: 'integer', description: '0 to 100 confidence.' },
+      reason: { type: 'string' },
+    },
+    required: ['recommendedIso', 'recommendedLabel', 'confidence', 'reason'],
+  },
+  audit_attachment_safety: {
+    type: 'object',
+    properties: {
+      verdict: { type: 'string', enum: ['safe', 'caution', 'quarantine'] },
+      riskScore: { type: 'integer', description: '0 (safe) to 100 (critical risk).' },
+      findings: { type: 'array', items: { type: 'string' } },
+      recommendedAction: { type: 'string' },
+    },
+    required: ['verdict', 'riskScore', 'findings', 'recommendedAction'],
+  },
+  audit_alias_exposure: {
+    type: 'object',
+    properties: {
+      privacyScore: { type: 'integer', description: '0 to 100 overall alias hygiene score.' },
+      summary: { type: 'string' },
+      atRiskLabels: { type: 'array', items: { type: 'string' } },
+      recommendations: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['privacyScore', 'summary', 'atRiskLabels', 'recommendations'],
+  },
+  explain_diagnostics_log: {
+    type: 'object',
+    properties: {
+      healthStatus: { type: 'string', enum: ['healthy', 'warning', 'critical'] },
+      summary: { type: 'string' },
+      keyEvents: { type: 'array', items: { type: 'string' } },
+      hardeningTips: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['healthStatus', 'summary', 'keyEvents', 'hardeningTips'],
+  },
 };
 
 function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { system: string; input: string } {
@@ -640,6 +684,26 @@ function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { syst
         system: `You are OmniMail Calendar RSVP Reply Writer AI. Draft a concise, polite RSVP reply (2-3 sentences, plain text, no subject prefix, no markdown fences) in a "${tone}" tone matching the event title language.`,
         input: `Event: ${subject}\nDetails:\n${emailText}\n\nRSVP Intent: ${userInstruction || 'Accept and confirm attendance'}`,
       };
+    case 'optimize_send_time':
+      return {
+        system: 'You are OmniMail Send-Time Optimizer AI. Recommend the best upcoming business-hours send window (future ISO 8601 UTC timestamp relative to the provided current time) for higher open/reply rates. Provide a concise label and clear reasoning.',
+        input: `Subject: ${subject}\nRecipients: ${sender}\nContext:\n${emailText}\nCurrent Time: ${userInstruction || new Date().toISOString()}`,
+      };
+    case 'audit_attachment_safety':
+      return {
+        system: 'You are OmniMail Attachment Malware & Spoofing Auditor AI. Evaluate filename extensions (including double extensions), MIME type alignment, TNEF origin, and sender authentication (DKIM/SPF/DMARC/spoof) to return verdict (safe/caution/quarantine), riskScore 0-100, concise findings, and a concrete safe action.',
+        input: `Attachment & Sender Context:\n${emailText}`,
+      };
+    case 'audit_alias_exposure':
+      return {
+        system: 'You are OmniMail Alias Shield Privacy Auditor AI. Inspect the user masked email aliases (service label, provider, active state, emails received) to score privacy hygiene (0-100), spot high-volume or exposed services, and propose concrete rotation/pausing recommendations.',
+        input: `Alias Registry:\n${emailText}`,
+      };
+    case 'explain_diagnostics_log':
+      return {
+        system: 'You are OmniMail Sovereign Watchdog & Security Diagnostics AI. Read the sanitized local diagnostics log and provide a clear healthStatus (healthy/warning/critical), plain-language summary, key events, and practical hardening tips.',
+        input: `Sanitized Diagnostics Log:\n${emailText}`,
+      };
     default:
       return {
         system: 'You are OmniMail AI Assistant.',
@@ -703,7 +767,7 @@ async function startServer() {
     res.json({
       configured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
       model: MODEL,
-      featuresCount: 38,
+      featuresCount: 42,
       appVersion: APP_VERSION,
     });
   });

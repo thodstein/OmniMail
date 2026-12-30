@@ -672,3 +672,53 @@ test('scheduleAndDigest: computes Inbox Zero health score and status bands', () 
   assert.equal(focused.status, 'focused');
 });
 
+import {
+  classifyFollowUpUrgency,
+  computeAttachmentStats,
+  exportAttachmentsRegistryCsv,
+  parseAliasesImportJson,
+} from './vaultAndAudit.ts';
+
+test('vaultAndAudit: classifies overdue, due-soon, and upcoming follow-ups', () => {
+  const now = Date.parse('2026-12-29T12:00:00Z');
+  assert.equal(classifyFollowUpUrgency('2026-12-26T12:00:00Z', now).urgency, 'overdue');
+  assert.equal(classifyFollowUpUrgency('2026-12-29T18:00:00Z', now).urgency, 'due_soon');
+  assert.equal(classifyFollowUpUrgency('2027-01-05T12:00:00Z', now).urgency, 'upcoming');
+});
+
+test('vaultAndAudit: computes attachment stats including risky and TNEF counts', () => {
+  const stats = computeAttachmentStats([
+    { name: 'invoice.pdf', size: 512 * 1024, type: 'application/pdf', fromEmail: 'a@b.com', subject: 'Inv' },
+    { name: 'patch.exe', size: 512 * 1024, type: 'application/octet-stream', isTnefExtracted: true, fromEmail: 'c@d.com', subject: 'Run' },
+  ]);
+  assert.equal(stats.totalCount, 2);
+  assert.equal(stats.totalMb, 1);
+  assert.equal(stats.riskyCount, 1);
+  assert.equal(stats.tnefCount, 1);
+});
+
+test('vaultAndAudit: exports CSV safely neutralizing formula injection', () => {
+  const csv = exportAttachmentsRegistryCsv([
+    { name: '=cmd|calc.pdf', size: 100, type: 'application/pdf', fromEmail: 'x@y.com', subject: 'Hi, "team"' },
+  ]);
+  assert.equal(csv.includes("'=cmd|calc.pdf"), true);
+  assert.equal(csv.includes('"Hi, ""team"""'), true);
+});
+
+test('vaultAndAudit: strictly validates alias JSON backup imports', () => {
+  const bad = parseAliasesImportJson('not json', 'acc_1');
+  assert.equal(Boolean(bad.error), true);
+  const ok = parseAliasesImportJson(
+    JSON.stringify([
+      { label: 'Cloud', address: 'cloud.99@slmail.me', provider: 'SimpleLogin', active: false, emailsReceived: 12 },
+      { label: 'Invalid', address: 'not-an-email' },
+    ]),
+    'acc_1'
+  );
+  assert.equal(ok.aliases.length, 1);
+  assert.equal(ok.aliases[0].address, 'cloud.99@slmail.me');
+  assert.equal(ok.aliases[0].active, false);
+  assert.equal(ok.aliases[0].emailsReceived, 12);
+});
+
+

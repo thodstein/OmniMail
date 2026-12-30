@@ -1,20 +1,44 @@
 import React, { useState } from 'react';
-import { X, ShieldAlert, RotateCcw, Database, CheckCircle2, FileText, Cpu, Download } from 'lucide-react';
+import { X, RotateCcw, Database, CheckCircle2, Cpu, Download, Sparkles, Loader2, AlertTriangle } from 'lucide-react';
+import { triggerTextDownload } from '../logic/emlExporter';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+
+interface DiagnosticsHealthReport {
+  healthStatus: 'healthy' | 'warning' | 'critical';
+  summary: string;
+  keyEvents: string[];
+  hardeningTips: string[];
+}
+
+const DIAGNOSTICS_LOG_LINES = [
+  '[2026-12-29 06:12:01] [INFO] [Core] OmniCore IPC pipe connected (SDDL user SID verified)',
+  '[2026-12-29 06:12:02] [INFO] [Crypto] Master DEK derived via HKDF-SHA256 (namespace: omnicore-mod-omnimail)',
+  '[2026-12-29 06:12:03] [INFO] [Storage] SQLCipher FTS5 database opened with 4096-byte page encryption',
+  '[2026-12-29 06:12:04] [INFO] [Network] SOCKS5 proxy connected for cloud AI route via 127.0.0.1:10808',
+  '[2026-12-29 06:12:05] [INFO] [MIME] Decoded winmail.dat container into 2 attachments (DOCX, VSDX)',
+  '[2026-12-29 06:12:06] [SECURITY] [AntiTracking] Neutralized 2 tracking pixels and stripped 3 UTM trackers',
+  '[2026-12-29 06:12:07] [WATCHDOG] Timer checkpoint reached: 30s elapsed with 0 crashes. Health status: NOMINAL',
+];
 
 interface WatchdogDiagnosticsModalProps {
   isOpen: boolean;
   onClose: () => void;
+  privacyMode?: PrivacyGateMode;
   onOpenUpdates?: () => void;
 }
 
 export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> = ({
   isOpen,
   onClose,
+  privacyMode = 'PiiRedactedCloud',
   onOpenUpdates,
 }) => {
   const [backupCreated, setBackupCreated] = useState(false);
   const [isBackingUp, setIsBackingUp] = useState(false);
   const [rollbackDone, setRollbackDone] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [healthReport, setHealthReport] = useState<DiagnosticsHealthReport | null>(null);
 
   if (!isOpen) return null;
 
@@ -133,16 +157,76 @@ export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> =
           )}
 
           {/* Sanitized Diagnostics Log */}
-          <div className="space-y-1.5">
-            <h4 className="font-semibold text-slate-200">Sanitized System Event Log (Zero Telemetry)</h4>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h4 className="font-semibold text-slate-200">Sanitized System Event Log (Zero Telemetry)</h4>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() =>
+                    triggerTextDownload(
+                      'omnimail_diagnostics_log.txt',
+                      DIAGNOSTICS_LOG_LINES.join('\n'),
+                      'text/plain;charset=utf-8'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px]"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Download</span>
+                </button>
+                <button
+                  disabled={aiLoading}
+                  onClick={async () => {
+                    setAiLoading(true);
+                    setAiError(null);
+                    try {
+                      const res = await runAiTask<DiagnosticsHealthReport>(
+                        'explain_diagnostics_log',
+                        { text: DIAGNOSTICS_LOG_LINES.join('\n') },
+                        privacyMode
+                      );
+                      if (res.data) setHealthReport(res.data);
+                    } catch (err: unknown) {
+                      setAiError(err instanceof Error ? err.message : 'Diagnostics audit failed.');
+                    } finally {
+                      setAiLoading(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 text-[11px] font-semibold disabled:opacity-50"
+                >
+                  {aiLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                  <span>AI Health Check</span>
+                </button>
+              </div>
+            </div>
+
+            {aiError && (
+              <div className="p-2 rounded bg-red-950/40 border border-red-700/50 text-red-200 text-[11px] flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                <span>{aiError}</span>
+              </div>
+            )}
+
+            {healthReport && (
+              <div className="p-3 rounded-lg bg-indigo-950/30 border border-indigo-500/35 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-indigo-200">{healthReport.summary}</span>
+                  <span className="uppercase font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950 border border-slate-700 text-emerald-300">
+                    {healthReport.healthStatus}
+                  </span>
+                </div>
+                {healthReport.hardeningTips.length > 0 && (
+                  <ul className="list-disc list-inside text-slate-200 space-y-0.5">
+                    {healthReport.hardeningTips.map((tip, i) => <li key={i}>{tip}</li>)}
+                  </ul>
+                )}
+              </div>
+            )}
+
             <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[10px] text-slate-400 space-y-1 max-h-36 overflow-y-auto">
-              <div>[2026-12-29 06:12:01] [INFO] [Core] OmniCore IPC pipe connected (SDDL user SID verified)</div>
-              <div>[2026-12-29 06:12:02] [INFO] [Crypto] Master DEK derived via HKDF-SHA256 (namespace: omnicore-mod-omnimail)</div>
-              <div>[2026-12-29 06:12:03] [INFO] [Storage] SQLCipher FTS5 database opened with 4096-byte page encryption</div>
-              <div>[2026-12-29 06:12:04] [INFO] [Network] SOCKS5 proxy connected for cloud AI route via 127.0.0.1:10808</div>
-              <div>[2026-12-29 06:12:05] [INFO] [MIME] Decoded winmail.dat container into 2 attachments (DOCX, VSDX)</div>
-              <div>[2026-12-29 06:12:06] [SECURITY] [AntiTracking] Neutralized 2 tracking pixels and stripped 3 UTM trackers</div>
-              <div>[2026-12-29 06:12:07] [WATCHDOG] Timer checkpoint reached: 30s elapsed with 0 crashes. Health status: NOMINAL</div>
+              {DIAGNOSTICS_LOG_LINES.map((line, idx) => (
+                <div key={idx}>{line}</div>
+              ))}
             </div>
           </div>
         </div>

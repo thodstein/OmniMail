@@ -1340,6 +1340,24 @@ export default function App() {
                 setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'sent' } : s)));
               }
             }}
+            onRescheduleEmail={(id, nextIso) => {
+              setScheduledEmails((prev) =>
+                prev.map((s) => (s.id === id ? { ...s, sendAt: nextIso } : s))
+              );
+              showStatusToast(`Rescheduled email to ${new Date(nextIso).toLocaleString()}.`);
+            }}
+            onAddFollowUpManual={(item) => {
+              setFollowUps((prev) => [
+                { ...item, id: `fu_${Date.now()}`, resolved: false },
+                ...prev,
+              ]);
+              showStatusToast(`Added follow-up reminder for "${item.subject}".`);
+            }}
+            onDraftEmail={(body) => {
+              setComposeInitialReply(null);
+              setComposeBodyPrefill(body);
+              setIsComposeOpen(true);
+            }}
             onOpenEmail={(emailId) => {
               setActiveView('folder');
               setSelectedEmailId(emailId);
@@ -1368,6 +1386,7 @@ export default function App() {
         {activeView === 'attachments' && (
           <AttachmentGalleryView
             emails={emails}
+            privacyMode={privacyMode}
             onOpenEmail={(msg) => {
               setActiveView('folder');
               setSelectedEmailId(msg.id);
@@ -1579,12 +1598,21 @@ export default function App() {
         onClose={() => setIsAliasesOpen(false)}
         accounts={accounts}
         aliases={aliases}
+        privacyMode={privacyMode}
         onCreateAlias={(a) => {
           setAliases((prev) => [
             { ...a, id: `alias_${Date.now()}`, emailsReceived: 0, createdAt: new Date().toISOString() },
             ...prev,
           ]);
           showStatusToast(`Generated masked alias: ${a.address}`);
+        }}
+        onImportAliases={(imported) => {
+          setAliases((prev) => {
+            const seen = new Set(prev.map((x) => x.address.toLowerCase()));
+            const fresh = imported.filter((x) => !seen.has(x.address.toLowerCase()));
+            showStatusToast(`Imported ${fresh.length} new alias(es) (${imported.length - fresh.length} duplicates skipped).`);
+            return [...fresh, ...prev];
+          });
         }}
         onToggleAlias={(id) =>
           setAliases((prev) => prev.map((a) => (a.id === id ? { ...a, active: !a.active } : a)))
@@ -1629,6 +1657,7 @@ export default function App() {
       <WatchdogDiagnosticsModal
         isOpen={isWatchdogOpen}
         onClose={() => setIsWatchdogOpen(false)}
+        privacyMode={privacyMode}
         onOpenUpdates={() => setIsUpdatesOpen(true)}
       />
       <ReleaseUpdaterModal
