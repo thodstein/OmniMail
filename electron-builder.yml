@@ -4,12 +4,17 @@ directories:
   output: release-out
 files:
   - dist/**/*
+  - dist-server/**/*
   - electron/main.cjs
   - electron/preload.cjs
+  - electron/icon.png
+  - electron/icon.ico
+  - electron/tray.png
   - package.json
 extraMetadata:
   main: electron/main.cjs
 win:
+  icon: electron/icon.ico
   target:
     - target: nsis
       arch:
@@ -22,6 +27,10 @@ nsis:
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
+  installerIcon: electron/icon.ico
+  uninstallerIcon: electron/icon.ico
 publish:
   provider: github
+  owner: thodstein
+  repo: OmniMail
   releaseType: release

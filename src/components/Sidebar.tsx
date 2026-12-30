@@ -494,7 +494,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button onClick={() => { onOpenP2pSync(); onCloseMobile(); }} className={navBtnClass(false)}>
               <div className="flex items-center gap-2.5">
                 <Network className="w-4 h-4 text-emerald-400" />
-                <span>P2P Sync Hub (iroh)</span>
+                <span>P2P Sync Hub (WebRTC)</span>
               </div>
             </button>
 

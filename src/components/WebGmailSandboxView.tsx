@@ -1,54 +1,103 @@
-import React, { useState } from 'react';
-import { 
-  Globe, 
-  ShieldCheck, 
-  Sparkles, 
-  RotateCw, 
-  Lock, 
-  ExternalLink, 
-  Terminal, 
-  CheckCircle2, 
-  Send, 
-  Sliders, 
-  AlertCircle 
+import React, { useMemo, useState } from 'react';
+import {
+  Globe,
+  ShieldCheck,
+  Sparkles,
+  RotateCw,
+  Lock,
+  Send,
+  LogIn,
+  Trash2,
+  CheckCircle2,
+  AlertTriangle,
+  MailOpen,
 } from 'lucide-react';
+import type { EmailMessage } from '../types/mail';
+import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+import { redactPii } from '../logic/piiRedactor';
 
 interface WebGmailSandboxViewProps {
+  emails?: EmailMessage[];
+  gmailConnected?: boolean;
+  gmailEmail?: string | null;
+  privacyMode?: PrivacyGateMode;
+  onConnectGmail?: () => void;
+  onSyncGmail?: () => void;
+  onZeroizeGmailSession?: () => void;
+  onOpenEmail?: (email: EmailMessage) => void;
   onInsertDraftToCompose?: (content: string) => void;
 }
 
 export const WebGmailSandboxView: React.FC<WebGmailSandboxViewProps> = ({
-  onInsertDraftToCompose
+  emails = [],
+  gmailConnected = false,
+  gmailEmail = null,
+  privacyMode = 'StrictLocal',
+  onConnectGmail,
+  onSyncGmail,
+  onZeroizeGmailSession,
+  onOpenEmail,
+  onInsertDraftToCompose,
 }) => {
-  const [userAgentMode, setUserAgentMode] = useState<'edge_webview2' | 'cct_pwa' | 'custom'>('edge_webview2');
-  const [sandboxIsolated, setSandboxIsolated] = useState(true);
+  const [activeTab, setActiveTab] = useState<'live' | 'copilot' | 'isolation'>('live');
   const [cookiesZeroized, setCookiesZeroized] = useState(false);
-  const [activeTab, setActiveTab] = useState<'web' | 'gemini_copilot' | 'security_audit'>('web');
-  
-  // Gemini AI Draft Assistant state
   const [promptInput, setPromptInput] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [generatedDraft, setGeneratedDraft] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
 
-  const userAgentStrings = {
-    edge_webview2: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0 OmniMail/2.4.0',
-    cct_pwa: 'Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.200 Mobile Safari/537.36 OmniMail-PWA/2.4.0',
-    custom: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-  };
+  const visibleEmails = useMemo(() => {
+    const liveGmail = emails.filter((e) => e.accountId === 'acc_live_gmail');
+    return liveGmail.length > 0 ? liveGmail.slice(0, 20) : emails.slice(0, 15);
+  }, [emails]);
 
-  const handleGenerateGeminiReply = () => {
-    if (!promptInput.trim()) return;
+  const selectedEmail =
+    visibleEmails.find((e) => e.id === selectedMsgId) || visibleEmails[0] || null;
+
+  const handleGenerateReply = async (customPrompt?: string) => {
+    const prompt = (customPrompt ?? promptInput).trim();
+    if (!prompt) return;
     setIsGenerating(true);
-    setTimeout(() => {
-      setIsGenerating(false);
-      setGeneratedDraft(
-        `Здравствуйте! Благодарю за предоставленную информацию.\n\nКасательно согласования архитектуры OmniMail и контура EWS: все требования по нулевой облачной телеметрии и локальной обработке метаданных выполнены в полном объеме. Подсистема StrictLocal гарантирует сохранность корпоративной тайны.\n\nГотов подключиться к обсуждению в четверг в 11:00.\n\nС уважением,\nАлександр`
+    setAiError(null);
+    setGeneratedDraft(null);
+    try {
+      const contextText = selectedEmail
+        ? `Subject: ${selectedEmail.subject}\nFrom: ${selectedEmail.from.name} <${selectedEmail.from.email}>\nBody: ${selectedEmail.bodyPlain.slice(0, 2500)}`
+        : visibleEmails
+            .slice(0, 5)
+            .map((e) => `- ${e.subject} (${e.from.email}): ${e.previewSnippet}`)
+            .join('\n');
+
+      const { redactedText } = redactPii(contextText);
+      const res = await runAiTask<{ text?: string } | string>(
+        'compose_draft',
+        {
+          prompt,
+          context: redactedText,
+          tone: 'professional',
+        },
+        privacyMode
       );
-    }, 900);
+      const text =
+        typeof res.data === 'string'
+          ? res.data
+          : res.data && typeof res.data === 'object' && 'text' in res.data && res.data.text
+          ? String(res.data.text)
+          : res.text || '';
+      if (!text.trim()) throw new Error('AI returned an empty draft.');
+      setGeneratedDraft(text.trim());
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : 'AI draft generation failed.');
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
-  const handleClearSandboxCookies = () => {
+  const handleZeroize = () => {
+    onZeroizeGmailSession?.();
     setCookiesZeroized(true);
+    setGeneratedDraft(null);
     setTimeout(() => setCookiesZeroized(false), 2500);
   };
 
@@ -56,153 +105,179 @@ export const WebGmailSandboxView: React.FC<WebGmailSandboxViewProps> = ({
     <div className="flex-1 flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
       {/* Top Controls Bar */}
       <div className="h-14 border-b border-slate-800 bg-slate-900/60 px-4 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-red-600/20 border border-red-500/30 flex items-center justify-center text-red-400">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-red-600/20 border border-red-500/30 flex items-center justify-center text-red-400 shrink-0">
             <Globe className="w-4 h-4" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-bold text-slate-100">Native Web-Gmail Sandbox Container</h2>
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/50">
-                403 DISALLOWED_USERAGENT BYPASS ACTIVE
+              <h2 className="text-sm font-bold text-slate-100 truncate">Gmail OAuth RAM-Isolated Workspace</h2>
+              <span
+                className={`text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
+                  gmailConnected
+                    ? 'bg-emerald-950 text-emerald-300 border-emerald-700/50'
+                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                }`}
+              >
+                {gmailConnected ? 'CONNECTED (RAM TOKEN)' : 'NOT CONNECTED'}
               </span>
             </div>
-            <p className="text-[11px] text-slate-400 font-mono">
-              Windows WebView2 UserDataFolder / Android Chrome Custom Tabs Isolation
+            <p className="text-[11px] text-slate-400 font-mono truncate">
+              {gmailConnected && gmailEmail
+                ? `Active account: ${gmailEmail} · Zero localStorage token persistence`
+                : 'Connect Google Workspace OAuth to inspect live Gmail messages with AI Copilot'}
             </p>
           </div>
         </div>
 
-        {/* View Switcher */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
-            onClick={() => setActiveTab('web')}
+            onClick={() => setActiveTab('live')}
             className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-              activeTab === 'web'
-                ? 'bg-indigo-600 text-white'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+              activeTab === 'live' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'
             }`}
           >
-            Live Web View
+            Live Inbox
           </button>
           <button
-            onClick={() => setActiveTab('gemini_copilot')}
+            onClick={() => setActiveTab('copilot')}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-              activeTab === 'gemini_copilot'
-                ? 'bg-indigo-600 text-white'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+              activeTab === 'copilot' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'
             }`}
           >
             <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-            <span>Gemini Copilot</span>
+            <span>AI Copilot</span>
           </button>
           <button
-            onClick={() => setActiveTab('security_audit')}
+            onClick={() => setActiveTab('isolation')}
             className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-              activeTab === 'security_audit'
-                ? 'bg-indigo-600 text-white'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+              activeTab === 'isolation' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'
             }`}
           >
-            Sandbox Audit
+            Isolation
           </button>
         </div>
       </div>
 
       {/* Main Workspace */}
       <div className="flex-1 flex overflow-hidden">
-        {activeTab === 'web' && (
-          <div className="flex-1 flex flex-col p-6 overflow-y-auto">
-            {/* Browser Address & Security Frame */}
-            <div className="max-w-5xl w-full mx-auto bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col h-full min-h-[560px]">
-              {/* Chrome/Edge Bar */}
-              <div className="h-10 bg-slate-950 border-b border-slate-800 px-4 flex items-center justify-between text-xs font-mono text-slate-400">
-                <div className="flex items-center gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <span className="w-2.5 h-2.5 rounded-full bg-red-500/80" />
-                    <span className="w-2.5 h-2.5 rounded-full bg-amber-500/80" />
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/80" />
-                  </div>
-                  <div className="h-3.5 w-[1px] bg-slate-800 mx-2" />
-                  <Lock className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-slate-300">https://mail.google.com/mail/u/0/#inbox</span>
+        {activeTab === 'live' && (
+          <div className="flex-1 flex flex-col p-4 sm:p-6 overflow-y-auto">
+            <div className="max-w-5xl w-full mx-auto bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl flex flex-col">
+              {/* Session Header */}
+              <div className="h-11 bg-slate-950 border-b border-slate-800 px-4 flex items-center justify-between text-xs font-mono text-slate-400 gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="text-slate-300 truncate">
+                    https://gmail.googleapis.com/gmail/v1/users/me/messages
+                  </span>
                 </div>
-
-                <div className="flex items-center gap-3">
-                  <span className="text-[10px] text-slate-500">UserDataFolder: /vault/sandboxes/gmail_0</span>
-                  <button 
-                    onClick={handleClearSandboxCookies}
-                    className="text-[11px] text-indigo-400 hover:text-indigo-300 font-medium"
-                  >
-                    {cookiesZeroized ? '✓ Zeroized!' : 'Zeroize Session'}
-                  </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {gmailConnected ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={onSyncGmail}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px]"
+                      >
+                        <RotateCw className="w-3 h-3" />
+                        <span>Sync</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleZeroize}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-950/60 hover:bg-red-900/60 border border-red-800/50 text-red-200 text-[11px]"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>{cookiesZeroized ? 'Zeroized!' : 'Zeroize RAM Token'}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onConnectGmail}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold"
+                    >
+                      <LogIn className="w-3 h-3" />
+                      <span>Connect Gmail OAuth</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {/* Sandboxed Simulation Screen */}
-              <div className="flex-1 p-6 flex flex-col bg-slate-950/70 justify-between">
-                <div>
-                  <div className="flex items-center justify-between pb-4 border-b border-slate-800">
-                    <div className="flex items-center gap-3">
-                      <div className="w-9 h-9 rounded-full bg-red-600 flex items-center justify-center font-bold text-white shadow">
-                        M
-                      </div>
-                      <div>
-                        <div className="text-sm font-semibold text-slate-100">
-                          Google Workspace Native Session (alex.dev@gmail.com)
-                        </div>
-                        <div className="text-xs text-slate-400">
-                          Isolated Edge WebView2 Environment · Zero Cross-Domain Leaks
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <span className="px-2.5 py-1 rounded-md text-[11px] font-mono bg-emerald-950 text-emerald-300 border border-emerald-700/50">
-                        OAUTH PRODUCTION (LONG-LIVED REFRESH)
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Sandboxed Web Gmail Inbox Mock */}
-                  <div className="mt-4 space-y-2">
-                    <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 flex items-center justify-between hover:border-slate-700 transition-colors">
-                      <div className="flex items-center gap-3">
-                        <span className="w-2 h-2 rounded-full bg-indigo-500" />
-                        <span className="font-semibold text-xs text-slate-200">GitHub Security</span>
-                        <span className="text-xs text-slate-300">Код подтверждения для входа в GitHub (849201)</span>
-                      </div>
-                      <span className="text-xs font-mono text-slate-500">05:45 AM</span>
-                    </div>
-
-                    <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 flex items-center justify-between hover:border-slate-700 transition-colors">
-                      <div className="flex items-center gap-3">
-                        <span className="w-2 h-2 rounded-full bg-slate-600" />
-                        <span className="font-semibold text-xs text-slate-200">Turkish Airlines</span>
-                        <span className="text-xs text-slate-400">Электронный билет: Москва — Стамбул [Рейс TK418]</span>
-                      </div>
-                      <span className="text-xs font-mono text-slate-500">Dec 27</span>
-                    </div>
-
-                    <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 flex items-center justify-between hover:border-slate-700 transition-colors">
-                      <div className="flex items-center gap-3">
-                        <span className="w-2 h-2 rounded-full bg-slate-600" />
-                        <span className="font-semibold text-xs text-slate-200">The Sovereign Developer</span>
-                        <span className="text-xs text-slate-400">Weekly Tech Digest: Rust 2026, Post-Quantum Cryptography & AI</span>
-                      </div>
-                      <span className="text-xs font-mono text-slate-500">Dec 26</span>
-                    </div>
-                  </div>
+              {/* Real Message List */}
+              <div className="p-4 space-y-2 bg-slate-950/60">
+                <div className="text-[11px] text-slate-400 pb-1 flex items-center justify-between">
+                  <span>
+                    {gmailConnected
+                      ? `Showing ${visibleEmails.length} live Gmail message(s)`
+                      : `Showing ${visibleEmails.length} active local mailbox message(s) — connect Gmail OAuth for live sync`}
+                  </span>
+                  <span className="font-mono text-indigo-300">Privacy Gate: {privacyMode}</span>
                 </div>
 
-                {/* Gemini Copilot Prompt Bar */}
-                <div className="mt-6 p-4 rounded-xl bg-slate-900 border border-indigo-500/40 space-y-3">
+                {visibleEmails.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-400 border border-dashed border-slate-800 rounded-xl">
+                    No messages loaded yet. Connect Gmail OAuth or sync an IMAP/JMAP account.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                    {visibleEmails.map((msg) => {
+                      const isSel = selectedEmail?.id === msg.id;
+                      return (
+                        <button
+                          key={msg.id}
+                          type="button"
+                          onClick={() => setSelectedMsgId(msg.id)}
+                          className={`w-full text-left p-3 rounded-xl border flex items-center justify-between gap-3 transition-colors ${
+                            isSel
+                              ? 'bg-indigo-950/40 border-indigo-500/60'
+                              : 'bg-slate-900/80 border-slate-800 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${
+                                msg.isRead ? 'bg-slate-600' : 'bg-indigo-400'
+                              }`}
+                            />
+                            <span className="font-semibold text-xs text-slate-200 shrink-0 max-w-[160px] truncate">
+                              {msg.from.name || msg.from.email}
+                            </span>
+                            <span className="text-xs text-slate-300 truncate">{msg.subject}</span>
+                          </div>
+                          <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                            {new Date(msg.date).toLocaleDateString()}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {selectedEmail && onOpenEmail && (
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() => onOpenEmail(selectedEmail)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 border border-slate-700"
+                    >
+                      <MailOpen className="w-3.5 h-3.5" />
+                      <span>Open Full Reader</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Real AI Copilot Draft Bar */}
+                <div className="mt-4 p-4 rounded-xl bg-slate-900 border border-indigo-500/40 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-indigo-300 flex items-center gap-2">
                       <Sparkles className="w-4 h-4 text-amber-400" />
-                      <span>Gemini Workspace Assistant in Sandbox</span>
+                      <span>Live AI Copilot ({privacyMode})</span>
                     </span>
-                    <span className="text-[10px] font-mono text-slate-400">Local Privacy Gate Enforced</span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      PII Redactor active before model call
+                    </span>
                   </div>
 
                   <div className="flex gap-2">
@@ -210,22 +285,49 @@ export const WebGmailSandboxView: React.FC<WebGmailSandboxViewProps> = ({
                       type="text"
                       value={promptInput}
                       onChange={(e) => setPromptInput(e.target.value)}
-                      placeholder="Ask Gemini to draft reply, summarize, or extract action items..."
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleGenerateReply();
+                      }}
+                      placeholder={
+                        selectedEmail
+                          ? `Draft reply for "${selectedEmail.subject.slice(0, 38)}..."`
+                          : 'Ask AI to draft a reply or summarize inbox...'
+                      }
                       className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 outline-none focus:border-indigo-500"
                     />
                     <button
-                      onClick={handleGenerateGeminiReply}
+                      type="button"
+                      onClick={() => void handleGenerateReply()}
                       disabled={isGenerating || !promptInput.trim()}
-                      className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium text-xs flex items-center gap-1.5 transition-colors"
+                      className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium text-xs flex items-center gap-1.5 transition-colors shrink-0"
                     >
                       {isGenerating ? <RotateCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
                       <span>Generate</span>
                     </button>
                   </div>
 
+                  {aiError && (
+                    <div className="p-2.5 rounded-lg bg-red-950/40 border border-red-800/50 text-xs text-red-200 flex items-center gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{aiError}</span>
+                    </div>
+                  )}
+
                   {generatedDraft && (
-                    <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 whitespace-pre-wrap font-sans">
-                      {generatedDraft}
+                    <div className="space-y-2">
+                      <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200 whitespace-pre-wrap font-sans">
+                        {generatedDraft}
+                      </div>
+                      {onInsertDraftToCompose && (
+                        <button
+                          type="button"
+                          onClick={() => onInsertDraftToCompose(generatedDraft)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Insert into Compose</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -234,98 +336,62 @@ export const WebGmailSandboxView: React.FC<WebGmailSandboxViewProps> = ({
           </div>
         )}
 
-        {activeTab === 'gemini_copilot' && (
+        {activeTab === 'copilot' && (
           <div className="flex-1 p-6 overflow-y-auto">
             <div className="max-w-2xl mx-auto space-y-4">
               <h3 className="text-lg font-bold text-slate-100 flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-amber-400" />
-                <span>Gemini Web-Gmail AI Copilot</span>
+                <span>Real Gmail AI Copilot Quick Actions</span>
               </h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Execute AI-assisted drafting, summarizing, and context synthesis directly on sandboxed web threads with client-side PII sanitization.
+                Runs the active hybrid AI router (Gemini + OpenAI/Ollama fallback + StrictLocal offline) against your real selected message after client-side PII redaction.
               </p>
 
-              <div className="grid grid-cols-2 gap-3 pt-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
                 <button
+                  type="button"
                   onClick={() => {
-                    setPromptInput('Сформируй вежливый ответ Михаилу по согласованию архитектуры EWS.');
-                    handleGenerateGeminiReply();
+                    const p = 'Сформируй вежливый, деловой и конкретный ответ на выбранное письмо.';
+                    setPromptInput(p);
+                    setActiveTab('live');
+                    void handleGenerateReply(p);
                   }}
-                  className="p-3 rounded-xl bg-slate-900 border border-slate-800 hover:border-indigo-500/50 text-left transition-all group"
+                  className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-indigo-500/50 text-left transition-all"
                 >
-                  <div className="text-xs font-semibold text-slate-200 group-hover:text-indigo-300">
-                    Draft Reply to CTO
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-1">
-                    Formal tone with StrictLocal privacy guarantee.
-                  </div>
+                  <div className="text-xs font-semibold text-slate-200">Formal Reply Draft</div>
+                  <div className="text-[11px] text-slate-400 mt-1">Structured business reply in Russian.</div>
                 </button>
-
                 <button
+                  type="button"
                   onClick={() => {
-                    setPromptInput('Сделай краткое резюме последних 3 писем о безопасности.');
-                    handleGenerateGeminiReply();
+                    const p = 'Сделай краткий executive summary выбранных писем: факты, риски и следующие шаги.';
+                    setPromptInput(p);
+                    setActiveTab('live');
+                    void handleGenerateReply(p);
                   }}
-                  className="p-3 rounded-xl bg-slate-900 border border-slate-800 hover:border-indigo-500/50 text-left transition-all group"
+                  className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-indigo-500/50 text-left transition-all"
                 >
-                  <div className="text-xs font-semibold text-slate-200 group-hover:text-indigo-300">
-                    Security Thread Brief
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-1">
-                    Extract action items, 2FA codes, and deadlines.
-                  </div>
+                  <div className="text-xs font-semibold text-slate-200">Executive Thread Brief</div>
+                  <div className="text-[11px] text-slate-400 mt-1">Extract decisions, action items, and deadlines.</div>
                 </button>
               </div>
             </div>
           </div>
         )}
 
-        {activeTab === 'security_audit' && (
+        {activeTab === 'isolation' && (
           <div className="flex-1 p-6 overflow-y-auto">
             <div className="max-w-2xl mx-auto space-y-4">
               <h3 className="text-lg font-bold text-slate-100 flex items-center gap-2">
                 <ShieldCheck className="w-5 h-5 text-emerald-400" />
-                <span>Sandbox Security & Anti-403 Configuration</span>
+                <span>RAM-Only OAuth &amp; Sandbox Guarantees</span>
               </h3>
-              
-              <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-3">
-                <div className="text-xs font-semibold text-slate-200">
-                  User-Agent Header Profiles (Bypasses Google 403 disallowed_useragent)
-                </div>
-                <div className="space-y-2">
-                  {(['edge_webview2', 'cct_pwa', 'custom'] as const).map((mode) => (
-                    <label
-                      key={mode}
-                      onClick={() => setUserAgentMode(mode)}
-                      className={`flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-colors ${
-                        userAgentMode === mode
-                          ? 'bg-indigo-950/40 border-indigo-600/60 text-slate-100'
-                          : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-300'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        checked={userAgentMode === mode}
-                        onChange={() => setUserAgentMode(mode)}
-                        className="mt-1"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium font-mono uppercase">{mode}</div>
-                        <div className="text-[11px] font-mono text-slate-500 break-all mt-0.5">
-                          {userAgentStrings[mode]}
-                        </div>
-                      </div>
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-2 text-xs">
-                <div className="font-semibold text-slate-200">Isolation Invariants</div>
-                <ul className="space-y-1.5 text-slate-400 font-sans list-disc pl-4">
-                  <li>No cookies or session state shared with default system browser profiles.</li>
-                  <li>Local storage and IndexedDB contained inside encrypted SQLCipher directory.</li>
-                  <li>Zeroize call executes complete wipe of temporary cache in &lt; 50 ms.</li>
+              <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-2 text-xs text-slate-300">
+                <ul className="space-y-1.5 list-disc pl-4 text-slate-400">
+                  <li>Google OAuth access tokens are stored strictly in volatile JavaScript memory — never written to localStorage, sessionStorage, or backend logs.</li>
+                  <li>All message HTML passes through DOMPurify sanitization before rendering.</li>
+                  <li>PII redaction strips emails, phones, cards, and keys before optional cloud AI requests.</li>
+                  <li>Clicking Zeroize RAM Token immediately revokes the in-memory session handle.</li>
                 </ul>
               </div>
             </div>

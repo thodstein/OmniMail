@@ -61,6 +61,11 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
   const [newType, setNewType] = useState<CalendarEventType>('meeting');
   const [aiReplies, setAiReplies] = useState<Record<string, string>>({});
   const [aiLoadingId, setAiLoadingId] = useState<string | null>(null);
+  const [showCalDav, setShowCalDav] = useState(false);
+  const [calDavUrl, setCalDavUrl] = useState('');
+  const [calDavUser, setCalDavUser] = useState('');
+  const [calDavPass, setCalDavPass] = useState('');
+  const [calDavBusy, setCalDavBusy] = useState(false);
 
   if (!isOpen) return null;
 
@@ -188,6 +193,14 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
               <Download className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Export</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setShowCalDav((v) => !v)}
+              className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-700/50 text-emerald-200 text-xs font-medium"
+              title="Sync remote CalDAV calendar"
+            >
+              <span>CalDAV</span>
+            </button>
             <button onClick={onClose} className="p-1 rounded text-slate-400 hover:text-slate-100">
               <X className="w-4 h-4" />
             </button>
@@ -197,8 +210,63 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
         {/* Content Body */}
         <div className="p-5 overflow-y-auto space-y-4 text-xs select-text">
           <p className="text-slate-400">
-            Bidirectional RFC 5545 iCalendar (<code className="text-indigo-400 font-mono">.ics</code>) manager with RSVP tracking, overlap alerts, AI RSVP replies, and file import/export.
+            Bidirectional RFC 5545 iCalendar (<code className="text-indigo-400 font-mono">.ics</code>) manager powered by Mozilla <code className="text-indigo-300 font-mono">ical.js</code> with real CalDAV sync, RSVP tracking, overlap alerts, and AI RSVP replies.
           </p>
+
+          {showCalDav && (
+            <div className="p-3.5 rounded-xl bg-slate-950 border border-emerald-700/40 space-y-2.5">
+              <div className="font-semibold text-emerald-300">CalDAV Remote Calendar Sync (Nextcloud / Fastmail / Yandex / iCloud)</div>
+              <input
+                type="url"
+                value={calDavUrl}
+                onChange={(e) => setCalDavUrl(e.target.value)}
+                placeholder="https://caldav.example.com/dav/calendars/user/default/"
+                className="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-emerald-500"
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={calDavUser}
+                  onChange={(e) => setCalDavUser(e.target.value)}
+                  placeholder="Username / Email"
+                  className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-emerald-500"
+                />
+                <input
+                  type="password"
+                  value={calDavPass}
+                  onChange={(e) => setCalDavPass(e.target.value)}
+                  placeholder="App Password"
+                  className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-emerald-500"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={calDavBusy || !calDavUrl.trim()}
+                onClick={async () => {
+                  setCalDavBusy(true);
+                  try {
+                    const res = await fetch('/api/caldav/sync', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ url: calDavUrl.trim(), username: calDavUser.trim(), password: calDavPass }),
+                    });
+                    const data = (await res.json()) as { ok?: boolean; events?: CalendarEventItem[]; error?: string };
+                    if (!res.ok || !data.ok) throw new Error(data.error || 'CalDAV sync failed.');
+                    const fetched = data.events || [];
+                    if (fetched.length > 0) onAddEvents(fetched);
+                    onNotify(`CalDAV synced ${fetched.length} event(s).`);
+                  } catch (err: unknown) {
+                    onNotify(err instanceof Error ? err.message : 'CalDAV sync failed.');
+                  } finally {
+                    setCalDavBusy(false);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
+              >
+                {calDavBusy ? 'Syncing...' : 'Sync CalDAV Events'}
+              </button>
+            </div>
+          )}
 
           {overlaps.length > 0 && (
             <div className="p-3 rounded-lg bg-amber-950/35 border border-amber-500/40 text-amber-200 flex items-start gap-2">

@@ -155,6 +155,14 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
     signatureValid: boolean;
     signedByKeyIds: string[];
   } | null>(null);
+  const [dnsAuthBusy, setDnsAuthBusy] = useState(false);
+  const [dnsAuthResult, setDnsAuthResult] = useState<{
+    domain?: string;
+    hasMx?: boolean;
+    spfRecord?: string | null;
+    dmarcPolicy?: string;
+    error?: string;
+  } | null>(null);
 
   useEffect(() => {
     setUnsubscribed(false);
@@ -166,6 +174,7 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
     setPgpDecryptError(null);
     setPgpDecryptedResult(null);
     setPgpPassphrase('');
+    setDnsAuthResult(null);
   }, [email?.id]);
 
   useEffect(() => {
@@ -572,8 +581,61 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
               {email.securityRadar.isEncrypted && (
                 <span className="text-emerald-400 font-semibold">OpenPGP Verified</span>
               )}
+              <button
+                type="button"
+                disabled={dnsAuthBusy}
+                onClick={async () => {
+                  setDnsAuthBusy(true);
+                  setDnsAuthResult(null);
+                  try {
+                    const res = await fetch('/api/mail/auth-verify', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ senderEmail: email.from.email }),
+                    });
+                    const data = (await res.json()) as {
+                      ok?: boolean;
+                      error?: string;
+                      dns?: { domain?: string; hasMx?: boolean; spfRecord?: string | null; dmarcPolicy?: string };
+                    };
+                    if (!res.ok || !data.ok) {
+                      setDnsAuthResult({ error: data.error || 'DNS check failed' });
+                    } else {
+                      setDnsAuthResult(data.dns || { error: 'No DNS records found' });
+                    }
+                  } catch {
+                    setDnsAuthResult({ error: 'Network error during DNS check' });
+                  } finally {
+                    setDnsAuthBusy(false);
+                  }
+                }}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-indigo-300 text-[10px] font-mono disabled:opacity-50"
+              >
+                {dnsAuthBusy ? 'Verifying...' : 'Verify Live DNS'}
+              </button>
             </div>
           </div>
+
+          {dnsAuthResult && (
+            <div className="mt-2 pt-2 border-t border-slate-800 text-[11px] font-mono flex items-center gap-3 flex-wrap">
+              {dnsAuthResult.error ? (
+                <span className="text-amber-300">DNS Audit: {dnsAuthResult.error}</span>
+              ) : (
+                <>
+                  <span className="text-slate-300">Domain: <strong className="text-white">{dnsAuthResult.domain}</strong></span>
+                  <span className={dnsAuthResult.hasMx ? 'text-emerald-300' : 'text-red-300'}>
+                    MX: {dnsAuthResult.hasMx ? 'VALID' : 'MISSING'}
+                  </span>
+                  <span className={dnsAuthResult.spfRecord ? 'text-emerald-300' : 'text-amber-300'}>
+                    SPF DNS: {dnsAuthResult.spfRecord ? 'FOUND' : 'NONE'}
+                  </span>
+                  <span className={dnsAuthResult.dmarcPolicy && dnsAuthResult.dmarcPolicy !== 'none' ? 'text-emerald-300' : 'text-amber-300'}>
+                    DMARC Policy: {(dnsAuthResult.dmarcPolicy || 'none').toUpperCase()}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
 
           {email.securityRadar.hasHomoglyphSpoof && (
             <div className="mt-2 pt-2 border-t border-red-800/40 text-red-300 flex items-center gap-2">

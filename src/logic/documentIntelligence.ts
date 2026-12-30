@@ -4,6 +4,8 @@
  * secret leaks scanning, tone calibration, agenda synthesis, and template drafting.
  */
 
+import { computeSha256HexAsync, extractDocumentTextFromBytes } from './binaryDocParser';
+
 export interface AttachedDocument {
   id: string;
   name: string;
@@ -283,22 +285,34 @@ export async function parseRawDocumentFile(
   let fileType = '';
   let fileSize = 0;
   let fileText = '';
+  let realSha256: string | null = null;
 
   if (typeof fileOrName === 'object' && fileOrName !== null && 'name' in fileOrName) {
     const f = fileOrName as File;
     fileName = f.name;
-    fileType = f.type || 'text/plain';
+    fileType = f.type || 'application/octet-stream';
     fileSize = f.size;
     try {
-      fileText = await f.text();
+      const buffer = await f.arrayBuffer();
+      const extracted = await extractDocumentTextFromBytes(fileName, fileType, buffer);
+      fileText = extracted.text;
+      if (!fileText && extracted.warnings.length > 0) {
+        fileText = `[${extracted.warnings.join(' ')}]`;
+      }
+      realSha256 = await computeSha256HexAsync(buffer);
     } catch {
-      fileText = '';
+      try {
+        fileText = await f.text();
+      } catch {
+        fileText = '';
+      }
     }
   } else {
     fileName = String(fileOrName || 'Untitled Document');
     fileType = type || 'text/plain';
     fileSize = Math.max(0, sizeBytes || 0);
     fileText = (text || '').trim();
+    realSha256 = await computeSha256HexAsync(fileText || `${fileName}:${fileSize}`);
   }
 
   const cleanText = fileText.trim();
@@ -306,7 +320,7 @@ export async function parseRawDocumentFile(
   const wordCount = words.length;
   const readingTimeMinutes = Math.max(1, Math.ceil(wordCount / 180));
   const category = classifyDocumentCategory(fileName, cleanText);
-  const sha256 = computeDocumentHash(cleanText || `${fileName}:${fileSize}`);
+  const sha256 = realSha256 || computeDocumentHash(cleanText || `${fileName}:${fileSize}`);
   const now = new Date().toISOString();
 
   return {

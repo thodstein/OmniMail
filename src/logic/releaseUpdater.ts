@@ -29,7 +29,7 @@ export interface UpdaterConfig {
 }
 
 export const DEFAULT_UPDATER_CONFIG: UpdaterConfig = {
-  repo: '',
+  repo: 'thodstein/OmniMail',
   channel: 'stable',
   autoCheck: true,
   intervalMinutes: 360,

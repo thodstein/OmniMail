@@ -2599,6 +2599,23 @@ export default function App() {
 
         {activeView === 'web_sandbox' && (
           <WebGmailSandboxView
+            emails={displayedEmails}
+            gmailConnected={gmailConnected}
+            gmailEmail={gmailProfile?.emailAddress || null}
+            privacyMode={privacyMode}
+            onConnectGmail={() => void handleGmailSignIn()}
+            onSyncGmail={() => void handleGmailSync()}
+            onZeroizeGmailSession={() => {
+              clearGmailMemoryToken();
+              void handleGmailSignOut();
+              showStatusToast('Gmail RAM OAuth token zeroized.');
+            }}
+            onOpenEmail={(msg) => {
+              setActiveView('folder');
+              setSelectedFolder(msg.folder);
+              setSelectedEmailId(msg.id);
+              setMobileViewingReader(true);
+            }}
             onInsertDraftToCompose={(draft) => {
               setComposeBodyPrefill(draft);
               setIsComposeOpen(true);

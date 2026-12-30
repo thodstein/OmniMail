@@ -98,11 +98,21 @@ jobs:
       - name: Build production web bundle
         run: npm run build
 
-      - name: Upload web bundle artifact
+      - name: Build standalone embedded desktop server
+        run: npm run build:server
+
+      - name: Upload web & server bundle artifacts
         uses: actions/upload-artifact@v4
         with:
           name: omnimail-web-dist
           path: dist/
+          retention-days: 14
+
+      - name: Upload embedded server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnimail-server-dist
+          path: dist-server/
           retention-days: 14
 
   build-android-apk:
@@ -134,9 +144,9 @@ jobs:
           name: omnimail-web-dist
           path: dist
 
-      - name: Install Capacitor CLI & Android platform
+      - name: Install Capacitor CLI, Android platform & native plugins
         run: |
-          npm install --no-save @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest
+          npm install --no-save @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest @capacitor/local-notifications@latest @capacitor/filesystem@latest @capacitor/share@latest
           if [ ! -d "android" ]; then
             npx cap add android
           fi
@@ -191,6 +201,12 @@ jobs:
         with:
           name: omnimail-web-dist
           path: dist
+
+      - name: Download embedded server bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: omnimail-server-dist
+          path: dist-server
 
       - name: Package Windows installer & portable .exe
         shell: bash

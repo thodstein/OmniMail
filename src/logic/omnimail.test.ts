@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { stripTrackingParams, detectAndNeutralizeTrackingPixels, detectHomoglyphSpoof, checkFromReplyToMismatch } from './antiTracking.ts';
 import { checkForgottenAttachments, checkSecretLeaks, checkExternalDomainWarning } from './preSendGuardrails.ts';
 import { extractOtpCode, extractParcelTracking, extractReceiptInfo } from './entityExtractor.ts';
-import { decodeRfc2047, unpackWinmailTnef } from './charsetAndTnef.ts';
+import { decodeRfc2047, unpackWinmailTnef, buildTnefBuffer } from './charsetAndTnef.ts';
+import { searchOramaMail } from './oramaSearch.ts';
+import { extractDocumentTextFromBytes } from './binaryDocParser.ts';
 import { sanitizeForAiPrompt } from './promptInjectionGuard.ts';
 import { evaluateSieveRule, applySieveRules, DEFAULT_SIEVE_RULES, SieveRule } from './sieveRules.ts';
 import { normalizeSubject, buildJwzThreads } from './jwzThreading.ts';
@@ -118,10 +120,29 @@ test('promptInjectionGuard: neutralizes hidden instructions and zero-font text',
   assert.equal(result.cleanedText.includes('Dear customer'), true);
 });
 
-test('charsetAndTnef: unpacks MS-TNEF winmail.dat attachments', () => {
-  const unpacked = unpackWinmailTnef('winmail.dat');
+test('charsetAndTnef: unpacks real binary MS-TNEF winmail.dat containers without fake stubs', () => {
+  // Without raw bytes, accurately reports missing binary data instead of fabricating filenames
+  const emptyHint = unpackWinmailTnef('winmail.dat');
+  assert.equal(emptyHint.isTnef, true);
+  assert.equal(emptyHint.validSignature, false);
+  assert.equal(emptyHint.extractedAttachments.length, 0);
+
+  // With a valid binary MS-TNEF buffer, extracts exact embedded subject, body & attachments
+  const payloadBytes = new TextEncoder().encode('Contract addendum body content');
+  const tnefBuf = buildTnefBuffer({
+    subject: 'Quarterly Report',
+    bodyText: 'See attached specification',
+    attachments: [{ name: 'real_spec.txt', content: payloadBytes }],
+  });
+  const unpacked = unpackWinmailTnef('winmail.dat', tnefBuf);
   assert.equal(unpacked.isTnef, true);
-  assert.equal(unpacked.extractedAttachments.length >= 2, true);
+  assert.equal(unpacked.validSignature, true);
+  assert.equal(unpacked.subject, 'Quarterly Report');
+  assert.equal(unpacked.extractedBodyText, 'See attached specification');
+  assert.equal(unpacked.extractedAttachments.length, 1);
+  assert.equal(unpacked.extractedAttachments[0].name, 'real_spec.txt');
+  assert.equal(unpacked.extractedAttachments[0].size, payloadBytes.byteLength);
+  assert.equal(unpacked.extractedAttachments[0].type, 'text/plain');
 });
 
 test('sieveRules: evaluates conditions and executes actions correctly', () => {
@@ -1311,3 +1332,60 @@ test('documentIntelligence regressions: Markdown report has no [object Object], 
   assert.equal(pluralizeRu(11, 'задача', 'задачи', 'задач'), 'задач');
   assert.equal(pluralizeRu(21, 'задача', 'задачи', 'задач'), 'задача');
 });
+
+test('real engines: RFC 2047 KOI8-R/UTF-8, Orama fuzzy search, and binaryDocParser', async () => {
+  // 1. RFC 2047 UTF-8 Base64 decoding
+  const encodedSubject = '=?UTF-8?B?0J/RgNC+0LLQtdGA0LrQsCDQvtGC0YfQtdGC0LA=?=';
+  assert.equal(decodeRfc2047(encodedSubject), 'Проверка отчета');
+
+  // 2. Orama typo-tolerant search
+  const sampleEmails = [
+    {
+      id: 'orama_1',
+      threadId: 'th_1',
+      accountId: 'acc1',
+      folder: 'inbox',
+      category: 'primary',
+      isRead: false,
+      isStarred: false,
+      from: { name: 'Elena Petrov', email: 'elena@vendor.example' },
+      to: [{ name: 'Alex', email: 'alex@corp.example' }],
+      subject: 'Architecture Specification Review',
+      date: '2026-12-29T10:00:00Z',
+      previewSnippet: 'Final review of sovereignty architecture',
+      bodyPlain: 'Please review the attached sovereignty architecture specification before Friday.',
+      bodyHtml: '',
+      rawHeaders: {},
+      attachments: [{ id: 'a1', name: 'spec_v2.pdf', size: 1024, type: 'application/pdf' }],
+      securityRadar: {
+        dkim: 'pass', spf: 'pass', dmarc: 'pass', arc: 'pass',
+        trackingPixelsBlocked: 0, trackersStripped: [], hasHomoglyphSpoof: false, fromReplyToMismatch: false, isEncrypted: false,
+      },
+    },
+  ] as unknown as EmailMessage[];
+
+  const hits = await searchOramaMail(sampleEmails, 'architcture'); // intentional typo
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].email.id, 'orama_1');
+
+  // 3. binaryDocParser extracts real MS-TNEF container text & plain UTF-8
+  const txtBuf = new TextEncoder().encode('Договор оказания услуг №105').buffer;
+  const parsedTxt = await extractDocumentTextFromBytes('contract.txt', 'text/plain', txtBuf);
+  assert.equal(parsedTxt.format, 'text');
+  assert.equal(parsedTxt.text.includes('№105'), true);
+
+  const tnefBytes = buildTnefBuffer({
+    subject: 'Outlook Package',
+    bodyText: 'Inside TNEF body',
+    attachments: [{ name: 'budget.csv', content: new TextEncoder().encode('item,price\nA,100') }],
+  });
+  const parsedTnef = await extractDocumentTextFromBytes(
+    'winmail.dat',
+    'application/ms-tnef',
+    tnefBytes.buffer.slice(tnefBytes.byteOffset, tnefBytes.byteOffset + tnefBytes.byteLength) as ArrayBuffer
+  );
+  assert.equal(parsedTnef.format, 'tnef');
+  assert.equal(parsedTnef.text.includes('budget.csv'), true);
+  assert.equal(parsedTnef.embeddedAttachments?.[0].name, 'budget.csv');
+});
+

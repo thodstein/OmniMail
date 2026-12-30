@@ -1,5 +1,9 @@
 const { app, BrowserWindow, shell, ipcMain, Tray, Menu, Notification, nativeImage } = require('electron');
 const path = require('path');
+const fs = require('fs');
+const net = require('net');
+const http = require('http');
+const { fork } = require('child_process');
 
 let autoUpdater = null;
 try {
@@ -10,6 +14,8 @@ try {
 
 let mainWindow = null;
 let appTray = null;
+let embeddedServerProcess = null;
+let embeddedServerUrl = null;
 
 function isSafeExternalUrl(raw) {
   try {
@@ -18,6 +24,97 @@ function isSafeExternalUrl(raw) {
   } catch {
     return false;
   }
+}
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 3000;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on('error', reject);
+  });
+}
+
+function waitForHealth(url, timeoutMs = 10000) {
+  const start = Date.now();
+  return new Promise((resolve) => {
+    const attempt = () => {
+      const req = http.get(`${url}/api/ai/status`, (res) => {
+        res.resume();
+        resolve(res.statusCode >= 200 && res.statusCode < 500);
+      });
+      req.on('error', () => {
+        if (Date.now() - start >= timeoutMs) resolve(false);
+        else setTimeout(attempt, 200);
+      });
+      req.setTimeout(1500, () => {
+        req.destroy();
+        if (Date.now() - start >= timeoutMs) resolve(false);
+        else setTimeout(attempt, 200);
+      });
+    };
+    attempt();
+  });
+}
+
+async function startEmbeddedBackend() {
+  if (embeddedServerUrl) return embeddedServerUrl;
+  const serverEntry = path.join(__dirname, '..', 'dist-server', 'server.cjs');
+  const distDir = path.join(__dirname, '..', 'dist');
+  if (!fs.existsSync(serverEntry)) {
+    return null;
+  }
+
+  try {
+    const port = await findFreePort();
+    const url = `http://127.0.0.1:${port}`;
+    embeddedServerProcess = fork(serverEntry, [], {
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        PORT: String(port),
+        OMNIMAIL_BIND_HOST: '127.0.0.1',
+        OMNIMAIL_STATIC_DIR: distDir,
+      },
+      stdio: 'ignore',
+    });
+    embeddedServerProcess.on('exit', () => {
+      embeddedServerProcess = null;
+      embeddedServerUrl = null;
+    });
+
+    const ready = await waitForHealth(url, 10000);
+    if (ready) {
+      embeddedServerUrl = url;
+      return url;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function stopEmbeddedBackend() {
+  if (embeddedServerProcess && !embeddedServerProcess.killed) {
+    try {
+      embeddedServerProcess.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    embeddedServerProcess = null;
+  }
+}
+
+function loadAppIcon(filename) {
+  const iconPath = path.join(__dirname, filename);
+  if (fs.existsSync(iconPath)) {
+    const img = nativeImage.createFromPath(iconPath);
+    if (!img.isEmpty()) return img;
+  }
+  return nativeImage.createEmpty();
 }
 
 function sendUpdaterStatus(payload) {
@@ -32,30 +129,23 @@ function setupAutoUpdater() {
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
 
-  autoUpdater.on('checking-for-update', () => {
-    sendUpdaterStatus({ state: 'checking' });
-  });
-  autoUpdater.on('update-available', (info) => {
-    sendUpdaterStatus({ state: 'available', version: info && info.version ? String(info.version) : '' });
-  });
-  autoUpdater.on('update-not-available', () => {
-    sendUpdaterStatus({ state: 'up_to_date' });
-  });
-  autoUpdater.on('download-progress', (progress) => {
-    sendUpdaterStatus({
-      state: 'downloading',
-      percent: Math.round(Number((progress && progress.percent) || 0)),
-    });
-  });
-  autoUpdater.on('update-downloaded', (info) => {
-    sendUpdaterStatus({ state: 'downloaded', version: info && info.version ? String(info.version) : '' });
-  });
-  autoUpdater.on('error', (err) => {
+  autoUpdater.on('checking-for-update', () => sendUpdaterStatus({ state: 'checking' }));
+  autoUpdater.on('update-available', (info) =>
+    sendUpdaterStatus({ state: 'available', version: info && info.version ? String(info.version) : '' })
+  );
+  autoUpdater.on('update-not-available', () => sendUpdaterStatus({ state: 'up_to_date' }));
+  autoUpdater.on('download-progress', (progress) =>
+    sendUpdaterStatus({ state: 'downloading', percent: Math.round(Number((progress && progress.percent) || 0)) })
+  );
+  autoUpdater.on('update-downloaded', (info) =>
+    sendUpdaterStatus({ state: 'downloaded', version: info && info.version ? String(info.version) : '' })
+  );
+  autoUpdater.on('error', (err) =>
     sendUpdaterStatus({
       state: 'error',
       message: err && err.message ? String(err.message) : 'Desktop update check failed.',
-    });
-  });
+    })
+  );
 
   ipcMain.handle('updater:check', async () => {
     try {
@@ -71,7 +161,6 @@ function setupAutoUpdater() {
     return { ok: true };
   });
 
-  // Check on startup and every 6 hours automatically
   setTimeout(() => {
     autoUpdater.checkForUpdates().catch(() => {});
   }, 5000);
@@ -80,13 +169,16 @@ function setupAutoUpdater() {
   }, 6 * 60 * 60 * 1000);
 }
 
-function createWindow() {
+async function createWindow() {
+  const windowIcon = loadAppIcon('icon.png');
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: '#0b0f17',
+    icon: windowIcon.isEmpty() ? undefined : windowIcon,
     title: 'OmniMail — Sovereign Secure Mail Client',
     autoHideMenuBar: true,
     webPreferences: {
@@ -107,9 +199,15 @@ function createWindow() {
 
   const remoteUrl = process.env.OMNIMAIL_DESKTOP_URL;
   if (remoteUrl && isSafeExternalUrl(remoteUrl)) {
-    mainWindow.loadURL(remoteUrl);
+    await mainWindow.loadURL(remoteUrl);
+    return;
+  }
+
+  const localBackendUrl = await startEmbeddedBackend();
+  if (localBackendUrl) {
+    await mainWindow.loadURL(localBackendUrl);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    await mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
 }
 
@@ -119,7 +217,7 @@ function setupTrayAndNotifications() {
       if (Notification.isSupported()) {
         const title = String((payload && payload.title) || 'OmniMail').slice(0, 120);
         const body = String((payload && payload.body) || '').slice(0, 400);
-        const note = new Notification({ title, body });
+        const note = new Notification({ title, body, icon: loadAppIcon('icon.png') });
         note.on('click', () => {
           if (mainWindow && !mainWindow.isDestroyed()) {
             if (mainWindow.isMinimized()) mainWindow.restore();
@@ -138,8 +236,8 @@ function setupTrayAndNotifications() {
 
   if (appTray) return;
   try {
-    const emptyIcon = nativeImage.createEmpty();
-    appTray = new Tray(emptyIcon);
+    const trayIcon = loadAppIcon('tray.png');
+    appTray = new Tray(trayIcon.isEmpty() ? loadAppIcon('icon.png') : trayIcon);
     appTray.setToolTip('OmniMail Sovereign v2.0.0');
     const contextMenu = Menu.buildFromTemplate([
       {
@@ -197,15 +295,22 @@ app.on('open-url', (event, url) => {
   }
 });
 
-app.whenReady().then(() => {
-  createWindow();
+app.whenReady().then(async () => {
+  await createWindow();
   setupAutoUpdater();
   setupTrayAndNotifications();
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (BrowserWindow.getAllWindows().length === 0) void createWindow();
   });
 });
 
+app.on('before-quit', () => {
+  stopEmbeddedBackend();
+});
+
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin') {
+    stopEmbeddedBackend();
+    app.quit();
+  }
 });

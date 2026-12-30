@@ -29,6 +29,7 @@ import {
 } from '../logic/preSendGuardrails';
 import { clearsignText, encryptAndSignText } from '../logic/openpgpCrypto';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+import { RichTextComposeEditor } from './RichTextComposeEditor';
 
 const DRAFT_STORAGE_KEY = 'omnimail_active_compose_draft_v1';
 
@@ -90,6 +91,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [toInput, setToInput] = useState('');
   const [subject, setSubject] = useState('');
   const [bodyText, setBodyText] = useState('');
+  const [bodyRichHtml, setBodyRichHtml] = useState('');
   const [attachments, setAttachments] = useState<Array<{ name: string; size: number; type: string; contentBase64?: string }>>([]);
   const [encryptE2ee, setEncryptE2ee] = useState(false);
   const [pgpMode, setPgpMode] = useState<'off' | 'encrypt_sign' | 'clearsign'>('off');
@@ -566,11 +568,17 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       .replace(/>/g, '&gt;')
       .replace(/\n/g, '<br/>');
 
+    const outHtml = isEncrypted
+      ? `<div style="font-family: monospace; line-height: 1.6;">${escapedHtml}</div>`
+      : bodyRichHtml && bodyRichHtml.trim() && bodyRichHtml !== '<p></p>'
+      ? `<div style="font-family: sans-serif; line-height: 1.6;">${bodyRichHtml}</div>`
+      : `<div style="font-family: sans-serif; line-height: 1.6;">${escapedHtml}</div>`;
+
     onSend({
       accountId: currentAccount.id,
       to: recipients,
       subject: subject || '(No Subject)',
-      bodyHtml: `<div style="font-family: ${isEncrypted ? 'monospace' : 'sans-serif'}; line-height: 1.6;">${escapedHtml}</div>`,
+      bodyHtml: outHtml,
       bodyPlainOverride: finalPlain,
       attachments,
       encryptE2ee: encryptE2ee || isEncrypted,
@@ -892,33 +900,13 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             {aiError && <div className="text-[11px] text-red-300">{aiError}</div>}
           </div>
 
-          {/* Formatting Toolbar */}
-          <div className="flex items-center gap-1 text-slate-400 border-b border-slate-800/80 pb-1.5">
-            <button onClick={() => handleInsertFormatting('**', '**')} className="p-1 rounded hover:bg-slate-800 hover:text-slate-100" title="Bold">
-              <Bold className="w-3.5 h-3.5" />
-            </button>
-            <button onClick={() => handleInsertFormatting('*', '*')} className="p-1 rounded hover:bg-slate-800 hover:text-slate-100" title="Italic">
-              <Italic className="w-3.5 h-3.5" />
-            </button>
-            <button onClick={() => handleInsertFormatting('> ')} className="p-1 rounded hover:bg-slate-800 hover:text-slate-100" title="Quote">
-              <Quote className="w-3.5 h-3.5" />
-            </button>
-            <button onClick={() => handleInsertFormatting('• ')} className="p-1 rounded hover:bg-slate-800 hover:text-slate-100" title="Bullet List">
-              <List className="w-3.5 h-3.5" />
-            </button>
-            <button onClick={() => handleInsertFormatting('`', '`')} className="p-1 rounded hover:bg-slate-800 hover:text-slate-100" title="Code">
-              <Code className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {/* Message Text Area */}
-          <textarea
-            ref={textareaRef}
+          {/* Real TipTap WYSIWYG Rich-Text Editor */}
+          <RichTextComposeEditor
             value={bodyText}
-            onChange={(e) => setBodyText(e.target.value)}
-            placeholder="Write your email here. Try typing 'во вложении' or 'attached' without attaching a file to test Pre-Send Guardrails..."
-            rows={9}
-            className="w-full bg-slate-950/40 border border-slate-800 rounded-lg p-3 text-sm text-slate-200 outline-none focus:border-indigo-500 font-sans leading-relaxed resize-none"
+            onChange={(plain, html) => {
+              setBodyText(plain);
+              setBodyRichHtml(html);
+            }}
           />
 
           {/* Attachments Tray */}

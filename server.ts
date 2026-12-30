@@ -3,7 +3,6 @@ import path from 'path';
 import dns from 'node:dns/promises';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
 import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
 import {
@@ -19,8 +18,12 @@ import {
   normalizePlannedActions,
   searchCompactMailbox,
 } from './src/logic/aiCommander';
+import { registerMcpRoutes } from './src/server/mcpRoutes';
+import { registerMailProRoutes } from './src/server/mailProRoutes';
 
 dotenv.config();
+
+const DEFAULT_GITHUB_REPO = 'thodstein/OmniMail';
 
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL = 'gemini-helium';
@@ -836,16 +839,16 @@ async function startServer() {
   });
 
   app.get('/api/releases/config', (_req, res) => {
-    const rawRepo = (process.env.OMNIMAIL_GITHUB_REPO || '').trim();
+    const rawRepo = (process.env.OMNIMAIL_GITHUB_REPO || DEFAULT_GITHUB_REPO).trim();
     res.json({
       currentVersion: APP_VERSION,
-      defaultRepo: isSafeGithubRepo(rawRepo) ? rawRepo : '',
+      defaultRepo: isSafeGithubRepo(rawRepo) ? rawRepo : DEFAULT_GITHUB_REPO,
       hasServerToken: Boolean(process.env.GITHUB_TOKEN),
     });
   });
 
   app.get('/api/releases/check', async (req, res) => {
-    const rawRepo = String(req.query.repo || process.env.OMNIMAIL_GITHUB_REPO || '').trim();
+    const rawRepo = String(req.query.repo || process.env.OMNIMAIL_GITHUB_REPO || DEFAULT_GITHUB_REPO).trim();
     const channel = String(req.query.channel || 'stable').trim().toLowerCase();
 
     if (channel !== 'stable' && channel !== 'beta') {
@@ -1955,22 +1958,28 @@ async function startServer() {
     }
   });
 
+  // Register real MCP Server (@modelcontextprotocol/sdk) & Pro Mail / P2P / CalDAV routes
+  registerMcpRoutes(app);
+  registerMailProRoutes(app, assertHostResolvesPublic);
+
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
+    const distDir = path.resolve(process.env.OMNIMAIL_STATIC_DIR || path.join(process.cwd(), 'dist'));
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`OmniMail server listening on http://localhost:${PORT}`);
+  const bindHost = (process.env.OMNIMAIL_BIND_HOST || '0.0.0.0').trim() || '0.0.0.0';
+  app.listen(PORT, bindHost, () => {
+    console.log(`OmniMail server listening on http://${bindHost}:${PORT}`);
   });
 }
 

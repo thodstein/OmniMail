@@ -1,6 +1,8 @@
 /**
- * Pure RFC 5545 iCalendar (.ics) parser, generator, and reading-time utility.
+ * Real RFC 5545 iCalendar (.ics) parser & generator powered by Mozilla `ical.js`.
  */
+
+import ICAL from 'ical.js';
 
 export type CalendarEventType = 'meeting' | 'travel' | 'delivery' | 'deadline';
 export type CalendarRsvpStatus = 'pending' | 'accepted' | 'maybe' | 'declined';
@@ -17,32 +19,6 @@ export interface CalendarEventItem {
   rsvp: CalendarRsvpStatus;
   attendees?: string[];
   notes?: string;
-}
-
-function unescapeIcsText(value: string): string {
-  return value
-    .replace(/\\n/gi, '\n')
-    .replace(/\\,/g, ',')
-    .replace(/\\;/g, ';')
-    .replace(/\\\\/g, '\\')
-    .trim();
-}
-
-function escapeIcsText(value: string): string {
-  return value
-    .replace(/\\/g, '\\\\')
-    .replace(/;/g, '\\;')
-    .replace(/,/g, '\\,')
-    .replace(/\r?\n/g, '\\n');
-}
-
-function parseIcsDateToIso(raw: string): string | undefined {
-  const cleaned = raw.trim().replace(/^TZID=[^:]+:/i, '');
-  // Matches YYYYMMDD or YYYYMMDDTHHMMSS(Z)
-  const match = cleaned.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/);
-  if (!match) return undefined;
-  const [, y, m, d, hh = '09', mm = '00', ss = '00', z] = match;
-  return `${y}-${m}-${d}T${hh}:${mm}:${ss}${z ? 'Z' : ''}`;
 }
 
 export function formatIsoToIcsUtc(iso: string): string {
@@ -70,81 +46,98 @@ export function formatEventDateLabel(startIso?: string, durationMinutes = 60): s
   return `${datePart}, ${startTime} – ${endTime}`;
 }
 
+function classifyEventType(title: string): CalendarEventType {
+  const lower = title.toLowerCase();
+  if (lower.includes('flight') || lower.includes('рейс') || lower.includes('train') || lower.includes('поезд')) {
+    return 'travel';
+  }
+  if (lower.includes('delivery') || lower.includes('доставка') || lower.includes('сдэк')) {
+    return 'delivery';
+  }
+  if (lower.includes('deadline') || lower.includes('срок') || lower.includes('дедлайн')) {
+    return 'deadline';
+  }
+  return 'meeting';
+}
+
 export function parseIcsContent(rawIcs: string, sourceLabel = 'Imported .ics file'): CalendarEventItem[] {
-  // Unfold RFC 5545 folded lines (CRLF/LF followed by single space or tab)
-  const unfolded = rawIcs.replace(/\r?\n[ \t]/g, '');
-  const blocks = unfolded.split(/BEGIN:VEVENT/i).slice(1);
+  if (!rawIcs || !rawIcs.toUpperCase().includes('BEGIN:VEVENT')) {
+    return [];
+  }
+
+  // Ensure wrapped in VCALENDAR for strict ical.js parsing
+  const normalized = rawIcs.toUpperCase().includes('BEGIN:VCALENDAR')
+    ? rawIcs
+    : `BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OmniMail//Parser//EN\r\n${rawIcs}\r\nEND:VCALENDAR`;
+
   const events: CalendarEventItem[] = [];
+  try {
+    const jcalData = ICAL.parse(normalized);
+    const comp = new ICAL.Component(jcalData);
+    const vevents = comp.getAllSubcomponents('vevent');
 
-  blocks.forEach((block, index) => {
-    const body = block.split(/END:VEVENT/i)[0] || '';
-    const lines = body.split(/\r?\n/);
+    vevents.forEach((veventComp, index) => {
+      const ev = new ICAL.Event(veventComp);
+      const title = (ev.summary || '').trim();
+      if (!title) return;
 
-    const fields: Record<string, string> = {};
-    const attendees: string[] = [];
-
-    for (const line of lines) {
-      const colonIdx = line.indexOf(':');
-      if (colonIdx <= 0) continue;
-      const rawKey = line.slice(0, colonIdx).trim().toUpperCase();
-      const value = line.slice(colonIdx + 1).trim();
-      const baseKey = rawKey.split(';')[0];
-
-      if (baseKey === 'ATTENDEE') {
-        const email = value.replace(/^mailto:/i, '').trim();
-        if (email) attendees.push(email);
-      } else {
-        fields[baseKey] = value;
+      let startIso: string | undefined;
+      let durationMinutes = 60;
+      try {
+        if (ev.startDate) {
+          startIso = ev.startDate.toJSDate().toISOString();
+        }
+        if (ev.startDate && ev.endDate) {
+          const diff = Math.round((ev.endDate.toJSDate().getTime() - ev.startDate.toJSDate().getTime()) / 60000);
+          if (diff > 0 && diff < 14 * 24 * 60) {
+            durationMinutes = diff;
+          }
+        }
+      } catch {
+        // Fallback when floating/partial date exists
       }
-    }
 
-    const title = fields.SUMMARY ? unescapeIcsText(fields.SUMMARY) : '';
-    if (!title) return;
+      const attendees: string[] = [];
+      try {
+        for (const att of ev.attendees) {
+          const val = String(att.getFirstValue() || '').replace(/^mailto:/i, '').trim();
+          if (val) attendees.push(val);
+        }
+      } catch {
+        // ignore malformed attendee
+      }
 
-    const startIso = fields.DTSTART ? parseIcsDateToIso(fields.DTSTART) : undefined;
-    const endIso = fields.DTEND ? parseIcsDateToIso(fields.DTEND) : undefined;
-    let durationMinutes = 60;
-    if (startIso && endIso) {
-      const diff = Math.round((Date.parse(endIso) - Date.parse(startIso)) / 60000);
-      if (diff > 0 && diff < 7 * 24 * 60) durationMinutes = diff;
-    }
+      const status = String(veventComp.getFirstPropertyValue('status') || '').toUpperCase();
+      const rsvp: CalendarRsvpStatus =
+        status === 'CANCELLED' ? 'declined' : status === 'TENTATIVE' ? 'maybe' : 'pending';
 
-    const lower = title.toLowerCase();
-    const type: CalendarEventType =
-      lower.includes('flight') || lower.includes('рейс') || lower.includes('train')
-        ? 'travel'
-        : lower.includes('delivery') || lower.includes('доставка') || lower.includes('сдэк')
-          ? 'delivery'
-          : lower.includes('deadline') || lower.includes('срок')
-            ? 'deadline'
-            : 'meeting';
-
-    events.push({
-      id: fields.UID ? unescapeIcsText(fields.UID) : `ics_${Date.now()}_${index}`,
-      title,
-      startIso,
-      durationMinutes,
-      dateLabel: startIso ? formatEventDateLabel(startIso, durationMinutes) : 'Date TBD',
-      location: fields.LOCATION ? unescapeIcsText(fields.LOCATION) : 'Not specified',
-      source: sourceLabel,
-      type,
-      rsvp: 'pending',
-      attendees: attendees.length > 0 ? attendees : undefined,
-      notes: fields.DESCRIPTION ? unescapeIcsText(fields.DESCRIPTION) : undefined,
+      events.push({
+        id: ev.uid ? String(ev.uid).trim() : `ics_${Date.now()}_${index}`,
+        title,
+        startIso,
+        durationMinutes,
+        dateLabel: startIso ? formatEventDateLabel(startIso, durationMinutes) : 'Date TBD',
+        location: (ev.location || '').trim() || 'Not specified',
+        source: sourceLabel,
+        type: classifyEventType(title),
+        rsvp,
+        attendees: attendees.length > 0 ? attendees : undefined,
+        notes: (ev.description || '').trim() || undefined,
+      });
     });
-  });
+  } catch {
+    return [];
+  }
 
   return events;
 }
 
 export function buildIcsCalendar(events: CalendarEventItem[]): string {
-  const lines = [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'PRODID:-//OmniMail//Sovereign Calendar//EN',
-    'CALSCALE:GREGORIAN',
-    'METHOD:PUBLISH',
-  ];
+  const cal = new ICAL.Component(['vcalendar', [], []]);
+  cal.updatePropertyWithValue('version', '2.0');
+  cal.updatePropertyWithValue('prodid', '-//OmniMail//Sovereign Calendar//EN');
+  cal.updatePropertyWithValue('calscale', 'GREGORIAN');
+  cal.updatePropertyWithValue('method', 'PUBLISH');
 
   for (const ev of events) {
     const start = ev.startIso ? new Date(ev.startIso) : new Date(Date.now() + 24 * 3600000);
@@ -152,30 +145,32 @@ export function buildIcsCalendar(events: CalendarEventItem[]): string {
     const duration = ev.durationMinutes && ev.durationMinutes > 0 ? ev.durationMinutes : 60;
     const end = new Date(validStart.getTime() + duration * 60000);
 
-    lines.push('BEGIN:VEVENT');
-    lines.push(`UID:${escapeIcsText(ev.id)}@omnimail.local`);
-    lines.push(`DTSTAMP:${formatIsoToIcsUtc(new Date().toISOString())}`);
-    lines.push(`DTSTART:${formatIsoToIcsUtc(validStart.toISOString())}`);
-    lines.push(`DTEND:${formatIsoToIcsUtc(end.toISOString())}`);
-    lines.push(`SUMMARY:${escapeIcsText(ev.title)}`);
-    lines.push(`LOCATION:${escapeIcsText(ev.location || 'Online')}`);
+    const vevent = new ICAL.Component('vevent');
+    const event = new ICAL.Event(vevent);
+    event.uid = `${ev.id}@omnimail.local`;
+    event.summary = ev.title;
+    event.location = ev.location || 'Online';
+    event.startDate = ICAL.Time.fromJSDate(validStart, true);
+    event.endDate = ICAL.Time.fromJSDate(end, true);
     const descParts = [ev.notes, ev.source].filter(Boolean).join('\n');
     if (descParts) {
-      lines.push(`DESCRIPTION:${escapeIcsText(descParts)}`);
+      event.description = descParts;
     }
+    vevent.updatePropertyWithValue('dtstamp', ICAL.Time.fromJSDate(new Date(), true));
     if (ev.rsvp && ev.rsvp !== 'pending') {
-      lines.push(`STATUS:${ev.rsvp === 'declined' ? 'CANCELLED' : 'CONFIRMED'}`);
+      vevent.updatePropertyWithValue('status', ev.rsvp === 'declined' ? 'CANCELLED' : ev.rsvp === 'maybe' ? 'TENTATIVE' : 'CONFIRMED');
     }
     if (ev.attendees) {
       for (const att of ev.attendees) {
-        lines.push(`ATTENDEE:mailto:${att}`);
+        const prop = new ICAL.Property('attendee');
+        prop.setValue(`mailto:${att}`);
+        vevent.addProperty(prop);
       }
     }
-    lines.push('END:VEVENT');
+    cal.addSubcomponent(vevent);
   }
 
-  lines.push('END:VCALENDAR');
-  return lines.join('\r\n');
+  return cal.toString();
 }
 
 export function estimateReadingTimeMinutes(text: string): number {
