@@ -15,7 +15,9 @@ extraMetadata:
   main: electron/main.cjs
 win:
   icon: electron/icon.ico
-  signAndEditExecutable: false
+  # No code-signing certificate is configured in CI; skip signing but keep
+  # resedit resource editing (app icon, product name, version metadata).
+  signExecutable: false
   target:
     - target: nsis
       arch:
@@ -23,13 +25,15 @@ win:
     - target: portable
       arch:
         - x64
-  artifactName: OmniMail-${version}-win-${arch}-${target}.${ext}
 nsis:
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
   installerIcon: electron/icon.ico
   uninstallerIcon: electron/icon.ico
+  artifactName: OmniMail-${version}-win-${arch}-nsis.${ext}
+portable:
+  artifactName: OmniMail-${version}-win-${arch}-portable.${ext}
 publish:
   provider: github
   owner: thodstein

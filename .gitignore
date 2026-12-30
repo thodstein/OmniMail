@@ -3,6 +3,7 @@ build/
 dist/
 dist-server/
 release-out/
+/android/
 coverage/
 .DS_Store
 *.log

@@ -135,15 +135,59 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Verify preinstalled Android SDK
+      - name: Setup Android SDK licenses
+        shell: bash
         run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          ls -la "$SDK_DIR"
+          mkdir -p "$SDK_DIR"
+          echo "Android SDK contents:"
+          ls -la "$SDK_DIR" || true
+          ls -la "$SDK_DIR/cmdline-tools" || true
+
+          # Locate a usable sdkmanager. GitHub images ship cmdline-tools/latest,
+          # but some images only ship a versioned directory (e.g. cmdline-tools/16.0).
+          SDKMANAGER=""
           if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          else
+            for d in $(ls -1 "$SDK_DIR/cmdline-tools" 2>/dev/null | sort -V -r); do
+              if [ -x "$SDK_DIR/cmdline-tools/$d/bin/sdkmanager" ]; then
+                SDKMANAGER="$SDK_DIR/cmdline-tools/$d/bin/sdkmanager"
+                break
+              fi
+            done
           fi
+
+          # Fallback: bootstrap official command-line tools if the image has none.
+          if [ -z "$SDKMANAGER" ]; then
+            echo "No preinstalled sdkmanager found; downloading command-line tools..."
+            CMTOOLS_ZIP="$RUNNER_TEMP/commandlinetools.zip"
+            curl -fsSL -o "$CMTOOLS_ZIP" "https://dl.google.com/android/repository/commandlinetools-linux-12266719_latest.zip"
+            mkdir -p "$SDK_DIR/cmdline-tools"
+            rm -rf "$SDK_DIR/cmdline-tools/latest" "$SDK_DIR/cmdline-tools/tmp"
+            unzip -q "$CMTOOLS_ZIP" -d "$SDK_DIR/cmdline-tools/tmp"
+            mv "$SDK_DIR/cmdline-tools/tmp/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+            rm -rf "$SDK_DIR/cmdline-tools/tmp"
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          echo "Using sdkmanager: $SDKMANAGER"
+          "$SDKMANAGER" --version || true
+          # Accept all SDK licenses so Gradle auto-provisioning of platforms /
+          # build-tools / NDK components does not fail on unaccepted licenses.
+          # Keep the full output in a log and surface a concise result (plus the
+          # tail on failure) instead of silently discarding diagnostics.
+          LICENSE_LOG="$RUNNER_TEMP/android-sdk-licenses.log"
+          yes | "$SDKMANAGER" --licenses > "$LICENSE_LOG" 2>&1 || true
+          if grep -q "All SDK package licenses accepted" "$LICENSE_LOG"; then
+            echo "Android SDK licenses accepted."
+          else
+            echo "::warning::SDK license acceptance did not confirm success; last log lines:"
+            tail -n 25 "$LICENSE_LOG" || true
+          fi
+          yes | "$SDKMANAGER" "platform-tools" > /dev/null 2>&1 || true
 
       - name: Download built web bundle
         uses: actions/download-artifact@v4
@@ -153,16 +197,24 @@ jobs:
 
       - name: Install Capacitor CLI, Android platform & native plugins
         run: |
-          npm install --no-save @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest @capacitor/local-notifications@latest @capacitor/filesystem@latest @capacitor/share@latest
+          npm install --no-save --legacy-peer-deps @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest @capacitor/local-notifications@latest @capacitor/filesystem@latest @capacitor/share@latest
           if [ ! -d "android" ]; then
             npx cap add android
           fi
           if [ -f "public/icon-512.png" ]; then
-            for dir in android/app/src/main/res/mipmap-*; do
+            # Replace bitmap launcher icons in density buckets only. Do NOT copy
+            # into mipmap-anydpi-v26: it holds adaptive-icon XMLs, and dropping
+            # ic_launcher.png next to ic_launcher.xml creates a duplicate
+            # mipmap/ic_launcher resource that fails AAPT2.
+            for dir in android/app/src/main/res/mipmap-mdpi \
+                       android/app/src/main/res/mipmap-hdpi \
+                       android/app/src/main/res/mipmap-xhdpi \
+                       android/app/src/main/res/mipmap-xxhdpi \
+                       android/app/src/main/res/mipmap-xxxhdpi; do
               if [ -d "$dir" ]; then
-                cp public/icon-512.png "$dir/ic_launcher.png" || true
-                cp public/icon-512.png "$dir/ic_launcher_round.png" || true
-                cp public/icon-512.png "$dir/ic_launcher_foreground.png" || true
+                cp public/icon-512.png "$dir/ic_launcher.png"
+                cp public/icon-512.png "$dir/ic_launcher_round.png"
+                cp public/icon-512.png "$dir/ic_launcher_foreground.png"
               fi
             done
           fi
@@ -177,8 +229,21 @@ jobs:
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
+
+          # Stamp the release version into the generated Capacitor project.
+          # The template hardcodes versionCode 1 / versionName "1.0"; without
+          # this every release APK would report the same native version and
+          # Android in-place updates could not distinguish releases.
+          RELEASE_VERSION="${{ needs.build-web.outputs.version }}"
+          VERSION_NAME="${RELEASE_VERSION#v}"
+          VERSION_CODE="${{ github.run_number }}"
+          sed -i "s/versionCode [0-9][0-9]*/versionCode ${VERSION_CODE}/; s/versionName \"[^\"]*\"/versionName \"${VERSION_NAME}\"/" app/build.gradle
+          grep -nE "versionCode|versionName" app/build.gradle
+
           if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ]; then
             echo "$KEYSTORE_B64" | base64 -d > app/release.keystore
+            # Always remove the decoded keystore, including when Gradle fails.
+            trap 'rm -f app/release.keystore' EXIT
             ./gradlew assembleRelease \
               -Pandroid.injected.signing.store.file="$PWD/app/release.keystore" \
               -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
@@ -264,7 +329,16 @@ jobs:
           mkdir -p final-assets
           find release-files -maxdepth 3 -type f \( -name "*.apk" -o -name "*.exe" -o -name "*.blockmap" -o -name "latest.yml" \) -exec cp {} final-assets/ \;
           cd final-assets
-          sha256sum * > SHA256SUMS.txt
+          # Build the checksum list from the copied assets only. nullglob keeps
+          # this green when both native builds were disabled and the directory
+          # is empty; the array is expanded before SHA256SUMS.txt is created.
+          shopt -s nullglob
+          assets=( * )
+          if [ "${#assets[@]}" -gt 0 ]; then
+            sha256sum "${assets[@]}" > SHA256SUMS.txt
+          else
+            : > SHA256SUMS.txt
+          fi
           VER="${{ needs.build-web.outputs.version }}"
           PREREL="${{ needs.build-web.outputs.is_prerelease }}"
           cat > latest.json <<EOF
