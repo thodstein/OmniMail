@@ -11,10 +11,13 @@ import {
 } from 'lucide-react';
 import { EmailMessage } from '../types/mail';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+import { HybridAiSettings, DEFAULT_HYBRID_AI_SETTINGS } from '../logic/aiRouterConfig';
+import { RankedRagHit, queryLocalRagIndex } from '../logic/localRagIndex';
 
 interface AskMailRagViewProps {
   emails: EmailMessage[];
   privacyMode: PrivacyGateMode;
+  hybridAiSettings?: HybridAiSettings;
   onOpenEmail: (email: EmailMessage) => void;
 }
 
@@ -26,17 +29,20 @@ interface RagAnswer {
   threatsNeutralized: number;
   piiRedactedCount: number;
   model: string;
+  localMatches?: RankedRagHit[];
 }
 
 export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
   emails,
   privacyMode,
+  hybridAiSettings = DEFAULT_HYBRID_AI_SETTINGS,
   onOpenEmail,
 }) => {
   const [query, setQuery] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<RagAnswer[]>([]);
+  const [localInstantMatches, setLocalInstantMatches] = useState<RankedRagHit[]>([]);
 
   const presetQueries = [
     'Какие авиабилеты и поездки запланированы?',
@@ -52,13 +58,38 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
     setIsLoading(true);
     setError(null);
 
+    // 1. Always run fast offline BM25 multi-field retrieval across the ENTIRE mailbox first
+    const bm25Hits = queryLocalRagIndex(emails, activeQuery, 8);
+    setLocalInstantMatches(bm25Hits);
+
+    if (privacyMode === 'AirgappedLocalOnly') {
+      setResults((prev) => [
+        {
+          query: activeQuery,
+          answer:
+            bm25Hits.length > 0
+              ? `Offline BM25 Search found ${bm25Hits.length} relevant email(s) across ${emails.length} messages (Cloud AI bypassed under AirgappedLocalOnly). Top match: "${bm25Hits[0].email.subject}".`
+              : `No offline keyword matches found across ${emails.length} indexed messages.`,
+          citedEmailIds: bm25Hits.map((h) => h.email.id),
+          confidence: bm25Hits.length > 0 ? 'high' : 'low',
+          threatsNeutralized: 0,
+          piiRedactedCount: 0,
+          model: 'bm25-local-offline',
+          localMatches: bm25Hits,
+        },
+        ...prev,
+      ]);
+      setQuery('');
+      setIsLoading(false);
+      return;
+    }
+
     try {
-      // Build grounded local context chunks from mailbox
-      const contextChunks = emails
-        .slice(0, 15)
+      const topEmails = bm25Hits.length > 0 ? bm25Hits.map((h) => h.email) : emails.slice(0, 12);
+      const contextChunks = topEmails
         .map(
           (m) =>
-            `[ID: ${m.id}]\nFrom: ${m.from.name} <${m.from.email}>\nDate: ${m.date}\nSubject: ${m.subject}\nBody: ${m.bodyPlain.slice(0, 600)}`
+            `[ID: ${m.id}]\nFrom: ${m.from.name} <${m.from.email}>\nDate: ${m.date}\nSubject: ${m.subject}\nBody: ${m.bodyPlain.slice(0, 700)}`
         )
         .join('\n\n---\n\n');
 
@@ -69,7 +100,8 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
       }>(
         'rag_qa',
         { instruction: activeQuery, text: contextChunks },
-        privacyMode
+        privacyMode,
+        hybridAiSettings
       );
 
       if (!res.data) {
@@ -85,6 +117,7 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
           threatsNeutralized: res.threatsNeutralized,
           piiRedactedCount: res.piiRedactedCount,
           model: res.model,
+          localMatches: bm25Hits,
         },
         ...prev,
       ]);
@@ -160,8 +193,30 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
             <ShieldCheck className="w-3.5 h-3.5" />
             <span>Prompt Injection Guard + PII Redaction ({privacyMode})</span>
           </span>
-          <span>Indexed: {Math.min(emails.length, 15)} messages</span>
+          <span>Indexed: {emails.length} messages (Full BM25 + Hybrid AI)</span>
         </div>
+
+        {/* Offline BM25 Instant Hits Card */}
+        {localInstantMatches.length > 0 && (
+          <div className="p-3.5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2 text-xs">
+            <div className="text-[11px] font-mono text-sky-300 uppercase tracking-wider">
+              Offline BM25 Index Matches ({localInstantMatches.length})
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {localInstantMatches.slice(0, 5).map((hit) => (
+                <button
+                  key={hit.email.id}
+                  onClick={() => onOpenEmail(hit.email)}
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px]"
+                >
+                  <FileText className="w-3 h-3 text-sky-400" />
+                  <span className="truncate max-w-[200px]">{hit.email.subject}</span>
+                  <span className="font-mono text-[10px] text-slate-500">({hit.score.toFixed(1)})</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Honest Error Banner */}
         {error && (

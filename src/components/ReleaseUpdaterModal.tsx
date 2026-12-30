@@ -85,6 +85,9 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
   const [digestLoading, setDigestLoading] = useState(false);
   const [digestError, setDigestError] = useState<string | null>(null);
   const [inputError, setInputError] = useState<string | null>(null);
+  const [checksumMap, setChecksumMap] = useState<Record<string, string> | null>(null);
+  const [checksumLoading, setChecksumLoading] = useState(false);
+  const [checksumError, setChecksumError] = useState<string | null>(null);
 
   React.useEffect(() => {
     setRepoInput(config.repo);
@@ -93,6 +96,8 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
   React.useEffect(() => {
     setDigest(null);
     setDigestError(null);
+    setChecksumMap(null);
+    setChecksumError(null);
   }, [checkResult.latest?.tag]);
 
   if (!isOpen) return null;
@@ -514,17 +519,47 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
                   </a>
                 )}
                 {classified.checksums && isSafeHttpsUrl(classified.checksums.downloadUrl) && (
-                  <a
-                    href={classified.checksums.downloadUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 font-mono text-[11px]"
+                  <button
+                    type="button"
+                    disabled={checksumLoading}
+                    onClick={async () => {
+                      setChecksumLoading(true);
+                      setChecksumError(null);
+                      try {
+                        const qs = new URLSearchParams({ url: classified.checksums!.downloadUrl });
+                        const res = await fetch(`/api/releases/verify-checksum?${qs.toString()}`);
+                        const json = await res.json().catch(() => ({}));
+                        if (!res.ok || !json.ok) {
+                          throw new Error(json.error || `HTTP ${res.status}`);
+                        }
+                        setChecksumMap(json.checksums || {});
+                      } catch (err: unknown) {
+                        setChecksumError(err instanceof Error ? err.message : 'Checksum fetch failed.');
+                      } finally {
+                        setChecksumLoading(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 font-mono text-[11px] disabled:opacity-50"
                   >
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>SHA256SUMS.txt</span>
-                  </a>
+                    {checksumLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />}
+                    <span>Verify SHA-256</span>
+                  </button>
                 )}
               </div>
+
+              {checksumError && <div className="text-[11px] text-red-300">{checksumError}</div>}
+
+              {checksumMap && (
+                <div className="p-2.5 rounded-lg bg-slate-900 border border-emerald-700/40 font-mono text-[10px] space-y-1">
+                  <div className="text-emerald-300 font-semibold">Official Release SHA-256 Checksums:</div>
+                  {Object.entries(checksumMap).map(([fname, hash]) => (
+                    <div key={fname} className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-slate-300">
+                      <span className="text-slate-100">{fname}</span>
+                      <span className="text-slate-400 break-all">{hash}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {digestError && <div className="text-[11px] text-red-300">{digestError}</div>}
 

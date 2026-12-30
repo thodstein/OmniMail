@@ -2,6 +2,23 @@ export type ProviderType = 'gmail' | 'exchange' | 'imap' | 'jmap' | 'maildir';
 
 export type ProxyRouting = 'direct' | 'socks5' | 'http' | 'sing-box';
 
+export type WorkspaceMode = 'vault' | 'live';
+
+export interface ImapSmtpConnectionConfig {
+  imapHost: string;
+  imapPort: number;
+  imapTls: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  username: string;
+}
+
+export interface JmapConnectionConfig {
+  sessionUrl: string;
+  username: string;
+}
+
 export interface Account {
   id: string;
   name: string;
@@ -15,18 +32,21 @@ export interface Account {
   quotaTotalMb: number;
   e2eeKeyFingerprint: string;
   isDefault?: boolean;
+  isLiveConnected?: boolean;
+  imapConfig?: ImapSmtpConnectionConfig;
+  jmapConfig?: JmapConnectionConfig;
 }
 
-export type EmailFolder = 
-  | 'inbox' 
-  | 'starred' 
-  | 'snoozed' 
-  | 'sent' 
-  | 'outbox' 
-  | 'drafts' 
-  | 'archive' 
-  | 'spam' 
-  | 'trash' 
+export type EmailFolder =
+  | 'inbox'
+  | 'starred'
+  | 'snoozed'
+  | 'sent'
+  | 'outbox'
+  | 'drafts'
+  | 'archive'
+  | 'spam'
+  | 'trash'
   | 'screener';
 
 export type EmailCategory = 'all' | 'primary' | 'transactions' | 'social' | 'newsletters' | 'personal' | 'alerts';
@@ -34,10 +54,15 @@ export type EmailCategory = 'all' | 'primary' | 'transactions' | 'social' | 'new
 export interface EmailAttachment {
   id: string;
   name: string;
+  fileName?: string;
   size: number; // in bytes
+  sizeBytes?: number;
   type: string;
+  mimeType?: string;
   cid?: string;
   isTnefExtracted?: boolean;
+  contentBase64?: string;
+  textContent?: string;
 }
 
 export interface SecurityRadar {
@@ -53,6 +78,8 @@ export interface SecurityRadar {
   isEncrypted: boolean;
   encryptionType?: 'OpenPGP' | 'S/MIME';
   keyFingerprint?: string;
+  pgpSigned?: boolean;
+  pgpSignatureValid?: boolean;
 }
 
 export interface ExtractedEntities {
@@ -66,6 +93,8 @@ export interface EmailMessage {
   id: string;
   threadId: string;
   accountId: string;
+  externalProvider?: 'gmail' | 'imap' | 'jmap';
+  externalId?: string;
   folder: EmailFolder;
   category: EmailCategory;
   isRead: boolean;
@@ -143,6 +172,8 @@ export interface PgpKey {
   created: string;
   isDefault: boolean;
   publicKeyArmored: string;
+  privateKeyArmored?: string;
+  hasPrivateKey?: boolean;
 }
 
 export interface CustomLabel {
@@ -155,7 +186,9 @@ export interface MailTask {
   id: string;
   title: string;
   sourceEmailId?: string;
+  emailId?: string;
   sourceSubject?: string;
+  emailSubject?: string;
   owner?: string;
   deadline?: string;
   priority: 'high' | 'medium' | 'low';
@@ -208,4 +241,3 @@ export interface ScheduledEmailItem {
   sendAt: string;
   status: 'scheduled' | 'sent' | 'cancelled';
 }
-

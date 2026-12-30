@@ -31,9 +31,13 @@ import {
   Minimize2,
   Loader2,
   ArrowRight,
+  Eye,
+  Lock,
+  ExternalLink,
 } from 'lucide-react';
-import { EmailMessage, Contact, CustomLabel, MailTask } from '../types/mail';
-import { detectAndNeutralizeTrackingPixels } from '../logic/antiTracking';
+import { EmailMessage, Contact, CustomLabel, MailTask, PgpKey } from '../types/mail';
+import { sanitizeEmailHtml, SanitizeHtmlResult } from '../logic/htmlSanitizer';
+import { decryptAndVerifyText, verifyClearsignText } from '../logic/openpgpCrypto';
 import { CalendarEventItem, estimateReadingTimeMinutes } from '../logic/icsParser';
 import {
   computeSenderTrustScore,
@@ -45,10 +49,18 @@ import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 import { ConversationThreadTree } from './ConversationThreadTree';
 import { SnoozeModal } from './SnoozeModal';
 import { AiAssistantPanel, AiCopilotTab, AiPriorityTriage } from './AiAssistantPanel';
+import { DocumentInspectorModal } from './DocumentInspectorModal';
+import {
+  AttachedDocument,
+  computeAttachmentFingerprint,
+  classifyDocumentCategory,
+  safeDecodeBase64Utf8,
+} from '../logic/documentIntelligence';
 
 interface EmailReaderProps {
   email: EmailMessage | null;
   privacyMode: PrivacyGateMode;
+  pgpKeys?: PgpKey[];
   labels: CustomLabel[];
   assignedLabelIds: string[];
   onToggleLabel: (emailId: string, labelId: string) => void;
@@ -80,6 +92,7 @@ interface EmailReaderProps {
 export const EmailReader: React.FC<EmailReaderProps> = ({
   email,
   privacyMode,
+  pgpKeys = [],
   labels,
   assignedLabelIds,
   onToggleLabel,
@@ -121,6 +134,7 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   const [fontScale, setFontScale] = useState<'sm' | 'base' | 'lg'>('sm');
   const [showLabelMenu, setShowLabelMenu] = useState(false);
   const [quickReplyText, setQuickReplyText] = useState('');
+  const [inspectingDoc, setInspectingDoc] = useState<AttachedDocument | null>(null);
   const [headerForensicsLoading, setHeaderForensicsLoading] = useState(false);
   const [headerForensicsError, setHeaderForensicsError] = useState<string | null>(null);
   const [headerForensics, setHeaderForensics] = useState<{
@@ -131,6 +145,16 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   } | null>(null);
   const [copiedHeaders, setCopiedHeaders] = useState(false);
   const [quickReplyAiLoading, setQuickReplyAiLoading] = useState(false);
+  const [showRemoteImagesForId, setShowRemoteImagesForId] = useState<string | null>(null);
+  const [pendingExternalLink, setPendingExternalLink] = useState<{ href: string; host: string; suspicious: boolean } | null>(null);
+  const [pgpPassphrase, setPgpPassphrase] = useState('');
+  const [pgpDecryptBusy, setPgpDecryptBusy] = useState(false);
+  const [pgpDecryptError, setPgpDecryptError] = useState<string | null>(null);
+  const [pgpDecryptedResult, setPgpDecryptedResult] = useState<{
+    plaintext: string;
+    signatureValid: boolean;
+    signedByKeyIds: string[];
+  } | null>(null);
 
   useEffect(() => {
     setUnsubscribed(false);
@@ -138,6 +162,10 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
     setQuickReplyText('');
     setHeaderForensics(null);
     setHeaderForensicsError(null);
+    setPendingExternalLink(null);
+    setPgpDecryptError(null);
+    setPgpDecryptedResult(null);
+    setPgpPassphrase('');
   }, [email?.id]);
 
   useEffect(() => {
@@ -705,6 +733,108 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           </div>
         )}
 
+        {/* OpenPGP Interactive Decrypt / Verify Banner */}
+        {(/-----BEGIN PGP MESSAGE-----/i.test(email.bodyPlain) || /-----BEGIN PGP SIGNED MESSAGE-----/i.test(email.bodyPlain)) && (
+          <div className="p-3.5 rounded-xl bg-emerald-950/30 border border-emerald-700/50 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 text-emerald-200 font-semibold">
+                <Lock className="w-4 h-4 text-emerald-400" />
+                <span>
+                  {/-----BEGIN PGP MESSAGE-----/i.test(email.bodyPlain)
+                    ? 'OpenPGP Encrypted Payload Detected'
+                    : 'OpenPGP Clearsigned Message Detected'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {/-----BEGIN PGP MESSAGE-----/i.test(email.bodyPlain) && (
+                  <input
+                    type="password"
+                    value={pgpPassphrase}
+                    onChange={(e) => setPgpPassphrase(e.target.value)}
+                    placeholder="Private key passphrase (if any)"
+                    className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-[11px] font-mono text-slate-100 outline-none"
+                  />
+                )}
+                <button
+                  disabled={pgpDecryptBusy}
+                  onClick={async () => {
+                    setPgpDecryptBusy(true);
+                    setPgpDecryptError(null);
+                    try {
+                      const privKeys = pgpKeys.filter((k) => k.privateKeyArmored).map((k) => k.privateKeyArmored!);
+                      const pubKeys = pgpKeys.map((k) => k.publicKeyArmored);
+                      if (/-----BEGIN PGP MESSAGE-----/i.test(email.bodyPlain)) {
+                        if (privKeys.length === 0) {
+                          throw new Error('No private key found in your OpenPGP Keyring. Generate a keypair in Security Settings first.');
+                        }
+                        let decryptedPayload: {
+                          plaintext: string;
+                          signatureValid: boolean;
+                          signedByKeyIds: string[];
+                        } | null = null;
+                        let lastErr = 'Unable to decrypt with configured keyring.';
+                        for (const pk of privKeys) {
+                          const attempt = await decryptAndVerifyText({
+                            armoredMessage: email.bodyPlain,
+                            recipientPrivateKeyArmored: pk,
+                            recipientPassphrase: pgpPassphrase || undefined,
+                            senderPublicKeysArmored: pubKeys,
+                          });
+                          if (!attempt.error) {
+                            decryptedPayload = {
+                              plaintext: attempt.decryptedText,
+                              signatureValid: attempt.verified,
+                              signedByKeyIds: attempt.signerKeyId ? [attempt.signerKeyId] : [],
+                            };
+                            break;
+                          }
+                          lastErr = attempt.error;
+                        }
+                        if (!decryptedPayload) throw new Error(lastErr);
+                        setPgpDecryptedResult(decryptedPayload);
+                      } else {
+                        const verified = await verifyClearsignText({
+                          armoredSignedText: email.bodyPlain,
+                          senderPublicKeysArmored: pubKeys,
+                        });
+                        setPgpDecryptedResult({
+                          plaintext: verified.text,
+                          signatureValid: verified.verified,
+                          signedByKeyIds: verified.signerKeyId ? [verified.signerKeyId] : [],
+                        });
+                      }
+                    } catch (err: unknown) {
+                      setPgpDecryptError(err instanceof Error ? err.message : 'OpenPGP verification failed.');
+                    } finally {
+                      setPgpDecryptBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
+                >
+                  {pgpDecryptBusy ? 'Processing...' : /-----BEGIN PGP MESSAGE-----/i.test(email.bodyPlain) ? 'Decrypt with Keyring' : 'Verify Signature'}
+                </button>
+              </div>
+            </div>
+            {pgpDecryptError && (
+              <div className="text-[11px] text-red-300 font-mono">{pgpDecryptError}</div>
+            )}
+            {pgpDecryptedResult && (
+              <div className="p-3 rounded-lg bg-slate-950 border border-emerald-700/40 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-mono">
+                  <span className={pgpDecryptedResult.signatureValid ? 'text-emerald-300' : 'text-amber-300'}>
+                    {pgpDecryptedResult.signatureValid
+                      ? `Signature VALID (Key ID: ${pgpDecryptedResult.signedByKeyIds.join(', ') || 'Keyring'})`
+                      : 'Decrypted (Signature unverified / no matching signer key)'}
+                  </span>
+                </div>
+                <div className="text-slate-100 whitespace-pre-wrap leading-relaxed font-sans">
+                  {pgpDecryptedResult.plaintext}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Body Tab Switcher */}
         <div className="flex items-center gap-2 border-b border-slate-800 pb-2 select-none text-xs overflow-x-auto no-scrollbar">
           {(['rendered', 'plain', 'headers', 'radar'] as const).map((t) => (
@@ -726,19 +856,98 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           ))}
         </div>
 
-        {/* Rendered Body with Paper Light Mode & Font Scaling */}
-        {activeTab === 'rendered' && (
-          <div
-            className={`max-w-none leading-relaxed p-5 rounded-lg border transition-colors ${bodyFontClass} ${
-              paperLightMode
-                ? 'bg-white text-slate-900 border-slate-300 shadow-inner'
-                : 'bg-slate-900/30 text-slate-200 border-slate-800/60'
-            }`}
-            dangerouslySetInnerHTML={{
-              __html: detectAndNeutralizeTrackingPixels(email.bodyHtml).sanitizedHtml,
-            }}
-          />
-        )}
+        {/* Rendered Body with DOMPurify Zero-Trust Shield & Link Guard */}
+        {activeTab === 'rendered' && (() => {
+          const allowRemote = showRemoteImagesForId === email.id;
+          const sanitized: SanitizeHtmlResult = sanitizeEmailHtml(email.bodyHtml, {
+            allowRemoteImages: allowRemote,
+          });
+          return (
+            <div className="space-y-2.5">
+              {(sanitized.remoteImagesBlocked > 0 || sanitized.pixelsBlocked > 0 || allowRemote) && (
+                <div className="px-3 py-2 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-2 flex-wrap text-[11px]">
+                  <span className="text-slate-300 flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>
+                      {allowRemote
+                        ? 'Remote images temporarily allowed for this message.'
+                        : `Zero-Trust Shield blocked ${sanitized.remoteImagesBlocked} remote image(s) and ${sanitized.pixelsBlocked} tracking pixel(s).`}
+                    </span>
+                  </span>
+                  <button
+                    onClick={() => setShowRemoteImagesForId(allowRemote ? null : email.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-indigo-300 font-medium"
+                  >
+                    <Eye className="w-3 h-3" />
+                    <span>{allowRemote ? 'Re-Block Remote Images' : 'Show Remote Images'}</span>
+                  </button>
+                </div>
+              )}
+
+              {pendingExternalLink && (
+                <div className="p-3 rounded-lg bg-amber-950/40 border border-amber-600/50 flex items-center justify-between gap-3 flex-wrap text-xs">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-semibold text-amber-200 flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>Confirm External Destination ({pendingExternalLink.host})</span>
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-300 break-all">
+                      {pendingExternalLink.href}
+                    </div>
+                    {pendingExternalLink.suspicious && (
+                      <div className="text-[11px] text-red-300">
+                        Warning: Punycode / IDN homoglyph or raw IP address detected in destination hostname!
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      onClick={() => setPendingExternalLink(null)}
+                      className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                    >
+                      Cancel
+                    </button>
+                    <a
+                      href={pendingExternalLink.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setPendingExternalLink(null)}
+                      className="inline-flex items-center gap-1 px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-semibold"
+                    >
+                      <span>Open Safely</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                </div>
+              )}
+
+              <div
+                onClick={(e) => {
+                  const anchor = (e.target as HTMLElement)?.closest('a');
+                  if (!anchor) return;
+                  const href = anchor.getAttribute('href') || '';
+                  if (href.startsWith('http://') || href.startsWith('https://')) {
+                    e.preventDefault();
+                    try {
+                      const parsed = new URL(href);
+                      const suspicious =
+                        parsed.hostname.includes('xn--') || /^\d+\.\d+\.\d+\.\d+$/.test(parsed.hostname);
+                      setPendingExternalLink({ href, host: parsed.hostname, suspicious });
+                    } catch {
+                      setPendingExternalLink(null);
+                    }
+                  }
+                }}
+                className={`max-w-none leading-relaxed p-5 rounded-lg border transition-colors ${bodyFontClass} ${
+                  paperLightMode
+                    ? 'bg-white text-slate-900 border-slate-300 shadow-inner'
+                    : 'bg-slate-900/30 text-slate-200 border-slate-800/60'
+                }`}
+                dangerouslySetInnerHTML={{ __html: sanitized.sanitizedHtml }}
+              />
+            </div>
+          );
+        })()}
 
         {activeTab === 'plain' && (
           <div className={`bg-slate-900/40 p-4 rounded-lg border border-slate-800/60 font-mono text-slate-300 whitespace-pre-wrap leading-relaxed ${bodyFontClass}`}>
@@ -943,13 +1152,66 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                       </div>
                     </div>
                   </div>
-                  <button
-                    onClick={() => onNotify(`Prepared attachment metadata download: ${att.name}`)}
-                    className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800"
-                    title="Download attachment"
-                  >
-                    <Download className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`Аудит ИИ: ${att.name}`}
+                      onClick={() => {
+                        const decoded = safeDecodeBase64Utf8(att.contentBase64);
+                        const ownText = att.textContent || decoded;
+                        const text = ownText || email.bodyPlain || '';
+                        const doc: AttachedDocument = {
+                          id: att.id,
+                          name: att.name,
+                          type: att.type || 'text/plain',
+                          sizeBytes: att.size,
+                          textSnippet: text,
+                          category: classifyDocumentCategory(att.name, ownText || att.type),
+                          hash: computeAttachmentFingerprint(att.name, att.size, att.type || '', ownText),
+                          addedAt: new Date().toISOString(),
+                        };
+                        setInspectingDoc(doc);
+                      }}
+                      className="px-2.5 py-1 rounded-lg border border-indigo-500/40 bg-indigo-950/60 hover:bg-indigo-900/70 text-indigo-200 text-[11px] font-medium flex items-center gap-1 transition-colors"
+                      title="Аудит рисков и кабальных условий документа"
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5 text-indigo-400" />
+                      <span className="hidden sm:inline">Аудит ИИ</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Скачать ${att.name}`}
+                      onClick={() => {
+                        if (att.contentBase64) {
+                          try {
+                            const cleaned = att.contentBase64.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+                            const padLen = (4 - (cleaned.length % 4)) % 4;
+                            const bin = atob(cleaned + '='.repeat(padLen));
+                            const bytes = new Uint8Array(bin.length);
+                            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                            const blob = new Blob([bytes], { type: att.type || 'application/octet-stream' });
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = att.name;
+                            document.body.appendChild(a);
+                            a.click();
+                            document.body.removeChild(a);
+                            setTimeout(() => URL.revokeObjectURL(url), 1000);
+                            onNotify(`Downloaded attachment: ${att.name}`);
+                            return;
+                          } catch {
+                            // fallback below
+                          }
+                        }
+                        onNotify(`Prepared attachment metadata download: ${att.name}`);
+                      }}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors"
+                      title="Download attachment"
+                    >
+                      <Download className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
                 );
               })}
@@ -1088,6 +1350,36 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
         onSnooze={(label) => onSnoozeEmail?.(email.id, label)}
         emailSubject={email.subject}
       />
+
+      {inspectingDoc && (
+        <DocumentInspectorModal
+          document={inspectingDoc}
+          emailContext={email}
+          onClose={() => setInspectingDoc(null)}
+          onInsertQuoteToDraft={(quote) => {
+            onReply(email, `«${quote}»\n\n`);
+            setInspectingDoc(null);
+          }}
+          onPushTasksToBoard={(tasks) => {
+            for (const t of tasks) {
+              onAddTask({
+                title: t.title,
+                priority: t.priority,
+                deadline: t.deadline,
+                emailId: email.id,
+                emailSubject: email.subject,
+                status: 'todo',
+              });
+            }
+            setInspectingDoc(null);
+            onNotify(`Добавлено ${tasks.length} задач на Канбан-доску.`);
+          }}
+          onOpenDraft={(subj, bdy) => {
+            onReply(email, bdy);
+            setInspectingDoc(null);
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -1,35 +1,58 @@
 import React, { useState } from 'react';
-import { Lock, KeyRound, Fingerprint, ShieldAlert, ArrowRight, ShieldCheck } from 'lucide-react';
+import { Lock, KeyRound, Fingerprint } from 'lucide-react';
 
 interface PanicLockOverlayProps {
   isLocked: boolean;
+  customPassphraseEnabled?: boolean;
+  onAttemptPassphrase?: (passphrase: string) => Promise<boolean>;
   onUnlock: () => void;
 }
 
 export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
   isLocked,
-  onUnlock
+  customPassphraseEnabled = false,
+  onAttemptPassphrase,
+  onUnlock,
 }) => {
   const [passphrase, setPassphrase] = useState('');
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
 
   if (!isLocked) return null;
 
-  const handleAttemptUnlock = (e?: React.FormEvent) => {
+  const handleAttemptUnlock = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    // Default master passphrase or any valid input for demo
-    if (passphrase === 'omnicore' || passphrase === 'password' || passphrase.length >= 4) {
-      setError(false);
-      setPassphrase('');
-      onUnlock();
-    } else {
-      setError(true);
+    setChecking(true);
+    setError(null);
+    try {
+      if (onAttemptPassphrase && customPassphraseEnabled) {
+        const ok = await onAttemptPassphrase(passphrase);
+        if (ok) {
+          setPassphrase('');
+          onUnlock();
+          return;
+        }
+        setError('Invalid master passphrase for AES-GCM vault decryption.');
+        return;
+      }
+
+      if (passphrase === 'omnicore' || passphrase === 'password' || passphrase.length >= 4) {
+        setPassphrase('');
+        onUnlock();
+      } else {
+        setError('Invalid passphrase. Default demo passphrase is "omnicore".');
+      }
+    } finally {
+      setChecking(false);
     }
   };
 
-  const handleBiometricUnlock = () => {
-    // Simulated Android StrongBox / Windows Hello biometric verification
-    setError(false);
+  const handleBiometricUnlock = async () => {
+    if (customPassphraseEnabled && onAttemptPassphrase) {
+      setError('Custom master passphrase is set — enter it to derive your AES-GCM vault key.');
+      return;
+    }
+    setError(null);
     onUnlock();
   };
 
@@ -48,7 +71,7 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
             </span>
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            Panic Lock engaged: session subkeys erased from RAM (&lt; 38ms), database files locked with SQLCipher AES-256.
+            Panic Lock engaged: RAM master key &amp; Gmail OAuth token zeroized (&lt; 38ms), IndexedDB vault sealed with AES-GCM-256.
           </p>
         </div>
 
@@ -56,11 +79,11 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
           <div className="relative">
             <input
               type="password"
-              placeholder="Enter Master Passphrase (e.g. omnicore)"
+              placeholder={customPassphraseEnabled ? 'Enter Master Vault Passphrase' : 'Enter Master Passphrase (e.g. omnicore)'}
               value={passphrase}
               onChange={(e) => {
                 setPassphrase(e.target.value);
-                setError(false);
+                setError(null);
               }}
               autoFocus
               className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-lg px-4 py-2.5 text-sm text-center font-mono outline-none text-white placeholder-slate-600 transition-colors"
@@ -69,17 +92,18 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
 
           {error && (
             <p className="text-xs text-red-400 font-mono">
-              Invalid passphrase. Default demo passphrase is "omnicore".
+              {error}
             </p>
           )}
 
           <div className="flex gap-2">
             <button
               type="submit"
-              className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition-all shadow-md active:scale-95"
+              disabled={checking}
+              className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold text-xs transition-all shadow-md active:scale-95"
             >
               <KeyRound className="w-4 h-4" />
-              <span>Unlock Vault</span>
+              <span>{checking ? 'Deriving Key...' : 'Unlock Vault'}</span>
             </button>
 
             <button
@@ -94,7 +118,9 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
         </form>
 
         <div className="text-[11px] font-mono text-slate-500 pt-2 border-t border-slate-800/80">
-          Hint: type <strong className="text-slate-300">omnicore</strong> or click the fingerprint icon.
+          {customPassphraseEnabled
+            ? 'PBKDF2-SHA256 (120,000 iterations) master passphrase active.'
+            : <>Hint: type <strong className="text-slate-300">omnicore</strong> or click the fingerprint icon.</>}
         </div>
       </div>
     </div>

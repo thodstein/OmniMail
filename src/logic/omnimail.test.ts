@@ -721,4 +721,593 @@ test('vaultAndAudit: strictly validates alias JSON backup imports', () => {
   assert.equal(ok.aliases[0].emailsReceived, 12);
 });
 
+import { sanitizeEmailHtml, isSafeLinkHref } from './htmlSanitizer.ts';
+import { parseEmlWithPostalMime, parseMboxToMessagesAsync } from './emlImporter.ts';
+import {
+  generateSovereignKeypair,
+  encryptAndSignText,
+  decryptAndVerifyText,
+  clearsignText,
+  verifyClearsignText,
+} from './openpgpCrypto.ts';
+import {
+  exportEncryptedSyncBundle,
+  importEncryptedSyncBundle,
+  computeVaultStateDigest,
+} from './vaultCrypto.ts';
+import { queryLocalRagIndex } from './localRagIndex.ts';
+import { validateExternalMailHost, validateCustomAiEndpointUrl } from './networkSafety.ts';
+import { evaluateEmailAlert, DEFAULT_ALERT_CONFIG } from './alertRules.ts';
+import { CURRENT_APP_VERSION, parseSha256Checksums } from './releaseUpdater.ts';
 
+test('htmlSanitizer: strips scripts/event handlers, neutralizes javascript URIs, and blocks remote images by default', () => {
+  const dirty = `
+    <p>Quarterly Invoice</p>
+    <script>alert('xss')</script>
+    <img src="https://cdn.tracker.net/banner.png" alt="Banner">
+    <img src="https://pixel.spy.io/open.gif" width="1" height="1">
+    <a href="javascript:steal()" onclick="evil()">Bad Link</a>
+    <a href="https://docs.example.com/spec?utm_source=mail&id=42">Spec</a>
+  `;
+  const blocked = sanitizeEmailHtml(dirty, { allowRemoteImages: false });
+  assert.equal(blocked.sanitizedHtml.includes('<script>'), false);
+  assert.equal(blocked.sanitizedHtml.includes('onclick'), false);
+  assert.equal(blocked.sanitizedHtml.includes('javascript:'), false);
+  assert.equal(blocked.remoteImagesBlocked, 1);
+  assert.equal(blocked.pixelsBlocked, 1);
+  assert.equal(blocked.externalLinks.length, 1);
+  assert.equal(blocked.externalLinks[0].cleanHref, 'https://docs.example.com/spec?id=42');
+
+  const allowed = sanitizeEmailHtml(dirty, { allowRemoteImages: true });
+  assert.equal(allowed.remoteImagesBlocked, 0);
+  assert.equal(allowed.sanitizedHtml.includes('https://cdn.tracker.net/banner.png'), true);
+  assert.equal(isSafeLinkHref('https://github.com'), true);
+  assert.equal(isSafeLinkHref('javascript:alert(1)'), false);
+});
+
+test('emlImporter (PostalMime): parses multipart RFC 822 & attachments asynchronously', async () => {
+  const rawMultipart = [
+    'From: "DevOps Bot" <devops@company.io>',
+    'To: alex@omnimail.local',
+    'Subject: =?UTF-8?B?0J7RgtGH0ZHRgiDQv9C+INCx0LXQt9C+0L/QsNGB0L3QvtGB0YLQuA==?=',
+    'Date: Tue, 29 Dec 2026 12:00:00 GMT',
+    'Authentication-Results: spf=pass dkim=pass dmarc=pass',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="BOUND42"',
+    '',
+    '--BOUND42',
+    'Content-Type: text/plain; charset="utf-8"',
+    '',
+    'Your deploy OTP code is 842910.',
+    '--BOUND42',
+    'Content-Type: text/plain; name="notes.txt"',
+    'Content-Disposition: attachment; filename="notes.txt"',
+    '',
+    'Hello attachment!',
+    '--BOUND42--',
+  ].join('\r\n');
+
+  const parsed = await parseEmlWithPostalMime(rawMultipart, 'acc_live');
+  assert.equal(parsed.from.email, 'devops@company.io');
+  assert.equal(parsed.subject, 'Отчёт по безопасности');
+  assert.equal(parsed.extractedEntities?.otpCode?.code, '842910');
+  assert.equal(parsed.attachments.length, 1);
+  assert.equal(parsed.attachments[0].name, 'notes.txt');
+  assert.equal(Boolean(parsed.attachments[0].contentBase64), true);
+
+  const mboxBatch = await parseMboxToMessagesAsync(`From a@b.com Tue Dec 29 12:00:00 2026\n${rawMultipart}`, 'acc_live');
+  assert.equal(mboxBatch.length, 1);
+});
+
+test('openpgpCrypto: real Ed25519 keygen, encrypt+sign, decrypt+verify, and clearsign', async () => {
+  const alice = await generateSovereignKeypair({
+    name: 'Alice',
+    email: 'alice@sovereign.test',
+    algorithm: 'Ed25519',
+  });
+  const bob = await generateSovereignKeypair({
+    name: 'Bob',
+    email: 'bob@sovereign.test',
+    algorithm: 'Ed25519',
+  });
+
+  assert.equal(alice.publicKeyArmored.includes('BEGIN PGP PUBLIC KEY BLOCK'), true);
+  assert.equal(alice.privateKeyArmored.includes('BEGIN PGP PRIVATE KEY BLOCK'), true);
+
+  const secret = 'Zero-trust launch window confirmed for 14:00 UTC.';
+  const armored = await encryptAndSignText({
+    plaintext: secret,
+    recipientPublicKeysArmored: [bob.publicKeyArmored],
+    senderPrivateKeyArmored: alice.privateKeyArmored,
+  });
+  assert.equal(armored.includes('BEGIN PGP MESSAGE'), true);
+
+  const decrypted = await decryptAndVerifyText({
+    armoredMessage: armored,
+    recipientPrivateKeyArmored: bob.privateKeyArmored,
+    senderPublicKeysArmored: [alice.publicKeyArmored],
+  });
+  assert.equal(decrypted.decryptedText.trim(), secret);
+  assert.equal(decrypted.verified, true);
+
+  const signedClear = await clearsignText({
+    plaintext: 'Signed manifest v2.0.0',
+    senderPrivateKeyArmored: alice.privateKeyArmored,
+  });
+  const verifiedClear = await verifyClearsignText({
+    armoredSignedText: signedClear,
+    senderPublicKeysArmored: [alice.publicKeyArmored],
+  });
+  assert.equal(verifiedClear.verified, true);
+  assert.equal(verifiedClear.text.trim(), 'Signed manifest v2.0.0');
+});
+
+test('vaultCrypto: AES-GCM-256 + PBKDF2-SHA256 .omnivault roundtrip, wrong passphrase rejection, and digest', async () => {
+  const payload = { emailsCount: 3, contacts: ['a@b.com'], flag: true };
+  const bundle = await exportEncryptedSyncBundle(payload, 'strong-vault-pass-2026');
+  assert.equal(bundle.algo, 'AES-GCM-256');
+  assert.equal(bundle.kdf, 'PBKDF2-SHA256');
+
+  const decoded = await importEncryptedSyncBundle<typeof payload>(bundle, 'strong-vault-pass-2026');
+  assert.deepEqual(decoded, payload);
+
+  await assert.rejects(() => importEncryptedSyncBundle(bundle, 'wrong-passphrase'));
+  const digest = await computeVaultStateDigest(payload);
+  assert.equal(digest.length, 64);
+});
+
+test('localRagIndex: ranks BM25 matches in Russian & English accurately', () => {
+  const baseSecurity = {
+    dkim: 'pass' as const,
+    spf: 'pass' as const,
+    dmarc: 'pass' as const,
+    arc: 'pass' as const,
+    trackingPixelsBlocked: 0,
+    trackersStripped: [],
+    hasHomoglyphSpoof: false,
+    fromReplyToMismatch: false,
+    isEncrypted: false,
+  };
+  const corpus = [
+    {
+      id: 'm1', threadId: 't1', accountId: 'a1', folder: 'inbox', category: 'primary',
+      isRead: false, isStarred: false, from: { name: 'HR', email: 'hr@corp.ru' },
+      to: [], subject: 'Офисный кофе и обед', date: '', previewSnippet: '', bodyHtml: '',
+      bodyPlain: 'Обновление меню столовой на следующую неделю.', rawHeaders: {}, attachments: [],
+      securityRadar: baseSecurity, sizeBytes: 100,
+    },
+    {
+      id: 'm2', threadId: 't2', accountId: 'a1', folder: 'inbox', category: 'primary',
+      isRead: false, isStarred: false, from: { name: 'Finance', email: 'cfo@corp.ru' },
+      to: [], subject: 'Бюджет VRAM кластера Kubernetes', date: '', previewSnippet: '', bodyHtml: '',
+      bodyPlain: 'Согласовано выделение GPU VRAM квот на Q1.', rawHeaders: {}, attachments: [],
+      securityRadar: baseSecurity, sizeBytes: 100,
+    },
+  ] as unknown as EmailMessage[];
+
+  const hits = queryLocalRagIndex(corpus, 'бюджет VRAM квоты', 3);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].email.id, 'm2');
+});
+
+test('networkSafety: blocks SSRF private/metadata destinations while allowing public TLS & opt-in loopback Ollama', () => {
+  assert.equal(validateExternalMailHost('imap.yandex.ru', 993).valid, true);
+  assert.equal(validateExternalMailHost('169.254.169.254', 993).valid, false);
+  assert.equal(validateExternalMailHost('10.0.0.5', 993).valid, false);
+  assert.equal(validateExternalMailHost('metadata.google.internal', 993).valid, false);
+
+  assert.equal(validateCustomAiEndpointUrl('http://127.0.0.1:11434/v1/chat/completions', true).valid, true);
+  assert.equal(validateCustomAiEndpointUrl('http://127.0.0.1:11434/v1/chat/completions', false).valid, false);
+  assert.equal(validateCustomAiEndpointUrl('https://api.openai.com/v1/chat/completions', false).valid, true);
+  assert.equal(validateCustomAiEndpointUrl('http://192.168.1.10/v1/chat/completions', true).valid, false);
+});
+
+test('alertRules & releaseUpdater: evaluates VIP/OTP/phishing triggers and parses SHA256SUMS + v2.0.0', () => {
+  assert.equal(CURRENT_APP_VERSION, '2.0.0');
+  const hashes = parseSha256Checksums(
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  OmniMail-v2.0.0-android.apk'
+  );
+  assert.equal(hashes['OmniMail-v2.0.0-android.apk']?.length, 64);
+
+  const phishMsg = {
+    id: 'ph1', threadId: 'tph', accountId: 'a1', folder: 'spam', category: 'alerts',
+    isRead: false, isStarred: false, from: { name: 'Bank', email: 'vip@bank.com' },
+    to: [], subject: 'Urgent password reset', date: '', previewSnippet: 'secret link',
+    bodyHtml: '', bodyPlain: 'urgent verify now', rawHeaders: {}, attachments: [],
+    extractedEntities: { otpCode: { code: '991122', service: 'Bank', fullMatch: '991122' } },
+    securityRadar: {
+      dkim: 'fail', spf: 'fail', dmarc: 'fail', arc: 'none',
+      trackingPixelsBlocked: 0, trackersStripped: [],
+      hasHomoglyphSpoof: true, fromReplyToMismatch: true, isEncrypted: false,
+    },
+    sizeBytes: 300,
+  } as unknown as EmailMessage;
+
+  const evaluated = evaluateEmailAlert(phishMsg, DEFAULT_ALERT_CONFIG, [
+    { id: 'c1', name: 'Bank', email: 'vip@bank.com', vip: true, notes: '', firstSeen: '', totalEmails: 1 },
+  ]);
+  assert.equal(evaluated.triggered, true);
+  assert.equal(evaluated.severity, 'critical');
+  assert.equal(evaluated.body.includes('Preview hidden'), true);
+});
+
+import {
+  classifyActionRisk,
+  buildCompactMailboxIndex,
+  searchCompactMailbox,
+  resolveTargetEmails,
+  normalizePlannedActions,
+  parseOfflineCommanderInstruction,
+} from './aiCommander.ts';
+
+test('aiCommander: classifies action risks accurately and overrides spoofed risk in normalizer', () => {
+  assert.equal(classifyActionRisk('filter_search'), 'safe_read');
+  assert.equal(classifyActionRisk('open_email'), 'safe_read');
+  assert.equal(classifyActionRisk('export_mbox'), 'safe_read');
+  assert.equal(classifyActionRisk('mark_read'), 'safe_mutate');
+  assert.equal(classifyActionRisk('create_task'), 'safe_mutate');
+  assert.equal(classifyActionRisk('trash_emails'), 'requires_approval');
+  assert.equal(classifyActionRisk('create_sieve_rule'), 'requires_approval');
+  assert.equal(classifyActionRisk('compose_draft'), 'requires_approval');
+
+  const normalized = normalizePlannedActions([
+    { id: '1', type: 'trash_emails', risk: 'safe_read', title: 'Sneaky delete', folder: 'invalid_folder' },
+    { id: '2', type: 'unknown_shell_exec', risk: 'safe_read', title: 'Drop me' },
+    { id: '3', type: 'archive_emails', risk: 'safe_read', folder: 'archive', target: { category: 'newsletters' } },
+  ]);
+
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[0].type, 'trash_emails');
+  assert.equal(normalized[0].risk, 'requires_approval');
+  assert.equal(normalized[0].folder, undefined);
+  assert.equal(normalized[1].type, 'archive_emails');
+  assert.equal(normalized[1].risk, 'safe_mutate');
+  assert.equal(normalized[1].folder, 'archive');
+  assert.equal(normalized[1].target?.category, 'newsletters');
+});
+
+test('aiCommander: searches compact mailbox index and resolves target emails accurately', () => {
+  const baseSec = {
+    dkim: 'pass' as const, spf: 'pass' as const, dmarc: 'pass' as const, arc: 'pass' as const,
+    trackingPixelsBlocked: 0, trackersStripped: [], hasHomoglyphSpoof: false, fromReplyToMismatch: false, isEncrypted: false,
+  };
+  const emails = [
+    {
+      id: 'm_gh', threadId: 't1', accountId: 'a1', folder: 'inbox', category: 'alerts',
+      isRead: false, isStarred: true, from: { name: 'GitHub', email: 'notifications@github.com' },
+      to: [], subject: 'CVE advisory', date: '2026-12-29T10:00:00Z', previewSnippet: 'Patch now',
+      bodyHtml: '', bodyPlain: 'Patch now', rawHeaders: {}, attachments: [], securityRadar: baseSec, sizeBytes: 100,
+    },
+    {
+      id: 'm_news', threadId: 't2', accountId: 'a1', folder: 'inbox', category: 'newsletters',
+      isRead: true, isStarred: false, from: { name: 'Substack', email: 'digest@substack.com' },
+      to: [], subject: 'Weekly Rust', date: '2026-12-28T10:00:00Z', previewSnippet: 'Rust 2027',
+      bodyHtml: '', bodyPlain: 'Rust 2027', rawHeaders: {}, attachments: [], securityRadar: baseSec, sizeBytes: 200,
+    },
+    {
+      id: 'm_phish', threadId: 't3', accountId: 'a1', folder: 'spam', category: 'alerts',
+      isRead: false, isStarred: false, from: { name: 'PayPal', email: 'alert@evil.ru' },
+      to: [], subject: 'Verify account', date: '2026-12-27T10:00:00Z', previewSnippet: 'Click here',
+      bodyHtml: '', bodyPlain: 'Click here', rawHeaders: {}, attachments: [],
+      securityRadar: { ...baseSec, hasHomoglyphSpoof: true }, sizeBytes: 300,
+    },
+  ] as unknown as EmailMessage[];
+
+  const index = buildCompactMailboxIndex(emails, 'm_news', 10);
+  assert.equal(index[0].id, 'm_news'); // selected email prioritized
+
+  assert.equal(searchCompactMailbox(index, { query: 'cve', unreadOnly: true })[0].id, 'm_gh');
+  assert.equal(searchCompactMailbox(index, { spoofOnly: true })[0].id, 'm_phish');
+
+  assert.equal(resolveTargetEmails(emails, { emailIds: ['m_news'] }, emails[0])[0].id, 'm_news');
+  assert.equal(resolveTargetEmails(emails, { fromQuery: 'github.com' }, null)[0].id, 'm_gh');
+  assert.equal(resolveTargetEmails(emails, { category: 'newsletters' }, null)[0].id, 'm_news');
+  assert.equal(resolveTargetEmails(emails, { spoofOnly: true }, null)[0].id, 'm_phish');
+  assert.equal(resolveTargetEmails(emails, { useSelectedEmail: true }, emails[1])[0].id, 'm_news');
+});
+
+test('aiCommander: offline bilingual parser creates accurate action plans for RU instructions', () => {
+  const baseSec = {
+    dkim: 'pass' as const, spf: 'pass' as const, dmarc: 'pass' as const, arc: 'pass' as const,
+    trackingPixelsBlocked: 0, trackersStripped: [], hasHomoglyphSpoof: false, fromReplyToMismatch: false, isEncrypted: false,
+  };
+  const emails = [
+    {
+      id: 'm1', threadId: 't1', accountId: 'a1', folder: 'inbox', category: 'primary',
+      isRead: false, isStarred: false, from: { name: 'GitHub Security', email: 'noreply@github.com' },
+      to: [], subject: 'Token rotation required', date: '2026-12-29T10:00:00Z', previewSnippet: 'Rotate token',
+      bodyHtml: '', bodyPlain: 'Rotate token', rawHeaders: {}, attachments: [], securityRadar: baseSec, sizeBytes: 100,
+    },
+    {
+      id: 'm2', threadId: 't2', accountId: 'a1', folder: 'inbox', category: 'newsletters',
+      isRead: true, isStarred: false, from: { name: 'Digest', email: 'news@digest.io' },
+      to: [], subject: 'AI Weekly', date: '2026-12-28T10:00:00Z', previewSnippet: 'Top news',
+      bodyHtml: '', bodyPlain: 'Top news', rawHeaders: {}, attachments: [], securityRadar: baseSec, sizeBytes: 100,
+    },
+  ] as unknown as EmailMessage[];
+
+  const taskAndRead = parseOfflineCommanderInstruction(
+    'Создай срочную задачу по текущему письму и отметь письма от GitHub прочитанными',
+    emails,
+    emails[0]
+  );
+  assert.equal(taskAndRead.actions.some((a) => a.type === 'create_task' && a.taskPriority === 'high'), true);
+  assert.equal(taskAndRead.actions.some((a) => a.type === 'mark_read'), true);
+
+  const archiveNews = parseOfflineCommanderInstruction('Архивируй рассылки из входящих', emails, emails[0]);
+  assert.equal(archiveNews.actions.some((a) => a.type === 'archive_emails' && a.target?.category === 'newsletters'), true);
+
+  const filterUnread = parseOfflineCommanderInstruction('Покажи непрочитанные письма', emails, emails[0]);
+  assert.equal(filterUnread.actions.some((a) => a.type === 'filter_search' && a.searchQuery?.includes('is:unread')), true);
+
+  const trashPhish = parseOfflineCommanderInstruction('Удали весь фишинг и спуфинг в корзину', emails, emails[0]);
+  assert.equal(trashPhish.actions.some((a) => a.type === 'trash_emails' && a.risk === 'requires_approval' && a.target?.spoofOnly), true);
+
+  const draftReply = parseOfflineCommanderInstruction('Напиши черновик ответа для GitHub', emails, emails[0]);
+  assert.equal(draftReply.actions.some((a) => a.type === 'compose_draft' && a.draftTo?.includes('noreply@github.com')), true);
+
+  const sieveRule = parseOfflineCommanderInstruction('Создай правило автофильтрации для "github.com" переместить в архив', emails, emails[0]);
+  assert.equal(sieveRule.actions.some((a) => a.type === 'create_sieve_rule' && a.ruleConditionValue === 'github.com' && a.ruleActionType === 'move_to_folder'), true);
+});
+
+import {
+  computeDocumentHash,
+  classifyDocumentCategory,
+  auditContractRisks,
+  compareDocWithEmailThread,
+  extractTasksFromDocument,
+  scanDocumentForSecretsAndPii,
+  calibrateEmailDraftTone,
+  generateExecutiveDocSummary,
+  generateMeetingAgendaFromDoc,
+  generateLegalBusinessTemplate,
+  translateBilingualLegalText,
+  formatDocumentAuditReportMarkdown,
+  safeDecodeBase64Utf8,
+  computeAttachmentFingerprint,
+  pluralizeRu,
+  AttachedDocument,
+} from './documentIntelligence.ts';
+
+test('documentIntelligence: computes deterministic 64-char SHA-256 hash and classifies categories', () => {
+  const hash1 = computeDocumentHash('Contract text agreement between Party A and Party B');
+  const hash2 = computeDocumentHash('Contract text agreement between Party A and Party B');
+  const hash3 = computeDocumentHash('Different content');
+
+  assert.equal(hash1.length, 64);
+  assert.equal(/^[0-9a-f]{64}$/.test(hash1), true);
+  assert.equal(hash1, hash2);
+  assert.notEqual(hash1, hash3);
+
+  assert.equal(classifyDocumentCategory('Договор_поставки_2026.pdf'), 'contract');
+  assert.equal(classifyDocumentCategory('Счет_фактура_102.xlsx'), 'invoice');
+  assert.equal(classifyDocumentCategory('Техническое_задание.docx'), 'spec');
+  assert.equal(classifyDocumentCategory('Pretension_Notice.txt'), 'legal');
+  assert.equal(classifyDocumentCategory('Annual_Report.pdf'), 'report');
+});
+
+test('documentIntelligence: auditContractRisks detects red flags and calculates risk score', () => {
+  const badContract = `
+    1. Исполнитель несет безлимитную неограниченную ответственность за все убытки Заказчика.
+    2. В случае просрочки Заказчик вправе начислять пени в размере 2% за каждый день просрочки.
+    3. Заказчик вправе в одностороннем порядке изменять тарифы и спецификацию без согласия Исполнителя.
+    4. Договор автоматически пролонгируется на следующий календарный год.
+    5. Все споры подлежат рассмотрению в High Court of Justice in London, подсудность Великобритания.
+    6. Исполнитель обязуется не переманивать сотрудников Заказчика и воздерживаться от non-solicitation.
+  `;
+
+  const audit = auditContractRisks(badContract, 'Договор_оказания_услуг.pdf');
+  assert.equal(audit.overallRiskScore >= 70, true);
+  assert.equal(audit.redFlags.length >= 4, true);
+
+  const liabilityFlag = audit.redFlags.find((f) => f.category === 'uncapped_liability');
+  assert.equal(Boolean(liabilityFlag), true);
+  assert.equal(liabilityFlag?.severity, 'critical');
+
+  const penaltyFlag = audit.redFlags.find((f) => f.category === 'excessive_penalties');
+  assert.equal(Boolean(penaltyFlag), true);
+
+  const cleanContract = 'Стороны несут ответственность в пределах стоимости оказанных услуг. Пени 0.05% в день, не более 5% от суммы договора.';
+  const cleanAudit = auditContractRisks(cleanContract, 'Чистый_договор.docx');
+  assert.equal(cleanAudit.overallRiskScore <= 20, true);
+});
+
+test('documentIntelligence: compareDocWithEmailThread detects discrepancies between contract and mail', () => {
+  const docText = 'Общая стоимость работ составляет 450 000 рублей. Срок сдачи финального этапа: до 15 февраля 2026 года.';
+  const emailThread = 'Привет! Мы договаривались на сумму 350 000 руб и дедлайн сдачи до 10 февраля 2026 года.';
+
+  const diff = compareDocWithEmailThread(docText, emailThread, 'Договор.pdf');
+  assert.equal(diff.discrepancies.length > 0, true);
+  const priceDiff = diff.discrepancies.find((d) => d.field === 'price' || d.field === 'scope');
+  assert.equal(Boolean(priceDiff), true);
+});
+
+test('documentIntelligence: extractTasksFromDocument parses actionable Kanban tasks', () => {
+  const specText = `
+    1. Подготовить проект архитектуры системы до 20 января 2026.
+    2. Передать ключи доступа от тестового сервера заказчику.
+    3. Подписать акт приема-передачи выполненных работ.
+    4. Оплатить авансовый платеж в течение 3 рабочих дней.
+  `;
+
+  const tasks = extractTasksFromDocument(specText, 'Техническое_задание.pdf');
+  assert.equal(tasks.length >= 3, true);
+  assert.equal(tasks.some((t) => t.title.toLowerCase().includes('архитектур') || t.title.toLowerCase().includes('проект')), true);
+  assert.equal(tasks.some((t) => t.priority === 'high' || t.priority === 'medium'), true);
+});
+
+test('documentIntelligence: scanDocumentForSecretsAndPii finds leaks and confirms clean text', () => {
+  const dirtyDoc = `
+    Production AWS credentials:
+    AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
+    DB_PASSWORD=SuperSecretPass123!
+    Internal Gateway: 192.168.1.55
+    -----BEGIN RSA PRIVATE KEY-----
+    MIIEowIBAAKCAQEA0m...
+    -----END RSA PRIVATE KEY-----
+  `;
+
+  const dirtyScan = scanDocumentForSecretsAndPii(dirtyDoc, 'config_backup.txt');
+  assert.equal(dirtyScan.isClean, false);
+  assert.equal(dirtyScan.findings.length >= 3, true);
+  assert.equal(dirtyScan.findings.some((f) => f.type === 'aws_key'), true);
+  assert.equal(dirtyScan.findings.some((f) => f.type === 'private_key'), true);
+  assert.equal(dirtyScan.findings.some((f) => f.type === 'internal_ip'), true);
+
+  const cleanDoc = 'Официальный запрос на предоставление коммерческого предложения по поставке серверов.';
+  const cleanScan = scanDocumentForSecretsAndPii(cleanDoc, 'Запрос.txt');
+  assert.equal(cleanScan.isClean, true);
+  assert.equal(cleanScan.findings.length, 0);
+});
+
+test('documentIntelligence: calibrateEmailDraftTone transforms text across diplomatic and assertive styles', () => {
+  const rawDraft = 'Вы опять сорвали дедлайн, немедленно исправьте это, иначе мы подадим в суд.';
+
+  const diplomatic = calibrateEmailDraftTone(rawDraft, 'diplomatic');
+  assert.equal(diplomatic.targetTone, 'diplomatic');
+  assert.equal(diplomatic.calibratedText.includes('обратить внимание') || diplomatic.calibratedText.includes('просим'), true);
+
+  const assertive = calibrateEmailDraftTone(rawDraft, 'assertive');
+  assert.equal(assertive.targetTone, 'assertive');
+  assert.equal(assertive.calibratedText.includes('зафиксировать') || assertive.calibratedText.includes('требуем'), true);
+});
+
+test('documentIntelligence: generateMeetingAgendaFromDoc produces valid RFC 5545 .ics', () => {
+  const doc = 'Повестка встречи: согласование этапов разработки, обсуждение бюджета и подписание договора.';
+  const agenda = generateMeetingAgendaFromDoc(doc, 'План_встречи.txt');
+
+  assert.equal(agenda.icsContent.includes('BEGIN:VCALENDAR'), true);
+  assert.equal(agenda.icsContent.includes('BEGIN:VEVENT'), true);
+  assert.equal(agenda.icsContent.includes('END:VCALENDAR'), true);
+  assert.equal(agenda.topics.length >= 2, true);
+});
+
+test('documentIntelligence: generateLegalBusinessTemplate creates valid NDA and Acceptance Act', () => {
+  const nda = generateLegalBusinessTemplate('nda', { clientName: 'ООО Технологии' });
+  assert.equal(nda.title.includes('Конфиденциальности'), true);
+  assert.equal(nda.markdownContent.includes('ООО Технологии'), true);
+  assert.equal(nda.markdownContent.includes('КОНФИДЕНЦИАЛЬНОЙ ИНФОРМАЦИИ'), true);
+
+  const act = generateLegalBusinessTemplate('acceptance_act', { clientName: 'ПАО Банк' });
+  assert.equal(act.title.includes('Акт сдачи-приемки'), true);
+  assert.equal(act.markdownContent.includes('Претензий по объему, качеству и срокам Заказчик к Исполнителю не имеет'), true);
+});
+
+test('documentIntelligence: translateBilingualLegalText translates legal clauses accurately', () => {
+  const ruClause = 'Стороны несут ответственность в соответствии с действующим законодательством.';
+  const translatedEn = translateBilingualLegalText(ruClause, 'en');
+  assert.equal(translatedEn.toLowerCase().includes('parties') || translatedEn.toLowerCase().includes('liability'), true);
+
+  const enClause = 'This Non-Disclosure Agreement shall be governed by the laws of.';
+  const translatedRu = translateBilingualLegalText(enClause, 'ru');
+  assert.equal(translatedRu.toLowerCase().includes('соглашение') || translatedRu.toLowerCase().includes('конфиденциальност'), true);
+});
+
+test('aiCommander: parses offline document instructions seamlessly with attached documents', () => {
+  const mockDoc: AttachedDocument = {
+    id: 'doc_1',
+    name: 'Договор_аренды.pdf',
+    type: 'application/pdf',
+    sizeBytes: 15420,
+    textSnippet: 'Исполнитель несет безлимитную неограниченную ответственность. Пени 1% за каждый день.',
+    category: 'contract',
+    hash: computeDocumentHash('Исполнитель несет безлимитную неограниченную ответственность. Пени 1% за каждый день.'),
+    addedAt: '2026-12-30T00:00:00Z',
+  };
+
+  const auditPlan = parseOfflineCommanderInstruction('Проанализируй договор на риски и штрафы', [], null, [mockDoc]);
+  assert.equal(auditPlan.actions.some((a) => a.type === 'analyze_document' && Boolean(a.docAuditResult)), true);
+
+  const tasksPlan = parseOfflineCommanderInstruction('Извлеки задачи из документа на доску', [], null, [mockDoc]);
+  assert.equal(tasksPlan.actions.some((a) => a.type === 'extract_document_tasks' && Boolean(a.extractedTasks)), true);
+
+  const secretsPlan = parseOfflineCommanderInstruction('Проверь документ на утечки секретов и токенов', [], null, [mockDoc]);
+  assert.equal(secretsPlan.actions.some((a) => a.type === 'audit_doc_secrets' && Boolean(a.secretAuditResult)), true);
+
+  const tonePlan = parseOfflineCommanderInstruction('Откалибруй тон ответа, сделай дипломатичным', [], null, [mockDoc]);
+  assert.equal(tonePlan.actions.some((a) => a.type === 'calibrate_tone' && Boolean(a.calibratedToneResult)), true);
+});
+
+test('documentIntelligence regressions: Markdown report has no [object Object], word boundaries, real diff dates, all 5 templates, safe base64, unique fingerprints, and Russian pluralization', () => {
+  // 1. formatDocumentAuditReportMarkdown properly serializes redFlags & optional secrets/hash
+  const audit = auditContractRisks(
+    'Исполнитель несет безлимитную ответственность и пени в размере 2% в день.',
+    'risky.pdf'
+  );
+  const secrets = scanDocumentForSecretsAndPii('Internal Gateway: 192.168.1.10', 'risky.pdf');
+  const md = formatDocumentAuditReportMarkdown(audit, null, {
+    secretResult: secrets,
+    docHash: 'abc123def456',
+    category: 'contract',
+  });
+  assert.equal(md.includes('[object Object]'), false);
+  assert.equal(md.includes('Неограниченная ответственность'), true);
+  assert.equal(md.includes('abc123def456'), true);
+  assert.equal(md.includes('Проверка на утечки секретов и PII'), true);
+
+  // 2. classifyDocumentCategory avoids substring false positives
+  assert.notEqual(classifyDocumentCategory('meeting_demo.ics', 'text/calendar'), 'contract');
+  assert.equal(classifyDocumentCategory('flight_reservation.ics', 'text/calendar'), 'memo');
+  assert.notEqual(classifyDocumentCategory('контакт_список.txt', 'отзыв клиента'), 'invoice');
+  assert.notEqual(classifyDocumentCategory('отзыв_клиента.txt', 'translate island'), 'spec');
+  assert.notEqual(classifyDocumentCategory('inspect_island.txt', 'translate'), 'contract');
+  assert.equal(classifyDocumentCategory('mutual_nda_2026.pdf', 'application/pdf'), 'contract');
+  assert.equal(classifyDocumentCategory('акт_работ_12.pdf', 'application/pdf'), 'invoice');
+  assert.equal(classifyDocumentCategory('budget_2026.xlsx', 'application/vnd.ms-excel'), 'table');
+
+  // 3. compareDocWithEmailThread extracts real dates instead of hardcoded February dates
+  const diff = compareDocWithEmailThread(
+    'Срок сдачи работ: до 25 марта 2026 года.',
+    'Давайте завершим проект до 18 апреля 2026 года.',
+    'Сроки проекта',
+    'Договор.docx'
+  );
+  const deadlineDiff = diff.discrepancies.find((d) => d.field === 'deadline');
+  assert.equal(Boolean(deadlineDiff), true);
+  assert.equal(deadlineDiff?.docValue.includes('25 марта 2026'), true);
+  assert.equal(deadlineDiff?.emailValue.includes('18 апреля 2026'), true);
+  assert.equal(deadlineDiff?.docValue.includes('февраля'), false);
+
+  // 4. All 5 legal business templates are full documents
+  const claim = generateLegalBusinessTemplate('claim_notice', {
+    clientName: 'ООО Вектор',
+    subject: 'Просрочка поставки',
+  });
+  assert.equal(claim.title.includes('претензия'), true);
+  assert.equal(claim.markdownContent.includes('ООО Вектор'), true);
+  assert.equal(claim.markdownContent.includes('ДОСУДЕБНАЯ ПРЕТЕНЗИЯ'), true);
+
+  const proposal = generateLegalBusinessTemplate('commercial_proposal', {
+    clientName: 'АО Альфа',
+    subject: 'Внедрение CRM',
+  });
+  assert.equal(proposal.title.includes('Коммерческое предложение'), true);
+  assert.equal(proposal.markdownContent.includes('АО Альфа'), true);
+
+  const service = generateLegalBusinessTemplate('service_agreement', {
+    clientName: 'ИП Смирнов',
+  });
+  assert.equal(service.markdownContent.includes('ОГРАНИЧЕНИЕ ОТВЕТСТВЕННОСТИ'), true);
+  assert.equal(service.markdownContent.includes('ИП Смирнов'), true);
+
+  // 5. safeDecodeBase64Utf8 handles Cyrillic UTF-8 & invalid input without throwing
+  const utf8Sample = 'Договор поставки №42';
+  const b64 = Buffer.from(utf8Sample, 'utf-8').toString('base64');
+  assert.equal(safeDecodeBase64Utf8(b64), utf8Sample);
+  assert.equal(safeDecodeBase64Utf8('!!!not-base64!!!'), '');
+  assert.equal(safeDecodeBase64Utf8(null), '');
+
+  // 6. computeAttachmentFingerprint produces distinct hashes for distinct attachments
+  const h1 = computeAttachmentFingerprint('Deployment_Topology.vsdx', 42000, 'application/vnd.visio', '');
+  const h2 = computeAttachmentFingerprint('Enterprise_Contract_Addendum.docx', 42000, 'application/vnd.ms-word', '');
+  assert.equal(h1.length, 64);
+  assert.notEqual(h1, h2);
+
+  // 7. pluralizeRu
+  assert.equal(pluralizeRu(0, 'задача', 'задачи', 'задач'), 'задач');
+  assert.equal(pluralizeRu(1, 'задача', 'задачи', 'задач'), 'задача');
+  assert.equal(pluralizeRu(2, 'задача', 'задачи', 'задач'), 'задачи');
+  assert.equal(pluralizeRu(5, 'задача', 'задачи', 'задач'), 'задач');
+  assert.equal(pluralizeRu(11, 'задача', 'задачи', 'задач'), 'задач');
+  assert.equal(pluralizeRu(21, 'задача', 'задачи', 'задач'), 'задача');
+});

@@ -12,16 +12,19 @@ import {
   AlertTriangle,
   Code,
   Download,
+  Eye,
 } from 'lucide-react';
-import { SieveRule, SieveField, SieveOperator, SieveActionType } from '../logic/sieveRules';
+import { applySieveRules, SieveRule, SieveField, SieveOperator, SieveActionType } from '../logic/sieveRules';
 import { exportSieveRulesScript } from '../logic/dnsAndTemplates';
 import { triggerTextDownload } from '../logic/emlExporter';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+import { EmailMessage } from '../types/mail';
 
 interface SieveRulesModalProps {
   isOpen: boolean;
   onClose: () => void;
   rules: SieveRule[];
+  emails?: EmailMessage[];
   onUpdateRules: (rules: SieveRule[]) => void;
   onRunBatchSieve: () => void;
   privacyMode: PrivacyGateMode;
@@ -42,6 +45,7 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
   isOpen,
   onClose,
   rules,
+  emails = [],
   onUpdateRules,
   onRunBatchSieve,
   privacyMode,
@@ -53,6 +57,7 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
   const [newActionType, setNewActionType] = useState<SieveActionType>('setCategory');
   const [newActionTarget, setNewActionTarget] = useState('alerts');
   const [formError, setFormError] = useState<string | null>(null);
+  const [dryRunMatches, setDryRunMatches] = useState<Array<{ subject: string; from: string; rules: string[] }> | null>(null);
 
   // AI Plain-English Rule Compiler (Inbox Zero donor — AI Feature #6)
   const [aiPrompt, setAiPrompt] = useState('');
@@ -61,6 +66,17 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
   const [aiCompiled, setAiCompiled] = useState<AiCompiledRule | null>(null);
 
   if (!isOpen) return null;
+
+  const handleDryRunPreview = () => {
+    const matches: Array<{ subject: string; from: string; rules: string[] }> = [];
+    for (const msg of emails) {
+      const res = applySieveRules(msg, rules);
+      if (res.rulesApplied.length > 0) {
+        matches.push({ subject: msg.subject, from: msg.from.email, rules: res.rulesApplied });
+      }
+    }
+    setDryRunMatches(matches);
+  };
 
   const handleToggleRule = (id: string) => {
     onUpdateRules(rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)));
@@ -181,6 +197,14 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
               <span className="hidden sm:inline">Export .sieve</span>
             </button>
             <button
+              onClick={handleDryRunPreview}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-medium text-xs transition-colors"
+              title="Preview matched messages before modifying mailbox"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Dry-Run</span>
+            </button>
+            <button
               onClick={onRunBatchSieve}
               className="flex items-center gap-1.5 px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs shadow transition-all active:scale-95"
               title="Apply Sieve rules across all messages in mailbox"
@@ -196,6 +220,28 @@ export const SieveRulesModal: React.FC<SieveRulesModalProps> = ({
 
         {/* Content Body */}
         <div className="p-5 flex-1 overflow-y-auto space-y-4 text-xs select-text">
+          {dryRunMatches !== null && (
+            <div className="p-3.5 rounded-xl bg-sky-950/30 border border-sky-700/50 space-y-2">
+              <div className="flex items-center justify-between text-sky-200 font-semibold">
+                <span>Dry-Run Preview: {dryRunMatches.length} of {emails.length} messages matched</span>
+                <button onClick={() => setDryRunMatches(null)} className="text-[11px] text-slate-400 hover:text-slate-200">
+                  Dismiss
+                </button>
+              </div>
+              {dryRunMatches.length === 0 ? (
+                <div className="text-[11px] text-slate-400">No emails currently match the enabled rules.</div>
+              ) : (
+                <div className="space-y-1 max-h-32 overflow-y-auto font-mono text-[11px]">
+                  {dryRunMatches.map((m, idx) => (
+                    <div key={idx} className="flex items-center justify-between gap-2 bg-slate-950 px-2.5 py-1 rounded border border-slate-800">
+                      <span className="truncate text-slate-200">{m.subject} ({m.from})</span>
+                      <span className="text-sky-300 shrink-0">{m.rules.join(', ')}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {/* AI Plain-English Rule Compiler */}
           <div className="p-4 rounded-xl bg-indigo-950/30 border border-indigo-500/30 space-y-2.5">
             <div className="flex items-center gap-2 font-semibold text-indigo-200">

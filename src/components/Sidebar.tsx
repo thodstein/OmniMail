@@ -33,12 +33,15 @@ import {
   Newspaper,
   Plus,
   ArrowUpCircle,
+  Server,
+  Bell,
 } from 'lucide-react';
-import { Account, CustomLabel, EmailFolder } from '../types/mail';
+import { Account, CustomLabel, EmailFolder, WorkspaceMode } from '../types/mail';
 
 export type ActiveView =
   | 'folder'
   | 'screener'
+  | 'ai_commander'
   | 'ask_rag'
   | 'briefing'
   | 'feed'
@@ -79,6 +82,10 @@ interface SidebarProps {
   onOpenSnippets: () => void;
   onOpenUpdates?: () => void;
   hasUpdateAvailable?: boolean;
+  onOpenConnections?: () => void;
+  onOpenAlerts?: () => void;
+  liveConnectedCount?: number;
+  workspaceMode?: WorkspaceMode;
   onExportAllMbox: () => void;
   onImportMailFile: (file: File) => void;
   isMobileOpen: boolean;
@@ -114,6 +121,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenSnippets,
   onOpenUpdates,
   hasUpdateAvailable,
+  onOpenConnections,
+  onOpenAlerts,
+  liveConnectedCount = 0,
+  workspaceMode = 'vault',
   onExportAllMbox,
   onImportMailFile,
   isMobileOpen,
@@ -359,6 +370,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </button>
 
+            <button onClick={() => { onSelectView('ai_commander'); onCloseMobile(); }} className={navBtnClass(activeView === 'ai_commander')}>
+              <div className="flex items-center gap-2.5">
+                <Bot className="w-4 h-4 text-indigo-400" />
+                <span>AI Чат (Командир)</span>
+              </div>
+              <span className="text-[10px] font-mono text-indigo-300/80">Чат</span>
+            </button>
+
             <button onClick={() => { onSelectView('briefing'); onCloseMobile(); }} className={navBtnClass(activeView === 'briefing')}>
               <div className="flex items-center gap-2.5">
                 <Sparkles className="w-4 h-4 text-indigo-400" />
@@ -493,6 +512,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
             </button>
 
+            {onOpenConnections && (
+              <button onClick={() => { onOpenConnections(); onCloseMobile(); }} className={navBtnClass(false)}>
+                <div className="flex items-center gap-2.5">
+                  <Server className="w-4 h-4 text-indigo-400" />
+                  <span>Live Mail &amp; AI Hub</span>
+                </div>
+                {liveConnectedCount > 0 && (
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/50">
+                    {liveConnectedCount}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {onOpenAlerts && (
+              <button onClick={() => { onOpenAlerts(); onCloseMobile(); }} className={navBtnClass(false)}>
+                <div className="flex items-center gap-2.5">
+                  <Bell className="w-4 h-4 text-amber-400" />
+                  <span>Telegram &amp; Push Alerts</span>
+                </div>
+              </button>
+            )}
+
             {onOpenUpdates && (
               <button onClick={() => { onOpenUpdates(); onCloseMobile(); }} className={navBtnClass(false)}>
                 <div className="flex items-center gap-2.5">
@@ -539,9 +581,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="flex items-center justify-between text-[11px] text-slate-400">
             <span className="flex items-center gap-1.5">
               <Lock className="w-3 h-3 text-emerald-400" />
-              <span className="font-mono">SQLCipher Vault</span>
+              <span className="font-mono">IndexedDB Vault</span>
             </span>
-            <span className="text-emerald-400 font-mono text-[10px]">AES-256</span>
+            <span className="text-emerald-400 font-mono text-[10px]">AES-256-GCM</span>
           </div>
           <div className="w-full bg-slate-800 rounded-full h-1 overflow-hidden">
             <div
@@ -550,7 +592,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             />
           </div>
           <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono">
-            <span>Proxy: {activeAccount.proxyType.toUpperCase()}</span>
+            <span>Mode: {workspaceMode === 'live' ? 'LIVE MAIL' : activeAccount.proxyType.toUpperCase()}</span>
             <button onClick={onOpenSecurity} className="text-indigo-400 hover:text-indigo-300">
               Config
             </button>

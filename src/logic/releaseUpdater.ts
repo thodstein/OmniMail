@@ -1,4 +1,4 @@
-export const CURRENT_APP_VERSION = '1.7.0';
+export const CURRENT_APP_VERSION = '2.0.0';
 
 export type UpdateChannel = 'stable' | 'beta';
 
@@ -148,6 +148,17 @@ export function classifyReleaseAssets(assets: ReleaseAsset[]): ClassifiedAssets 
   }
 
   return result;
+}
+
+export function parseSha256Checksums(rawText: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const line of rawText.split(/\r?\n/)) {
+    const match = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line.trim());
+    if (match) {
+      map[match[2].trim()] = match[1].toLowerCase();
+    }
+  }
+  return map;
 }
 
 export function shouldAutoCheck(lastCheckedAt: string | null, intervalMinutes: number, nowMs = Date.now()): boolean {

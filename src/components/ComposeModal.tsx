@@ -21,12 +21,13 @@ import {
   Mic,
   MicOff,
 } from 'lucide-react';
-import { Account, EmailMessage, QuickSnippet } from '../types/mail';
+import { Account, EmailMessage, PgpKey, QuickSnippet } from '../types/mail';
 import {
   checkForgottenAttachments,
   checkSecretLeaks,
   checkExternalDomainWarning,
 } from '../logic/preSendGuardrails';
+import { clearsignText, encryptAndSignText } from '../logic/openpgpCrypto';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 
 const DRAFT_STORAGE_KEY = 'omnimail_active_compose_draft_v1';
@@ -36,7 +37,10 @@ interface ComposeModalProps {
   onClose: () => void;
   accounts: Account[];
   activeAccount: Account;
+  pgpKeys?: PgpKey[];
   initialReplyTo?: EmailMessage | null;
+  initialToPrefill?: string[] | null;
+  initialSubjectPrefill?: string | null;
   initialBodyPrefill?: string | null;
   snippets: QuickSnippet[];
   signatures: Record<string, string>;
@@ -46,7 +50,8 @@ interface ComposeModalProps {
     to: string[];
     subject: string;
     bodyHtml: string;
-    attachments: Array<{ name: string; size: number; type: string }>;
+    bodyPlainOverride?: string;
+    attachments: Array<{ name: string; size: number; type: string; contentBase64?: string }>;
     encryptE2ee: boolean;
   }) => void;
   onScheduleSend: (message: {
@@ -69,7 +74,10 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   onClose,
   accounts,
   activeAccount,
+  pgpKeys = [],
   initialReplyTo,
+  initialToPrefill,
+  initialSubjectPrefill,
   initialBodyPrefill,
   snippets,
   signatures,
@@ -82,8 +90,12 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [toInput, setToInput] = useState('');
   const [subject, setSubject] = useState('');
   const [bodyText, setBodyText] = useState('');
-  const [attachments, setAttachments] = useState<Array<{ name: string; size: number; type: string }>>([]);
+  const [attachments, setAttachments] = useState<Array<{ name: string; size: number; type: string; contentBase64?: string }>>([]);
   const [encryptE2ee, setEncryptE2ee] = useState(false);
+  const [pgpMode, setPgpMode] = useState<'off' | 'encrypt_sign' | 'clearsign'>('off');
+  const [pgpPassphrase, setPgpPassphrase] = useState('');
+  const [recipientArmoredKey, setRecipientArmoredKey] = useState('');
+  const [sendingBusy, setSendingBusy] = useState(false);
   const [draftSavedTime, setDraftSavedTime] = useState<string>('Ready');
   const [showGuardrailWarning, setShowGuardrailWarning] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -91,6 +103,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const [showSnippetsPicker, setShowSnippetsPicker] = useState(false);
   const [showSchedulePicker, setShowSchedulePicker] = useState(false);
   const [scheduleDateTime, setScheduleDateTime] = useState('');
+  const attachFileRef = useRef<HTMLInputElement>(null);
 
   // AI Composer, Tone Rewriter, Subject Optimizer & Clarity Coach
   const [aiPrompt, setAiPrompt] = useState('');
@@ -168,7 +181,19 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       setBodyText(sig);
       setAttachments([]);
     }
-  }, [initialReplyTo, initialBodyPrefill, isOpen, activeAccount.id]);
+
+    if (!initialReplyTo && (initialToPrefill?.length || initialSubjectPrefill || initialBodyPrefill)) {
+      if (initialToPrefill && initialToPrefill.length > 0) {
+        setToInput(initialToPrefill.join(', '));
+      }
+      if (initialSubjectPrefill) {
+        setSubject(initialSubjectPrefill);
+      }
+      if (initialBodyPrefill) {
+        setBodyText(`${initialBodyPrefill}${sig}`);
+      }
+    }
+  }, [initialReplyTo, initialToPrefill, initialSubjectPrefill, initialBodyPrefill, isOpen, activeAccount.id]);
 
   // Real localStorage draft auto-save every 5s
   useEffect(() => {
@@ -427,13 +452,22 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
   };
 
-  const handleAddDemoAttachment = () => {
+  const handleLocalFileAttach = async (file: File) => {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    const contentBase64 = btoa(binary);
     setAttachments((prev) => [
       ...prev,
       {
-        name: `Project_Report_${Date.now().toString().slice(-4)}.pdf`,
-        size: 245000,
-        type: 'application/pdf',
+        name: file.name,
+        size: file.size,
+        type: file.type || 'application/octet-stream',
+        contentBase64,
       },
     ]);
   };
@@ -474,18 +508,72 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       return;
     }
 
-    executeSend();
+    void executeSend();
   };
 
-  const executeSend = () => {
+  const executeSend = async () => {
+    const recipients = toInput.split(',').map((s) => s.trim()).filter(Boolean);
+    let finalPlain = bodyText;
+    const isEncrypted = pgpMode !== 'off';
+
+    if (pgpMode !== 'off') {
+      setSendingBusy(true);
+      setValidationError(null);
+      try {
+        const senderKey =
+          pgpKeys.find((k) => k.email.toLowerCase() === currentAccount.email.toLowerCase() && k.privateKeyArmored) ||
+          pgpKeys.find((k) => k.privateKeyArmored);
+
+        if (pgpMode === 'clearsign') {
+          if (!senderKey?.privateKeyArmored) {
+            throw new Error('Generate or unlock a private OpenPGP keypair in Security Settings to clearsign messages.');
+          }
+          finalPlain = await clearsignText({
+            plaintext: bodyText,
+            senderPrivateKeyArmored: senderKey.privateKeyArmored,
+            senderPassphrase: pgpPassphrase || undefined,
+          });
+        } else if (pgpMode === 'encrypt_sign') {
+          const matchedPubKeys = recipients
+            .map((r) => pgpKeys.find((k) => k.email.toLowerCase() === r.toLowerCase())?.publicKeyArmored)
+            .filter((k): k is string => Boolean(k));
+          if (recipientArmoredKey.trim()) {
+            matchedPubKeys.push(recipientArmoredKey.trim());
+          }
+          if (matchedPubKeys.length === 0) {
+            throw new Error('No recipient OpenPGP public key found in Keyring. Paste recipient .asc key or switch PGP mode to Clearsign.');
+          }
+          finalPlain = await encryptAndSignText({
+            plaintext: bodyText,
+            recipientPublicKeysArmored: matchedPubKeys,
+            senderPrivateKeyArmored: senderKey?.privateKeyArmored,
+            senderPassphrase: pgpPassphrase || undefined,
+          });
+        }
+      } catch (err: unknown) {
+        setValidationError(err instanceof Error ? err.message : 'OpenPGP encryption failed.');
+        setSendingBusy(false);
+        return;
+      } finally {
+        setSendingBusy(false);
+      }
+    }
+
     localStorage.removeItem(DRAFT_STORAGE_KEY);
+    const escapedHtml = finalPlain
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/\n/g, '<br/>');
+
     onSend({
       accountId: currentAccount.id,
-      to: toInput.split(',').map((s) => s.trim()).filter(Boolean),
+      to: recipients,
       subject: subject || '(No Subject)',
-      bodyHtml: `<div style="font-family: sans-serif; line-height: 1.6;">${bodyText.replace(/\n/g, '<br/>')}</div>`,
+      bodyHtml: `<div style="font-family: ${isEncrypted ? 'monospace' : 'sans-serif'}; line-height: 1.6;">${escapedHtml}</div>`,
+      bodyPlainOverride: finalPlain,
       attachments,
-      encryptE2ee,
+      encryptE2ee: encryptE2ee || isEncrypted,
     });
     onClose();
   };
@@ -852,6 +940,43 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             </div>
           )}
 
+          {/* OpenPGP Encryption & Signing Options */}
+          {pgpMode !== 'off' && (
+            <div className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-700/50 space-y-2 text-xs">
+              <div className="flex items-center justify-between text-emerald-300 font-semibold">
+                <span className="flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>
+                    {pgpMode === 'encrypt_sign'
+                      ? 'OpenPGP Encrypt + Sign (openpgp.js AES-256)'
+                      : 'OpenPGP Clearsign (Integrity Signature)'}
+                  </span>
+                </span>
+                <span className="text-[10px] font-mono text-slate-400">
+                  Private keys in keyring: {pgpKeys.filter((k) => k.privateKeyArmored).length}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="password"
+                  value={pgpPassphrase}
+                  onChange={(e) => setPgpPassphrase(e.target.value)}
+                  placeholder="Signing key passphrase (optional)"
+                  className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-[11px] font-mono text-slate-100 outline-none"
+                />
+                {pgpMode === 'encrypt_sign' && (
+                  <input
+                    type="text"
+                    value={recipientArmoredKey}
+                    onChange={(e) => setRecipientArmoredKey(e.target.value)}
+                    placeholder="Paste recipient .asc public key (if not in Keyring)"
+                    className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-[11px] font-mono text-slate-100 outline-none"
+                  />
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Send Later Picker */}
           {showSchedulePicker && (
             <div className="p-3 rounded-lg bg-slate-950 border border-amber-500/40 flex items-center justify-between gap-3 flex-wrap">
@@ -878,27 +1003,52 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         {/* Footer Toolbar */}
         <div className="h-14 px-4 border-t border-slate-800 bg-slate-950 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
+            <input
+              ref={attachFileRef}
+              type="file"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleLocalFileAttach(file);
+                e.target.value = '';
+              }}
+            />
             <button
-              onClick={handleAddDemoAttachment}
+              type="button"
+              onClick={() => attachFileRef.current?.click()}
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs text-slate-300 hover:text-white hover:bg-slate-800 border border-slate-800 transition-colors"
             >
               <Paperclip className="w-3.5 h-3.5 text-slate-400" />
-              <span className="hidden sm:inline">Attach</span>
+              <span className="hidden sm:inline">Attach File</span>
             </button>
 
             <button
-              onClick={() => setEncryptE2ee(!encryptE2ee)}
+              type="button"
+              onClick={() => {
+                const nextMode =
+                  pgpMode === 'off' ? 'encrypt_sign' : pgpMode === 'encrypt_sign' ? 'clearsign' : 'off';
+                setPgpMode(nextMode);
+                setEncryptE2ee(nextMode !== 'off');
+              }}
               className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-mono border transition-colors ${
-                encryptE2ee
+                pgpMode !== 'off'
                   ? 'bg-emerald-950 text-emerald-300 border-emerald-700/60'
                   : 'bg-slate-900 text-slate-400 hover:text-slate-200 border-slate-800'
               }`}
+              title="Cycle OpenPGP mode: Off -> Encrypt+Sign -> Clearsign"
             >
               <Lock className="w-3 h-3" />
-              <span>{encryptE2ee ? 'PGP: On' : 'PGP: Off'}</span>
+              <span>
+                {pgpMode === 'encrypt_sign'
+                  ? 'PGP: Encrypt+Sign'
+                  : pgpMode === 'clearsign'
+                  ? 'PGP: Clearsign'
+                  : 'PGP: Off'}
+              </span>
             </button>
 
             <button
+              type="button"
               onClick={() => setShowSchedulePicker(!showSchedulePicker)}
               className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs border transition-colors ${
                 showSchedulePicker
@@ -943,10 +1093,11 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             </button>
             <button
               onClick={handleAttemptSend}
-              className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-md shadow-indigo-600/30 transition-all active:scale-95"
+              disabled={sendingBusy}
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white shadow-md shadow-indigo-600/30 transition-all active:scale-95"
             >
-              <Send className="w-3.5 h-3.5" />
-              <span>Send</span>
+              {sendingBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              <span>{sendingBusy ? 'Encrypting...' : 'Send'}</span>
             </button>
           </div>
         </div>

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, Tray, Menu, Notification, nativeImage } = require('electron');
 const path = require('path');
 
 let autoUpdater = null;
@@ -9,6 +9,7 @@ try {
 }
 
 let mainWindow = null;
+let appTray = null;
 
 function isSafeExternalUrl(raw) {
   try {
@@ -112,9 +113,94 @@ function createWindow() {
   }
 }
 
+function setupTrayAndNotifications() {
+  ipcMain.handle('notify:show', (_event, payload) => {
+    try {
+      if (Notification.isSupported()) {
+        const title = String((payload && payload.title) || 'OmniMail').slice(0, 120);
+        const body = String((payload && payload.body) || '').slice(0, 400);
+        const note = new Notification({ title, body });
+        note.on('click', () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+          }
+        });
+        note.show();
+        return { ok: true };
+      }
+      return { ok: false };
+    } catch {
+      return { ok: false };
+    }
+  });
+
+  if (appTray) return;
+  try {
+    const emptyIcon = nativeImage.createEmpty();
+    appTray = new Tray(emptyIcon);
+    appTray.setToolTip('OmniMail Sovereign v2.0.0');
+    const contextMenu = Menu.buildFromTemplate([
+      {
+        label: 'Show OmniMail',
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.show();
+            mainWindow.focus();
+          }
+        },
+      },
+      {
+        label: 'Check Updates',
+        click: () => {
+          if (autoUpdater && app.isPackaged) {
+            autoUpdater.checkForUpdates().catch(() => {});
+          }
+        },
+      },
+      { type: 'separator' },
+      { label: 'Quit OmniMail', click: () => app.quit() },
+    ]);
+    appTray.setContextMenu(contextMenu);
+    appTray.on('double-click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+  } catch {
+    // Tray optional on headless CI displays
+  }
+}
+
+const gotSingleLock = app.requestSingleInstanceLock();
+if (!gotSingleLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
+app.setAsDefaultProtocolClient('mailto');
+
+app.on('open-url', (event, url) => {
+  event.preventDefault();
+  if (url && url.startsWith('mailto:') && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.show();
+    mainWindow.focus();
+  }
+});
+
 app.whenReady().then(() => {
   createWindow();
   setupAutoUpdater();
+  setupTrayAndNotifications();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

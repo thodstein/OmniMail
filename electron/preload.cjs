@@ -13,6 +13,11 @@ contextBridge.exposeInMainWorld('omnimailUpdater', {
   isDesktop: true,
   checkForUpdates: () => ipcRenderer.invoke('updater:check'),
   quitAndInstall: () => ipcRenderer.invoke('updater:install'),
+  showNotification: (title, body) =>
+    ipcRenderer.invoke('notify:show', {
+      title: String(title || 'OmniMail'),
+      body: String(body || ''),
+    }),
   onStatus: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const handler = (_event, payload) => {

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, RotateCcw, Database, CheckCircle2, Cpu, Download, Sparkles, Loader2, AlertTriangle } from 'lucide-react';
 import { triggerTextDownload } from '../logic/emlExporter';
+import { CURRENT_APP_VERSION } from '../logic/releaseUpdater';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 
 interface DiagnosticsHealthReport {
@@ -82,7 +83,7 @@ export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> =
           <div className="grid grid-cols-2 gap-3 p-4 rounded-xl bg-slate-950 border border-slate-800 font-mono text-[11px]">
             <div>
               <span className="text-slate-500 block">Current Version</span>
-              <span className="text-slate-200 font-bold">OmniMail v1.7.0-sovereign</span>
+              <span className="text-slate-200 font-bold">OmniMail v{CURRENT_APP_VERSION}-sovereign</span>
             </div>
             <div>
               <span className="text-slate-500 block">Release Signature</span>
@@ -95,7 +96,7 @@ export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> =
             <div className="flex items-center justify-between gap-2">
               <div>
                 <span className="text-slate-500 block">Binary Rollback (.prev)</span>
-                <span className="text-slate-400">v1.6.0 (Ready)</span>
+                <span className="text-slate-400">v1.7.0 (Ready)</span>
               </div>
               {onOpenUpdates && (
                 <button

@@ -10,10 +10,13 @@ import {
   Check, 
   Download,
   Trash2,
+  Upload,
+  Loader2,
 } from 'lucide-react';
 import { PgpKey, Account, ProxyRouting } from '../types/mail';
 import { buildPgpKeyringAsc } from '../logic/headerForensics';
 import { triggerTextDownload } from '../logic/emlExporter';
+import { generateSovereignKeypair, inspectArmoredPublicKey } from '../logic/openpgpCrypto';
 
 interface SecurityKeyringModalProps {
   isOpen: boolean;
@@ -40,8 +43,11 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
   const [newKeyName, setNewKeyName] = useState('');
   const [newKeyEmail, setNewKeyEmail] = useState('');
+  const [newKeyPassphrase, setNewKeyPassphrase] = useState('');
   const [newKeyType, setNewKeyType] = useState<'Ed25519' | 'RSA-4096'>('Ed25519');
+  const [generatingKey, setGeneratingKey] = useState(false);
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
+  const importKeyRef = React.useRef<HTMLInputElement>(null);
 
   if (!isOpen) return null;
 
@@ -51,31 +57,68 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
     setTimeout(() => setCopiedKeyId(null), 2000);
   };
 
-  const handleGenerateKey = () => {
+  const handleGenerateKey = async () => {
     if (!newKeyName.trim() || !newKeyEmail.trim()) {
       setKeyNotice('Please provide a name and email for the new keypair.');
       return;
     }
 
-    const randomHex = Array.from({ length: 8 }, () => 
-      Math.floor(Math.random() * 65536).toString(16).padStart(4, '0').toUpperCase()
-    ).join(' ');
+    setGeneratingKey(true);
+    setKeyNotice(null);
+    try {
+      const generated = await generateSovereignKeypair({
+        name: newKeyName.trim(),
+        email: newKeyEmail.trim(),
+        algorithm: newKeyType,
+        passphrase: newKeyPassphrase || undefined,
+      });
 
-    const newKey: PgpKey = {
-      id: `key_${Date.now()}`,
-      name: newKeyName.trim(),
-      email: newKeyEmail.trim(),
-      fingerprint: randomHex,
-      type: newKeyType,
-      created: new Date().toISOString().split('T')[0],
-      isDefault: false,
-      publicKeyArmored: `-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: OmniMail / rpgp v0.14.0\n\nmDMEY9${Math.random().toString(36).substring(2)}...\n-----END PGP PUBLIC KEY BLOCK-----`
-    };
+      const newKey: PgpKey = {
+        id: `key_${Date.now()}`,
+        name: newKeyName.trim(),
+        email: newKeyEmail.trim(),
+        fingerprint: generated.fingerprint,
+        type: newKeyType,
+        created: new Date().toISOString().split('T')[0],
+        isDefault: pgpKeys.length === 0,
+        publicKeyArmored: generated.publicKeyArmored,
+        privateKeyArmored: generated.privateKeyArmored,
+        hasPrivateKey: true,
+      };
 
-    onAddKey(newKey);
-    setNewKeyName('');
-    setNewKeyEmail('');
-    setKeyNotice(`Generated new sovereign ${newKeyType} OpenPGP keypair.`);
+      onAddKey(newKey);
+      setNewKeyName('');
+      setNewKeyEmail('');
+      setNewKeyPassphrase('');
+      setKeyNotice(`Generated cryptographic ${newKeyType} OpenPGP keypair (RFC 4880/9580).`);
+    } catch (err: unknown) {
+      setKeyNotice(err instanceof Error ? err.message : 'OpenPGP key generation failed.');
+    } finally {
+      setGeneratingKey(false);
+    }
+  };
+
+  const handleImportAscFile = async (file: File) => {
+    try {
+      const raw = await file.text();
+      const info = await inspectArmoredPublicKey(raw);
+      const primaryUid = info.userIds[0] || '';
+      const imported: PgpKey = {
+        id: `key_imp_${Date.now()}`,
+        name: primaryUid.split('<')[0].trim() || file.name,
+        email: primaryUid.match(/<([^>]+)>/)?.[1] || 'imported@pgp.key',
+        fingerprint: info.fingerprint,
+        type: /rsa/i.test(raw) || raw.length > 2600 ? 'RSA-4096' : 'Ed25519',
+        created: new Date().toISOString().split('T')[0],
+        isDefault: false,
+        publicKeyArmored: raw.trim(),
+        hasPrivateKey: false,
+      };
+      onAddKey(imported);
+      setKeyNotice(`Imported public OpenPGP key for ${imported.email}.`);
+    } catch (err: unknown) {
+      setKeyNotice(err instanceof Error ? err.message : 'Invalid .asc OpenPGP public key.');
+    }
   };
 
   return (
@@ -144,33 +187,58 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
                 <div>
                   <h3 className="font-semibold text-slate-100">Configured PGP & S/MIME Keys</h3>
                   <p className="text-slate-400 text-[11px]">
-                    Zero-Knowledge key storage powered by Rust rpgp & Autocrypt 1.1 specs.
+                    Real client-side cryptography powered by <code className="text-indigo-300">openpgp.js v6</code> &amp; Autocrypt specs.
                   </p>
                 </div>
-                <button
-                  onClick={() => {
-                    const asc = buildPgpKeyringAsc(pgpKeys);
-                    triggerTextDownload('omnimail_public_keyring.asc', asc, 'application/pgp-keys;charset=utf-8');
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-medium"
-                  title="Download ASCII-armored OpenPGP public keyring backup"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Export .asc</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={importKeyRef}
+                    type="file"
+                    accept=".asc,.pgp,.txt"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleImportAscFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    onClick={() => importKeyRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-medium"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Import .asc</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      const asc = buildPgpKeyringAsc(pgpKeys);
+                      triggerTextDownload('omnimail_public_keyring.asc', asc, 'application/pgp-keys;charset=utf-8');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-medium"
+                    title="Download ASCII-armored OpenPGP public keyring backup"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export .asc</span>
+                  </button>
+                </div>
               </div>
 
               {/* Key List */}
               <div className="space-y-2">
                 {pgpKeys.map((k) => (
                   <div key={k.id} className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-semibold text-slate-100">{k.name}</span>
                         <span className="text-slate-500 font-mono text-[11px]">&lt;{k.email}&gt;</span>
                         {k.isDefault && (
                           <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-indigo-950 text-indigo-300 border border-indigo-700/50">
                             DEFAULT
+                          </span>
+                        )}
+                        {k.hasPrivateKey && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/50">
+                            PRIVATE+PUBLIC
                           </span>
                         )}
                       </div>
@@ -207,13 +275,13 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
 
               {/* Generate Key Form */}
               <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 space-y-2 pt-3">
-                <span className="font-semibold text-slate-200 block">Generate New Sovereign Keypair</span>
+                <span className="font-semibold text-slate-200 block">Generate Real Sovereign OpenPGP Keypair</span>
                 {keyNotice && (
                   <div className="text-[11px] text-emerald-300 bg-emerald-950/40 border border-emerald-700/40 rounded px-2.5 py-1">
                     {keyNotice}
                   </div>
                 )}
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
                     type="text"
                     placeholder="Key Name (e.g. Alex Primary)"
@@ -228,6 +296,13 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
                     onChange={(e) => setNewKeyEmail(e.target.value)}
                     className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200 outline-none"
                   />
+                  <input
+                    type="password"
+                    placeholder="Key passphrase (optional)"
+                    value={newKeyPassphrase}
+                    onChange={(e) => setNewKeyPassphrase(e.target.value)}
+                    className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-slate-200 outline-none font-mono"
+                  />
                 </div>
 
                 <div className="flex items-center justify-between pt-1">
@@ -235,20 +310,21 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
                     <span className="text-slate-400">Curve / Algorithm:</span>
                     <select
                       value={newKeyType}
-                      onChange={(e) => setNewKeyType(e.target.value as any)}
+                      onChange={(e) => setNewKeyType(e.target.value as 'Ed25519' | 'RSA-4096')}
                       className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 outline-none"
                     >
-                      <option value="Ed25519">Ed25519 (Modern, 256-bit, Fast)</option>
-                      <option value="RSA-4096">RSA-4096 (Legacy Enterprise compatibility)</option>
+                      <option value="Ed25519">ECC Curve25519 (Modern, Fast)</option>
+                      <option value="RSA-4096">RSA-4096 (Legacy Enterprise)</option>
                     </select>
                   </div>
 
                   <button
                     onClick={handleGenerateKey}
-                    className="flex items-center gap-1 px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow transition-all active:scale-95"
+                    disabled={generatingKey}
+                    className="flex items-center gap-1 px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium shadow transition-all active:scale-95"
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Generate Keypair</span>
+                    {generatingKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                    <span>{generatingKey ? 'Generating...' : 'Generate Keypair'}</span>
                   </button>
                 </div>
               </div>

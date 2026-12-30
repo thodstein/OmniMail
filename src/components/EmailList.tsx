@@ -192,7 +192,9 @@ export const EmailList: React.FC<EmailListProps> = ({
         <div className="flex items-center justify-between text-[11px] text-slate-400 px-1 pt-1 border-t border-slate-800/40">
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={onToggleSelectAll}
+              aria-label={allChecked ? 'Clear selection' : 'Select all visible'}
               className="text-slate-400 hover:text-slate-100"
               title={allChecked ? 'Clear selection' : 'Select all visible'}
             >
@@ -204,6 +206,7 @@ export const EmailList: React.FC<EmailListProps> = ({
             </button>
 
             <button
+              type="button"
               onClick={onToggleOnlyUnread}
               className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-colors ${
                 filterOnlyUnread ? 'bg-indigo-950 text-indigo-300 border border-indigo-700/50' : 'hover:text-slate-200'
@@ -214,6 +217,7 @@ export const EmailList: React.FC<EmailListProps> = ({
             </button>
 
             <button
+              type="button"
               onClick={onToggleOnlyStarred}
               className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-colors ${
                 filterOnlyStarred ? 'bg-amber-950 text-amber-300 border border-amber-700/50' : 'hover:text-slate-200'
@@ -228,6 +232,7 @@ export const EmailList: React.FC<EmailListProps> = ({
             <select
               value={sortBy}
               onChange={(e) => onChangeSortBy(e.target.value as 'newest' | 'oldest' | 'largest' | 'priority')}
+              aria-label="Sort messages"
               className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-[10px] font-mono text-slate-300 outline-none"
               title="Sort order"
             >
@@ -237,65 +242,75 @@ export const EmailList: React.FC<EmailListProps> = ({
               <option value="priority">Priority</option>
             </select>
             <button
+              type="button"
               onClick={onToggleDensity}
+              aria-label={`Switch density (current: ${density})`}
               className="p-0.5 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-100"
               title={`Density: ${density} (click to switch)`}
             >
               <AlignJustify className="w-3.5 h-3.5" />
             </button>
-            <span className="font-mono text-[10px] text-slate-500">
+            <span className="font-mono text-[10px] text-slate-500 tabular-nums">
               {emails.length}
             </span>
           </div>
         </div>
 
-        {/* Smart Splits Bar (Superhuman Splits / Saved Searches) */}
-        <div className="flex items-center flex-wrap gap-1 pt-1.5 border-t border-slate-800/40">
-          {smartSplits.map((sp) => {
-            const isActive = activeSearchQuery.trim().toLowerCase() === sp.query.trim().toLowerCase();
-            return (
-              <span
-                key={sp.id}
-                className={`group inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] whitespace-nowrap border transition-colors ${
-                  isActive
-                    ? 'bg-indigo-600/30 border-indigo-400/60 text-indigo-100'
-                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <button
-                  onClick={() => onApplySplitQuery(isActive ? '' : sp.query)}
-                  className="flex items-center gap-1"
-                  title={`Filter: ${sp.query}`}
+        {/* Smart Splits Bar (single row with pinned AI Digest) */}
+        <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-slate-800/40 min-w-0">
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar min-w-0 flex-1">
+            {smartSplits.map((sp) => {
+              const isActive = activeSearchQuery.trim().toLowerCase() === sp.query.trim().toLowerCase();
+              return (
+                <span
+                  key={sp.id}
+                  className={`group inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] whitespace-nowrap shrink-0 border transition-colors ${
+                    isActive
+                      ? 'bg-indigo-600/30 border-indigo-400/60 text-indigo-100'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
                 >
-                  <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: sp.color }} />
-                  {sp.name}
-                </button>
-                <button
-                  onClick={() => onDeleteSmartSplit(sp.id)}
-                  className="hidden group-hover:inline-flex hover:text-red-300"
-                  title="Remove split"
-                >
-                  <X className="w-2.5 h-2.5" />
-                </button>
-              </span>
-            );
-          })}
-          <button
-            onClick={() => {
-              setSplitQuery(activeSearchQuery || 'has:attachment');
-              setShowNewSplit(!showNewSplit);
-            }}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] text-indigo-400 hover:bg-indigo-950/60 whitespace-nowrap"
-            title="Save new Smart Split"
-          >
-            <Plus className="w-3 h-3" />
-            <span>Split</span>
-          </button>
+                  <button
+                    type="button"
+                    onClick={() => onApplySplitQuery(isActive ? '' : sp.query)}
+                    className="flex items-center gap-1"
+                    title={`Filter: ${sp.query}`}
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: sp.color }} />
+                    {sp.name}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteSmartSplit(sp.id)}
+                    aria-label={`Remove split ${sp.name}`}
+                    className="hidden group-hover:inline-flex hover:text-red-300"
+                    title="Remove split"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </span>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => {
+                setSplitQuery(activeSearchQuery || 'has:attachment');
+                setShowNewSplit(!showNewSplit);
+              }}
+              aria-label="Add Smart Split"
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] text-indigo-400 hover:bg-indigo-950/60 whitespace-nowrap shrink-0"
+              title="Save new Smart Split"
+            >
+              <Plus className="w-3 h-3" />
+              <span>Split</span>
+            </button>
+          </div>
           {emails.length > 0 && (
             <button
+              type="button"
               onClick={handleSummarizeVisible}
               disabled={digestLoading}
-              className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-200 disabled:opacity-50 whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-200 disabled:opacity-50 whitespace-nowrap shrink-0"
               title="Summarize currently filtered messages with AI"
             >
               {digestLoading ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Sparkles className="w-2.5 h-2.5" />}
@@ -472,7 +487,7 @@ export const EmailList: React.FC<EmailListProps> = ({
                 onClick={() => onSelectEmail(msg)}
                 className={`${density === 'compact' ? 'px-3 py-2' : 'p-3'} cursor-pointer transition-colors relative group ${
                   isSelected
-                    ? 'bg-indigo-950/40 border-l-2 border-indigo-500'
+                    ? 'bg-indigo-950/45 ring-1 ring-inset ring-indigo-500/40'
                     : isChecked
                     ? 'bg-indigo-950/20'
                     : msg.isRead
@@ -484,6 +499,8 @@ export const EmailList: React.FC<EmailListProps> = ({
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <div className="flex items-center gap-2 min-w-0">
                     <button
+                      type="button"
+                      aria-label={isChecked ? `Deselect ${msg.subject}` : `Select ${msg.subject}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onToggleSelectId(msg.id);
@@ -539,10 +556,12 @@ export const EmailList: React.FC<EmailListProps> = ({
                         </button>
                       )}
                     </div>
-                    <span className="text-[11px] font-mono text-slate-500 group-hover:hidden">
+                    <span className="text-[11px] font-mono text-slate-500 group-hover:hidden tabular-nums">
                       {formatDate(msg.date)}
                     </span>
                     <button
+                      type="button"
+                      aria-label={msg.isStarred ? `Remove star from ${msg.subject}` : `Star ${msg.subject}`}
                       onClick={(e) => onToggleStar(e, msg.id)}
                       className="text-slate-500 hover:text-amber-400 transition-colors p-0.5"
                     >
