@@ -15,6 +15,9 @@ import {
   Upload,
   Edit3,
   Info,
+  ScanText,
+  GitCompareArrows,
+  Loader2,
 } from 'lucide-react';
 import {
   AttachedDocument,
@@ -33,6 +36,8 @@ import {
   pluralizeRu,
 } from '../logic/documentIntelligence';
 import type { EmailMessage } from '../types/mail';
+import { computeDocumentRedlineDiff } from '../logic/documentDiff';
+import { extractDocumentTextFromBytes, runImageOcr } from '../logic/binaryDocParser';
 
 interface DocumentInspectorModalProps {
   document: AttachedDocument;
@@ -43,7 +48,7 @@ interface DocumentInspectorModalProps {
   onOpenDraft?: (subject: string, body: string) => void;
 }
 
-type InspectorTab = 'text' | 'risks' | 'diff' | 'secrets' | 'agenda';
+type InspectorTab = 'text' | 'risks' | 'diff' | 'redline' | 'secrets' | 'agenda';
 
 const BINARY_EXT_RE = /\.(pdf|docx?|xlsx?|pptx?|vsdx|zip|tar|gz|rar|7z|dat|bin)$/i;
 
@@ -72,7 +77,14 @@ export const DocumentInspectorModal: React.FC<DocumentInspectorModalProps> = ({
   const [copiedHash, setCopiedHash] = useState(false);
   const [customText, setCustomText] = useState<string | null>(null);
   const [isEditingText, setIsEditingText] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrProgress, setOcrProgress] = useState('');
+  const [ocrError, setOcrError] = useState<string | null>(null);
+  const [v2Text, setV2Text] = useState('');
+  const [v2FileName, setV2FileName] = useState<string | null>(null);
   const textUploadRef = useRef<HTMLInputElement>(null);
+  const ocrUploadRef = useRef<HTMLInputElement>(null);
+  const v2UploadRef = useRef<HTMLInputElement>(null);
 
   const effectiveText = customText !== null ? customText : doc.textSnippet;
   const effectiveHash = useMemo(
@@ -147,14 +159,56 @@ export const DocumentInspectorModal: React.FC<DocumentInspectorModalProps> = ({
     }
   };
 
+  const redlineDiff = useMemo(() => {
+    if (!v2Text.trim()) return null;
+    return computeDocumentRedlineDiff(effectiveText, v2Text);
+  }, [effectiveText, v2Text]);
+
   const handleLoadTextFile = async (file?: File | null) => {
     if (!file) return;
     try {
-      const content = await file.text();
-      setCustomText(content);
+      const buf = await file.arrayBuffer();
+      const extracted = await extractDocumentTextFromBytes(file.name, file.type, buf);
+      setCustomText(extracted.text || (await file.text()));
       setIsEditingText(false);
     } catch {
       // Ignore unreadable file
+    }
+  };
+
+  const handleRunOcrScan = async (file?: File | null) => {
+    if (!file) return;
+    setOcrBusy(true);
+    setOcrError(null);
+    setOcrProgress('Запуск Tesseract.js (RU+EN)...');
+    try {
+      const res = await runImageOcr(file, 'rus+eng', (pct, status) => {
+        setOcrProgress(`${status}: ${pct}%`);
+      });
+      if (!res.text) {
+        setOcrError('Tesseract.js OCR не обнаружил читаемый текст на изображении.');
+      } else {
+        setCustomText(res.text);
+        setActiveTab('text');
+        setIsEditingText(false);
+        setOcrProgress(`OCR завершён (уверенность ${res.confidence}%)`);
+      }
+    } catch (err: unknown) {
+      setOcrError(err instanceof Error ? err.message : 'Ошибка OCR распознавания.');
+    } finally {
+      setOcrBusy(false);
+    }
+  };
+
+  const handleLoadV2File = async (file?: File | null) => {
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const extracted = await extractDocumentTextFromBytes(file.name, file.type, buf);
+      setV2Text(extracted.text || (await file.text()));
+      setV2FileName(file.name);
+    } catch {
+      // ignore
     }
   };
 
@@ -311,6 +365,24 @@ export const DocumentInspectorModal: React.FC<DocumentInspectorModalProps> = ({
             {diffResult.discrepancies.length > 0 && (
               <span className="ml-0.5 rounded px-1.5 py-0.5 text-[10px] font-mono tabular-nums bg-amber-950 text-amber-300 border border-amber-800/70">
                 {diffResult.discrepancies.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('redline')}
+            className={`flex items-center gap-1.5 border-b-2 px-3 py-2.5 transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'redline'
+                ? 'border-amber-400 text-amber-200 bg-amber-950/30'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <GitCompareArrows className="h-3.5 w-3.5" />
+            <span>Сравнить версии</span>
+            {redlineDiff && (
+              <span className="ml-0.5 rounded px-1.5 py-0.5 text-[10px] font-mono tabular-nums bg-slate-800 text-amber-300">
+                {redlineDiff.similarityPercent}%
               </span>
             )}
           </button>
@@ -601,6 +673,106 @@ export const DocumentInspectorModal: React.FC<DocumentInspectorModalProps> = ({
             </div>
           )}
 
+          {/* TAB 2B: REDLINE CONTRACT DIFF (v1 vs v2 powered by jsdiff) */}
+          {activeTab === 'redline' && (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                      <GitCompareArrows className="h-4 w-4 text-amber-400" />
+                      <span>Redline-сравнение версий документа (v1 → v2)</span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Пословное сравнение редакций договора на движке <code className="text-indigo-300">jsdiff</code>. Загрузите PDF/DOCX/TXT или вставьте новую редакцию v2.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={v2UploadRef}
+                      type="file"
+                      accept=".txt,.md,.pdf,.docx,.xlsx,.csv,.json"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleLoadV2File(e.target.files?.[0]);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => v2UploadRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-900/60"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>{v2FileName ? `v2: ${v2FileName}` : 'Загрузить файл v2'}</span>
+                    </button>
+                    {!v2Text && (
+                      <button
+                        type="button"
+                        onClick={() => setV2Text(effectiveText)}
+                        className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                      >
+                        Копировать v1 для правки
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <textarea
+                  value={v2Text}
+                  onChange={(e) => setV2Text(e.target.value)}
+                  rows={5}
+                  placeholder="Вставьте текст новой редакции (v2) или загрузите файл выше, чтобы увидеть все скрытые правки контрагента..."
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-200 outline-none focus:border-amber-500"
+                />
+              </div>
+
+              {redlineDiff ? (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                      <span className="text-slate-500 block text-[10px]">СХОДСТВО</span>
+                      <span className="text-slate-100 font-bold">{redlineDiff.similarityPercent}%</span>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-emerald-950/30 border border-emerald-800/50">
+                      <span className="text-emerald-400 block text-[10px]">ДОБАВЛЕНО</span>
+                      <span className="text-emerald-200 font-bold">+{redlineDiff.addedWords} слов</span>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-rose-950/30 border border-rose-800/50">
+                      <span className="text-rose-400 block text-[10px]">УДАЛЕНО</span>
+                      <span className="text-rose-200 font-bold">-{redlineDiff.removedWords} слов</span>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                      <span className="text-slate-500 block text-[10px]">ПРАВОК</span>
+                      <span className="text-amber-300 font-bold">{redlineDiff.changedBlocks}</span>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap select-text max-h-[45vh] overflow-y-auto">
+                    {redlineDiff.hunks.map((hunk, i) => (
+                      <span
+                        key={i}
+                        className={
+                          hunk.added
+                            ? 'bg-emerald-900/60 text-emerald-200 px-0.5 rounded'
+                            : hunk.removed
+                            ? 'bg-rose-900/60 text-rose-200 line-through px-0.5 rounded'
+                            : 'text-slate-300'
+                        }
+                      >
+                        {hunk.value}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="p-6 text-center rounded-xl border border-dashed border-slate-800 text-xs text-slate-500">
+                  Вставьте текст версии v2 или загрузите файл контрагента — здесь появится цветной Redline Diff.
+                </div>
+              )}
+            </div>
+          )}
+
           {/* TAB 3: SECRETS & PII */}
           {activeTab === 'secrets' && (
             <div className="space-y-4">
@@ -751,16 +923,36 @@ export const DocumentInspectorModal: React.FC<DocumentInspectorModalProps> = ({
             </div>
           )}
 
-          {/* TAB 5: RAW TEXT / EDIT */}
+          {/* TAB 5: RAW TEXT / EDIT + TESSERACT OCR */}
           {activeTab === 'text' && (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <span>
                   {isEditingText
                     ? 'Вставьте или отредактируйте текст договора — все вкладки пересчитаются автоматически:'
-                    : 'Выделите фрагмент текста для цитирования в ответе:'}
+                    : 'Выделите фрагмент текста для цитирования в ответе или запустите OCR-сканер:'}
                 </span>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <input
+                    ref={ocrUploadRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/bmp"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleRunOcrScan(e.target.files?.[0]);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={ocrBusy}
+                    onClick={() => ocrUploadRef.current?.click()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-1 text-xs text-emerald-200 hover:bg-emerald-900/70 disabled:opacity-50 transition-colors"
+                    title="Локальное OCR-распознавание сканов и фото (Tesseract.js RU+EN)"
+                  >
+                    {ocrBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ScanText className="h-3.5 w-3.5" />}
+                    <span>{ocrBusy ? ocrProgress || 'OCR...' : 'OCR скан (RU+EN)'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setIsEditingText((v) => !v)}
@@ -781,6 +973,16 @@ export const DocumentInspectorModal: React.FC<DocumentInspectorModalProps> = ({
                   )}
                 </div>
               </div>
+              {ocrError && (
+                <div className="rounded-lg border border-rose-800/60 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+                  {ocrError}
+                </div>
+              )}
+              {!ocrBusy && ocrProgress && !ocrError && (
+                <div className="rounded-lg border border-emerald-800/50 bg-emerald-950/25 px-3 py-1.5 text-[11px] font-mono text-emerald-300">
+                  {ocrProgress}
+                </div>
+              )}
 
               {isEditingText ? (
                 <textarea

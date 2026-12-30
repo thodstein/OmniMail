@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Lock, KeyRound, Fingerprint } from 'lucide-react';
+import { getRegisteredPasskey, isWebAuthnAvailable, verifyBiometricPasskey } from '../logic/webauthnLock';
 
 interface PanicLockOverlayProps {
   isLocked: boolean;
@@ -19,6 +20,9 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
   const [checking, setChecking] = useState(false);
 
   if (!isLocked) return null;
+
+  const enrolledPasskey = getRegisteredPasskey();
+  const webAuthnReady = isWebAuthnAvailable();
 
   const handleAttemptUnlock = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -52,6 +56,24 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
       setError('Custom master passphrase is set — enter it to derive your AES-GCM vault key.');
       return;
     }
+
+    if (enrolledPasskey && webAuthnReady) {
+      setChecking(true);
+      setError(null);
+      try {
+        const res = await verifyBiometricPasskey();
+        if (res.ok) {
+          onUnlock();
+        } else {
+          setError(res.error || 'WebAuthn biometric verification failed.');
+        }
+      } finally {
+        setChecking(false);
+      }
+      return;
+    }
+
+    // No passkey enrolled yet & no custom passphrase: allow quick local unlock
     setError(null);
     onUnlock();
   };
@@ -103,14 +125,19 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
               className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold text-xs transition-all shadow-md active:scale-95"
             >
               <KeyRound className="w-4 h-4" />
-              <span>{checking ? 'Deriving Key...' : 'Unlock Vault'}</span>
+              <span>{checking ? 'Verifying...' : 'Unlock Vault'}</span>
             </button>
 
             <button
               type="button"
+              disabled={checking}
               onClick={handleBiometricUnlock}
-              className="flex items-center justify-center px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 transition-colors"
-              title="Unlock with Biometrics (Windows Hello / Android BiometricPrompt)"
+              className="flex items-center justify-center px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-medium border border-slate-700 transition-colors"
+              title={
+                enrolledPasskey
+                  ? `Verify WebAuthn Biometric Passkey (${enrolledPasskey.label})`
+                  : 'Quick Biometric Unlock (enroll WebAuthn Passkey in Security Settings)'
+              }
             >
               <Fingerprint className="w-4 h-4 text-emerald-400" />
             </button>
@@ -120,6 +147,8 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
         <div className="text-[11px] font-mono text-slate-500 pt-2 border-t border-slate-800/80">
           {customPassphraseEnabled
             ? 'PBKDF2-SHA256 (120,000 iterations) master passphrase active.'
+            : enrolledPasskey
+            ? `WebAuthn Passkey enrolled (${enrolledPasskey.label}) · click Fingerprint to verify.`
             : <>Hint: type <strong className="text-slate-300">omnicore</strong> or click the fingerprint icon.</>}
         </div>
       </div>

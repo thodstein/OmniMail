@@ -6,6 +6,9 @@ import { extractOtpCode, extractParcelTracking, extractReceiptInfo } from './ent
 import { decodeRfc2047, unpackWinmailTnef, buildTnefBuffer } from './charsetAndTnef.ts';
 import { searchOramaMail } from './oramaSearch.ts';
 import { extractDocumentTextFromBytes } from './binaryDocParser.ts';
+import { parseVCardContent, buildVCardExport } from './vcardParser.ts';
+import { computeDocumentRedlineDiff } from './documentDiff.ts';
+import { semanticSearchEmails } from '../services/localBrowserAi.ts';
 import { sanitizeForAiPrompt } from './promptInjectionGuard.ts';
 import { evaluateSieveRule, applySieveRules, DEFAULT_SIEVE_RULES, SieveRule } from './sieveRules.ts';
 import { normalizeSubject, buildJwzThreads } from './jwzThreading.ts';
@@ -1388,4 +1391,106 @@ test('real engines: RFC 2047 KOI8-R/UTF-8, Orama fuzzy search, and binaryDocPars
   assert.equal(parsedTnef.text.includes('budget.csv'), true);
   assert.equal(parsedTnef.embeddedAttachments?.[0].name, 'budget.csv');
 });
+
+test('vcardParser: parses folded RFC 6350 vCards and exports round-trip VCF', () => {
+  const sampleVcf = [
+    'BEGIN:VCARD',
+    'VERSION:3.0',
+    'FN:Елена Смирнова',
+    'EMAIL;TYPE=WORK:elena.smirnova@omnicorp.ru',
+    'ORG:OmniCorp Legal',
+    'TEL;TYPE=CELL:+7-999-123-4567',
+    'NOTE:VIP юридический ',
+    ' консультант',
+    'END:VCARD',
+  ].join('\r\n');
+
+  const parsed = parseVCardContent(sampleVcf);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].name, 'Елена Смирнова');
+  assert.equal(parsed[0].email, 'elena.smirnova@omnicorp.ru');
+  assert.equal(parsed[0].organization, 'OmniCorp Legal');
+  assert.equal(parsed[0].phone, '+7-999-123-4567');
+  assert.equal(parsed[0].notes?.includes('консультант'), true);
+
+  const exported = buildVCardExport(parsed);
+  assert.equal(exported.includes('BEGIN:VCARD'), true);
+  assert.equal(exported.includes('EMAIL;TYPE=INTERNET:elena.smirnova@omnicorp.ru'), true);
+});
+
+test('documentDiff: computes redline additions, removals, and similarity via jsdiff', () => {
+  const v1 = 'Стоимость услуг составляет 100 000 рублей. Оплата в течение 10 рабочих дней.';
+  const v2 = 'Стоимость услуг составляет 150 000 рублей. Оплата в течение 30 календарных дней.';
+  const diff = computeDocumentRedlineDiff(v1, v2);
+  assert.ok(diff.addedWords >= 2);
+  assert.ok(diff.removedWords >= 2);
+  assert.ok(diff.similarityPercent > 40 && diff.similarityPercent < 95);
+  assert.equal(diff.hunks.some((h) => h.added && h.value.includes('150')), true);
+  assert.equal(diff.hunks.some((h) => h.removed && h.value.includes('100')), true);
+});
+
+test('localBrowserAi: offline Unicode semantic vector search ranks Russian/English relevant email first', () => {
+  const emails = [
+    {
+      id: 'vec_1',
+      accountId: 'acc_1',
+      threadId: 'th_1',
+      from: { name: 'Turkish Airlines', email: 'tickets@thy.com' },
+      to: [{ name: 'Me', email: 'me@example.com' }],
+      subject: 'Подтверждение авиабилета Москва Стамбул',
+      bodyPlain: 'Ваш рейс TK418 вылетает из Шереметьево 15 января. Посадочный талон во вложении.',
+      bodyHtml: '',
+      previewSnippet: '',
+      date: new Date().toISOString(),
+      folder: 'inbox',
+      category: 'Primary',
+      isRead: false,
+      isStarred: false,
+      hasAttachments: false,
+      attachments: [],
+      rawHeaders: {},
+      securityRadar: {
+        dkim: 'pass', spf: 'pass', dmarc: 'pass', arc: 'pass',
+        trackingPixelsBlocked: 0, trackersStripped: [], hasHomoglyphSpoof: false, fromReplyToMismatch: false, isEncrypted: false,
+      },
+    },
+    {
+      id: 'vec_2',
+      accountId: 'acc_1',
+      threadId: 'th_2',
+      from: { name: 'GitHub', email: 'noreply@github.com' },
+      to: [{ name: 'Me', email: 'me@example.com' }],
+      subject: 'Security alert: new SSH key added',
+      bodyPlain: 'A new authentication key was added to your account.',
+      bodyHtml: '',
+      previewSnippet: '',
+      date: new Date().toISOString(),
+      folder: 'inbox',
+      category: 'Primary',
+      isRead: false,
+      isStarred: false,
+      hasAttachments: false,
+      attachments: [],
+      rawHeaders: {},
+      securityRadar: {
+        dkim: 'pass', spf: 'pass', dmarc: 'pass', arc: 'pass',
+        trackingPixelsBlocked: 0, trackersStripped: [], hasHomoglyphSpoof: false, fromReplyToMismatch: false, isEncrypted: false,
+      },
+    },
+  ] as unknown as EmailMessage[];
+
+  const hits = semanticSearchEmails(emails, 'авиабилеты вылет рейс Стамбул', 5);
+  assert.ok(hits.length >= 1);
+  assert.equal(hits[0].email.id, 'vec_1');
+});
+
+test('dnsAndTemplates: auditUnsubscribeHeader exposes httpsUrl for RFC 8058 One-Click POST', () => {
+  const res = auditUnsubscribeHeader(
+    { httpUrl: 'https://unsubscribe.news.example.com/oneclick?id=42' },
+    'digest@example.com'
+  );
+  assert.equal(res.status, 'one_click_https');
+  assert.equal(res.httpsUrl, 'https://unsubscribe.news.example.com/oneclick?id=42');
+});
+
 

@@ -16,6 +16,7 @@ export interface UnsubscribeAuditResult {
   status: 'one_click_https' | 'mailto' | 'suspicious_link' | 'none';
   domainMismatch: boolean;
   details: string;
+  httpsUrl?: string | null;
 }
 
 export interface AttachmentRiskResult {
@@ -155,6 +156,7 @@ export function auditUnsubscribeHeader(
         status: 'suspicious_link',
         domainMismatch: true,
         details: `Unsubscribe domain (${urlDomain}) differs from sender (${senderDomain}).`,
+        httpsUrl: rawUrl,
       };
     }
 
@@ -162,6 +164,7 @@ export function auditUnsubscribeHeader(
       status: 'one_click_https',
       domainMismatch: false,
       details: `Verified HTTPS RFC 8058 endpoint (${urlDomain || 'aligned'}).`,
+      httpsUrl: rawUrl,
     };
   }
 

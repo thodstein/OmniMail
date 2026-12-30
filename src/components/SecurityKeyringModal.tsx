@@ -12,11 +12,19 @@ import {
   Trash2,
   Upload,
   Loader2,
+  Fingerprint,
 } from 'lucide-react';
 import { PgpKey, Account, ProxyRouting } from '../types/mail';
 import { buildPgpKeyringAsc } from '../logic/headerForensics';
 import { triggerTextDownload } from '../logic/emlExporter';
 import { generateSovereignKeypair, inspectArmoredPublicKey } from '../logic/openpgpCrypto';
+import {
+  clearRegisteredPasskey,
+  getRegisteredPasskey,
+  isWebAuthnAvailable,
+  registerBiometricPasskey,
+  StoredPasskeyMeta,
+} from '../logic/webauthnLock';
 
 interface SecurityKeyringModalProps {
   isOpen: boolean;
@@ -47,6 +55,9 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
   const [newKeyType, setNewKeyType] = useState<'Ed25519' | 'RSA-4096'>('Ed25519');
   const [generatingKey, setGeneratingKey] = useState(false);
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
+  const [passkeyMeta, setPasskeyMeta] = useState<StoredPasskeyMeta | null>(() => getRegisteredPasskey());
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyNotice, setPasskeyNotice] = useState<string | null>(null);
   const importKeyRef = React.useRef<HTMLInputElement>(null);
 
   if (!isOpen) return null;
@@ -393,6 +404,74 @@ export const SecurityKeyringModal: React.FC<SecurityKeyringModalProps> = ({
                   <li>Closes all open SQLCipher file descriptors.</li>
                   <li>Locks the application screen requiring master passphrase or biometrics.</li>
                 </ul>
+              </div>
+
+              {/* WebAuthn / Passkey Biometric Enrollment */}
+              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Fingerprint className="w-4 h-4 text-emerald-400" />
+                    <span className="font-semibold text-slate-100">
+                      WebAuthn / Passkey Biometric Lock (Windows Hello · Touch ID · Android)
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">
+                    {passkeyMeta ? 'ENROLLED' : isWebAuthnAvailable() ? 'READY' : 'UNAVAILABLE'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Enroll a hardware-backed platform passkey via the browser WebAuthn API so unlocking from Panic Lock verifies your device biometrics. Only the public credential ID is saved.
+                </p>
+                {passkeyNotice && (
+                  <div className="text-[11px] font-mono text-emerald-300 bg-emerald-950/30 border border-emerald-700/40 rounded px-2.5 py-1.5">
+                    {passkeyNotice}
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+                  <div className="text-[11px] font-mono text-slate-500">
+                    {passkeyMeta
+                      ? `Registered ${new Date(passkeyMeta.registeredAt).toLocaleString()} · ID: ${passkeyMeta.credentialId.slice(0, 14)}...`
+                      : 'No platform passkey enrolled yet.'}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {passkeyMeta && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearRegisteredPasskey();
+                          setPasskeyMeta(null);
+                          setPasskeyNotice('Biometric passkey removed from this browser.');
+                        }}
+                        className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium"
+                      >
+                        Remove Passkey
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={passkeyBusy || !isWebAuthnAvailable()}
+                      onClick={async () => {
+                        setPasskeyBusy(true);
+                        setPasskeyNotice(null);
+                        try {
+                          const res = await registerBiometricPasskey();
+                          if (res.ok && res.meta) {
+                            setPasskeyMeta(res.meta);
+                            setPasskeyNotice('WebAuthn biometric passkey enrolled successfully.');
+                          } else {
+                            setPasskeyNotice(res.error || 'Biometric enrollment failed.');
+                          }
+                        } finally {
+                          setPasskeyBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-semibold"
+                    >
+                      <Fingerprint className="w-3.5 h-3.5" />
+                      <span>{passkeyBusy ? 'Prompting Authenticator...' : passkeyMeta ? 'Re-Enroll Passkey' : 'Enroll Biometric Passkey'}</span>
+                    </button>
+                  </div>
+                </div>
               </div>
 
               <div className="p-4 rounded-xl bg-red-950/40 border border-red-700/60 flex items-center justify-between gap-4">

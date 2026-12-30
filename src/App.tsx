@@ -297,6 +297,16 @@ export default function App() {
   const imapPasswordRef = React.useRef('');
   const [imapBusy, setImapBusy] = useState(false);
   const [imapStatus, setImapStatus] = useState<string | null>(null);
+  const imapIdleAbortRef = React.useRef<AbortController | null>(null);
+  const [imapIdleActive, setImapIdleActive] = useState(false);
+  const [imapIdleStatus, setImapIdleStatus] = useState<string | null>(null);
+
+  const [showCardDav, setShowCardDav] = useState(false);
+  const [cardDavUrl, setCardDavUrl] = useState('');
+  const [cardDavUser, setCardDavUser] = useState('');
+  const [cardDavPass, setCardDavPass] = useState('');
+  const [cardDavBusy, setCardDavBusy] = useState(false);
+  const [cardDavStatus, setCardDavStatus] = useState<string | null>(null);
 
   const [jmapConfig, setJmapConfig] = useState<JmapConnectionConfig>(() =>
     loadJson<JmapConnectionConfig>('omnimail_jmap_cfg', {
@@ -817,6 +827,151 @@ export default function App() {
       showStatusToast(msg);
     } finally {
       setImapBusy(false);
+    }
+  };
+
+  const handleToggleImapIdle = (cfg: ImapSmtpConnectionConfig, password: string) => {
+    if (imapIdleActive) {
+      imapIdleAbortRef.current?.abort();
+      imapIdleAbortRef.current = null;
+      setImapIdleActive(false);
+      setImapIdleStatus('IMAP IDLE push stopped.');
+      showStatusToast('IMAP IDLE live push disconnected.');
+      return;
+    }
+
+    const effectivePass = password || imapPasswordRef.current;
+    if (!cfg.imapHost || !cfg.username || !effectivePass) {
+      setImapIdleStatus('Enter IMAP host, username, and app password first.');
+      return;
+    }
+
+    setImapConfig(cfg);
+    imapPasswordRef.current = effectivePass;
+    const controller = new AbortController();
+    imapIdleAbortRef.current = controller;
+    setImapIdleActive(true);
+    setImapIdleStatus(`Opening RFC 2177 IMAP IDLE stream to ${cfg.imapHost}...`);
+
+    void (async () => {
+      try {
+        const res = await fetch('/api/mail/imap/idle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: cfg.imapHost,
+            port: cfg.imapPort,
+            secure: cfg.imapTls,
+            user: cfg.username,
+            pass: effectivePass,
+            mailbox: 'INBOX',
+          }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.error || `IMAP IDLE HTTP ${res.status}`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+          for (const frame of frames) {
+            const eventMatch = frame.match(/^event:\s*(.+)$/m);
+            const dataMatch = frame.match(/^data:\s*(.+)$/m);
+            if (!eventMatch || !dataMatch) continue;
+            const evName = eventMatch[1].trim();
+            const payload = JSON.parse(dataMatch[1]) as Record<string, unknown>;
+            if (evName === 'connected') {
+              setImapIdleStatus(
+                `IDLE Live Push connected (${String(payload.mailbox || 'INBOX')} · ${Number(payload.exists || 0)} msgs)`
+              );
+              showStatusToast(`IMAP IDLE Push active on ${cfg.imapHost}.`);
+            } else if (evName === 'exists') {
+              const added = Number(payload.newMessages || 1);
+              setImapIdleStatus(`Push event: +${added} new message(s) at ${new Date().toLocaleTimeString()}`);
+              showStatusToast(`IMAP IDLE Push: ${added} new email(s) arrived — syncing...`);
+              void handleSyncImap(cfg, effectivePass);
+            } else if (evName === 'error') {
+              setImapIdleStatus(`IDLE Error: ${String(payload.message || 'stream failed')}`);
+            } else if (evName === 'rotate') {
+              setImapIdleStatus('IDLE session rotated cleanly (5 min cap). Click Start IDLE Push to resume.');
+            }
+          }
+        }
+      } catch (err: unknown) {
+        if ((err as { name?: string })?.name !== 'AbortError') {
+          setImapIdleStatus(`IDLE Failed: ${err instanceof Error ? err.message : 'connection error'}`);
+        }
+      } finally {
+        setImapIdleActive(false);
+        imapIdleAbortRef.current = null;
+      }
+    })();
+  };
+
+  const handleSyncCardDav = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cardDavUrl.trim()) return;
+    setCardDavBusy(true);
+    setCardDavStatus(null);
+    try {
+      const res = await fetch('/api/carddav/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: cardDavUrl.trim(),
+          username: cardDavUser.trim() || undefined,
+          password: cardDavPass || undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        contacts?: Array<{ id: string; name: string; email: string; organization?: string; phone?: string; notes?: string }>;
+      };
+      if (!res.ok || !data.ok) {
+        setCardDavStatus(data.error || `CardDAV HTTP ${res.status}`);
+        return;
+      }
+      const synced = data.contacts || [];
+      if (synced.length === 0) {
+        setCardDavStatus('Connected to CardDAV addressbook: 0 contacts returned.');
+        return;
+      }
+      setContacts((prev) => {
+        const byEmail = new Map(prev.map((c) => [c.email.toLowerCase(), c]));
+        for (const item of synced) {
+          const key = item.email.toLowerCase();
+          if (!byEmail.has(key)) {
+            byEmail.set(key, {
+              id: item.id,
+              name: item.name,
+              email: item.email,
+              organization: item.organization || 'CardDAV Synced',
+              vip: false,
+              firstSeen: new Date().toISOString().split('T')[0],
+              totalEmails: 0,
+              notes: item.notes || (item.phone ? `Tel: ${item.phone}` : 'Synced via CardDAV RFC 6352'),
+            });
+          }
+        }
+        return Array.from(byEmail.values());
+      });
+      setCardDavStatus(`Synced ${synced.length} contact(s) via CardDAV RFC 6352.`);
+      showStatusToast(`CardDAV synced ${synced.length} contacts.`);
+    } catch (err: unknown) {
+      setCardDavStatus(err instanceof Error ? err.message : 'CardDAV sync failed.');
+    } finally {
+      setCardDavBusy(false);
     }
   };
 
@@ -2550,6 +2705,14 @@ export default function App() {
                   />
                   <button
                     type="button"
+                    onClick={() => setShowCardDav((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-emerald-700/50 text-xs font-medium text-emerald-200"
+                  >
+                    <Server className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>CardDAV Sync</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => vcfInputRef.current?.click()}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200"
                   >
@@ -2570,6 +2733,52 @@ export default function App() {
                   </button>
                 </div>
               </div>
+              {showCardDav && (
+                <form
+                  onSubmit={handleSyncCardDav}
+                  className="p-4 rounded-xl bg-slate-900/90 border border-emerald-700/40 space-y-3 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-semibold text-emerald-200">
+                      Live CardDAV Sync (RFC 6352 · Nextcloud / Fastmail / Radicale / iCloud)
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400">HTTPS public-host SSRF guarded</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="url"
+                      value={cardDavUrl}
+                      onChange={(e) => setCardDavUrl(e.target.value)}
+                      placeholder="https://carddav.example.com/addressbooks/user/contacts/"
+                      className="sm:col-span-3 bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 font-mono text-slate-100 outline-none focus:border-emerald-500"
+                    />
+                    <input
+                      type="text"
+                      value={cardDavUser}
+                      onChange={(e) => setCardDavUser(e.target.value)}
+                      placeholder="Username (optional)"
+                      className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 font-mono text-slate-100 outline-none"
+                    />
+                    <input
+                      type="password"
+                      value={cardDavPass}
+                      onChange={(e) => setCardDavPass(e.target.value)}
+                      placeholder="App Password (RAM only)"
+                      className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 font-mono text-slate-100 outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={cardDavBusy || !cardDavUrl.trim()}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
+                    >
+                      {cardDavBusy ? 'Syncing CardDAV...' : 'Pull CardDAV Contacts'}
+                    </button>
+                  </div>
+                  {cardDavStatus && (
+                    <div className="text-[11px] font-mono text-slate-300">{cardDavStatus}</div>
+                  )}
+                </form>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {contacts.map((c) => (
                   <div
@@ -2894,6 +3103,7 @@ export default function App() {
         onClose={() => setIsWatchdogOpen(false)}
         privacyMode={privacyMode}
         onOpenUpdates={() => setIsUpdatesOpen(true)}
+        onOpenBackup={() => setIsP2pSyncOpen(true)}
       />
       <ReleaseUpdaterModal
         isOpen={isUpdatesOpen}
@@ -2928,6 +3138,9 @@ export default function App() {
         imapBusy={imapBusy}
         imapStatus={imapStatus}
         onSyncImap={handleSyncImap}
+        imapIdleActive={imapIdleActive}
+        imapIdleStatus={imapIdleStatus}
+        onToggleImapIdle={handleToggleImapIdle}
         jmapConfig={jmapConfig}
         jmapBusy={jmapBusy}
         jmapStatus={jmapStatus}

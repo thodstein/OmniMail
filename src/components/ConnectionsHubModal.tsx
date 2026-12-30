@@ -13,6 +13,8 @@ import {
   Lock,
   Loader2,
   Database,
+  Radio,
+  Zap,
 } from 'lucide-react';
 import { ImapSmtpConnectionConfig, JmapConnectionConfig } from '../types/mail';
 import {
@@ -21,6 +23,14 @@ import {
   HybridAiSettings,
 } from '../logic/aiRouterConfig';
 import { GmailProfile } from '../services/gmailService';
+import {
+  getWebLlmState,
+  isWebGpuSupported,
+  loadWebLlmModel,
+  unloadWebLlmModel,
+  WEB_LLM_MODELS,
+  WebLlmRuntimeState,
+} from '../services/localBrowserAi';
 
 export interface ConnectionsHubModalProps {
   isOpen: boolean;
@@ -39,6 +49,9 @@ export interface ConnectionsHubModalProps {
   imapBusy: boolean;
   imapStatus: string | null;
   onSyncImap: (config: ImapSmtpConnectionConfig, password: string) => Promise<void>;
+  imapIdleActive?: boolean;
+  imapIdleStatus?: string | null;
+  onToggleImapIdle?: (config: ImapSmtpConnectionConfig, password: string) => void;
   // JMAP
   jmapConfig: JmapConnectionConfig;
   jmapBusy: boolean;
@@ -83,6 +96,9 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
   imapBusy,
   imapStatus,
   onSyncImap,
+  imapIdleActive = false,
+  imapIdleStatus = null,
+  onToggleImapIdle,
   jmapConfig,
   jmapBusy,
   jmapStatus,
@@ -118,6 +134,10 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
   const [confirmVaultPass, setConfirmVaultPass] = useState('');
   const [vaultMsg, setVaultMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [vaultSaving, setVaultSaving] = useState(false);
+
+  // On-device WebGPU LLM (@mlc-ai/web-llm)
+  const [selectedWebLlmId, setSelectedWebLlmId] = useState(WEB_LLM_MODELS[0].id);
+  const [webLlmState, setWebLlmState] = useState<WebLlmRuntimeState>(() => getWebLlmState());
 
   useEffect(() => {
     if (isOpen) {
@@ -397,7 +417,7 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
                   />
                 </div>
 
-                <div className="sm:col-span-2 flex items-center justify-between pt-2">
+                <div className="sm:col-span-2 flex items-center justify-between gap-2 flex-wrap pt-2">
                   <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
@@ -409,16 +429,41 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
                     />
                     <span>Enforce Implicit TLS (993 / 465)</span>
                   </label>
-                  <button
-                    onClick={() => onSyncImap(localImap, imapPassword)}
-                    disabled={imapBusy || !localImap.imapHost || !localImap.username || !imapPassword}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold"
-                  >
-                    {imapBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                    <span>Connect &amp; Sync IMAP</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {onToggleImapIdle && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleImapIdle(localImap, imapPassword)}
+                        disabled={!imapIdleActive && (!localImap.imapHost || !localImap.username || !imapPassword)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold disabled:opacity-50 ${
+                          imapIdleActive
+                            ? 'bg-emerald-950/60 border-emerald-600/60 text-emerald-200 hover:bg-emerald-900/60'
+                            : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                        }`}
+                        title="Keep a real-time RFC 2177 IMAP IDLE SSE stream open for instant push notifications"
+                      >
+                        <Radio className={`w-3.5 h-3.5 ${imapIdleActive ? 'text-emerald-400 animate-pulse' : 'text-slate-400'}`} />
+                        <span>{imapIdleActive ? 'Stop IDLE Push' : 'Start IDLE Push (SSE)'}</span>
+                      </button>
+                    )}
+                    <button
+                      onClick={() => onSyncImap(localImap, imapPassword)}
+                      disabled={imapBusy || !localImap.imapHost || !localImap.username || !imapPassword}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold"
+                    >
+                      {imapBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                      <span>Connect &amp; Sync IMAP</span>
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              {imapIdleStatus && (
+                <div className="p-2.5 rounded-lg bg-emerald-950/30 border border-emerald-700/50 text-emerald-200 font-mono text-[11px] flex items-center gap-2">
+                  <Radio className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>{imapIdleStatus}</span>
+                </div>
+              )}
 
               {imapStatus && (
                 <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 font-mono text-[11px]">
@@ -617,6 +662,102 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
                   >
                     {aiProbeResult.text}
                   </div>
+                )}
+              </div>
+
+              {/* On-Device Browser WebGPU LLM (@mlc-ai/web-llm) */}
+              <div className="p-4 rounded-xl bg-slate-950 border border-emerald-700/40 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Zap className="w-4 h-4 text-emerald-400" />
+                    <span className="font-semibold text-slate-100">
+                      On-Device WebGPU Local LLM (@mlc-ai/web-llm)
+                    </span>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded font-mono text-[10px] border ${
+                      webLlmState.status === 'ready'
+                        ? 'bg-emerald-950 text-emerald-300 border-emerald-700/50'
+                        : isWebGpuSupported()
+                        ? 'bg-slate-900 text-sky-300 border-slate-700'
+                        : 'bg-amber-950 text-amber-300 border-amber-700/50'
+                    }`}
+                  >
+                    {webLlmState.status === 'ready'
+                      ? 'LOADED IN VRAM'
+                      : webLlmState.status === 'loading'
+                      ? `LOADING ${webLlmState.progressPercent}%`
+                      : isWebGpuSupported()
+                      ? 'WEBGPU READY'
+                      : 'NO WEBGPU'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Run quantized local LLMs directly inside your browser GPU with zero cloud traffic — works even under <code className="text-emerald-300">AirgappedLocalOnly</code> Privacy Gate.
+                </p>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <select
+                    value={selectedWebLlmId}
+                    onChange={(e) => setSelectedWebLlmId(e.target.value)}
+                    disabled={webLlmState.status === 'loading'}
+                    className="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100 outline-none"
+                  >
+                    {WEB_LLM_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label} ({m.vramHint})
+                      </option>
+                    ))}
+                  </select>
+                  {webLlmState.status === 'ready' ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const next = await unloadWebLlmModel();
+                        setWebLlmState(next);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold"
+                    >
+                      Unload Model
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={webLlmState.status === 'loading' || !isWebGpuSupported()}
+                      onClick={async () => {
+                        const next = await loadWebLlmModel(selectedWebLlmId, (st) => setWebLlmState(st));
+                        setWebLlmState(next);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
+                    >
+                      {webLlmState.status === 'loading' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Zap className="w-3.5 h-3.5" />
+                      )}
+                      <span>{webLlmState.status === 'loading' ? 'Downloading...' : 'Load On-Device Model'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {webLlmState.status === 'loading' && (
+                  <div className="space-y-1">
+                    <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-500 transition-all duration-300"
+                        style={{ width: `${Math.max(4, webLlmState.progressPercent)}%` }}
+                      />
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400 truncate">{webLlmState.progressText}</div>
+                  </div>
+                )}
+
+                {webLlmState.status === 'ready' && (
+                  <div className="text-[11px] font-mono text-emerald-300">{webLlmState.progressText}</div>
+                )}
+
+                {webLlmState.error && (
+                  <div className="text-[11px] font-mono text-amber-300">{webLlmState.error}</div>
                 )}
               </div>
             </div>

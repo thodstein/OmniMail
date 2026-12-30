@@ -8,9 +8,10 @@ import { decodeBytesWithCharset, unpackWinmailTnef } from './charsetAndTnef';
 
 export interface ExtractedBinaryDocument {
   text: string;
-  format: 'pdf' | 'docx' | 'xlsx' | 'tnef' | 'text';
+  format: 'pdf' | 'docx' | 'xlsx' | 'tnef' | 'ocr' | 'text';
   pageCount?: number;
   sheetCount?: number;
+  ocrConfidence?: number;
   embeddedAttachments?: Array<{ name: string; size: number; type: string }>;
   warnings: string[];
 }
@@ -20,6 +21,11 @@ function getFileExtension(fileName: string): string {
   return parts.length > 1 ? parts[parts.length - 1] : '';
 }
 
+function isImageLike(fileName: string, mimeType: string): boolean {
+  const ext = getFileExtension(fileName);
+  return ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'tif', 'tiff'].includes(ext) || mimeType.startsWith('image/');
+}
+
 function isPlainTextLike(fileName: string, mimeType: string): boolean {
   const ext = getFileExtension(fileName);
   const textExts = new Set([
@@ -27,6 +33,46 @@ function isPlainTextLike(fileName: string, mimeType: string): boolean {
     'eml', 'ics', 'vcf', 'log', 'yaml', 'yml', 'ini', 'sql', 'js', 'ts', 'tsx', 'py', 'rs', 'go',
   ]);
   return textExts.has(ext) || mimeType.startsWith('text/') || mimeType.includes('json') || mimeType.includes('xml');
+}
+
+/**
+ * Real client-side OCR powered by Tesseract.js (`tesseract.js`) supporting Russian + English scans.
+ */
+export async function runImageOcr(
+  source: Blob | File | ArrayBuffer | Uint8Array,
+  lang = 'rus+eng',
+  onProgress?: (percent: number, status: string) => void
+): Promise<{ text: string; confidence: number }> {
+  const tesseractMod = await import('tesseract.js');
+  const createWorker = tesseractMod.createWorker || (tesseractMod as unknown as { default?: typeof tesseractMod }).default?.createWorker;
+  if (!createWorker) {
+    throw new Error('Tesseract.js OCR worker could not be loaded.');
+  }
+
+  const worker = await createWorker(lang, 1, {
+    logger: (m: { status?: string; progress?: number }) => {
+      if (onProgress) {
+        const pct = typeof m.progress === 'number' ? Math.round(m.progress * 100) : 0;
+        onProgress(pct, m.status || 'recognizing');
+      }
+    },
+  });
+
+  try {
+    const inputBlob =
+      source instanceof Blob
+        ? source
+        : source instanceof Uint8Array
+        ? new Blob([new Uint8Array(source)])
+        : new Blob([source]);
+    const res = await worker.recognize(inputBlob);
+    return {
+      text: String(res.data?.text || '').trim(),
+      confidence: Math.round(Number(res.data?.confidence || 0)),
+    };
+  } finally {
+    await worker.terminate();
+  }
 }
 
 async function extractPdfText(buffer: ArrayBuffer): Promise<{ text: string; pageCount: number }> {
@@ -110,7 +156,7 @@ async function extractXlsxText(buffer: ArrayBuffer): Promise<{ text: string; she
 
 /**
  * Extracts real readable text and metadata from PDF, DOCX, XLSX, MS-TNEF (winmail.dat),
- * or UTF-8 / Windows-1251 text files.
+ * scanned images (Tesseract.js OCR), or UTF-8 / Windows-1251 text files.
  */
 export async function extractDocumentTextFromBytes(
   fileName: string,
@@ -124,8 +170,18 @@ export async function extractDocumentTextFromBytes(
   try {
     if (ext === 'pdf' || lowerMime === 'application/pdf') {
       const { text, pageCount } = await extractPdfText(buffer);
-      if (!text) warnings.push('PDF contains no selectable text layer (it may be a scanned image).');
+      if (!text) warnings.push('PDF contains no selectable text layer (use OCR scan in Document Inspector for scanned pages).');
       return { text, format: 'pdf', pageCount, warnings };
+    }
+
+    if (isImageLike(fileName, lowerMime)) {
+      if (typeof window !== 'undefined') {
+        const ocr = await runImageOcr(new Blob([buffer], { type: lowerMime || 'image/png' }), 'rus+eng');
+        if (!ocr.text) warnings.push('Tesseract.js OCR did not detect readable text on this image.');
+        return { text: ocr.text, format: 'ocr', ocrConfidence: ocr.confidence, warnings };
+      }
+      warnings.push('Image OCR runs on-device in browser via Tesseract.js.');
+      return { text: '', format: 'ocr', warnings };
     }
 
     if (

@@ -156,16 +156,21 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
     signedByKeyIds: string[];
   } | null>(null);
   const [dnsAuthBusy, setDnsAuthBusy] = useState(false);
+  const [unsubBusy, setUnsubBusy] = useState(false);
+  const [unsubStatusMsg, setUnsubStatusMsg] = useState<string | null>(null);
   const [dnsAuthResult, setDnsAuthResult] = useState<{
     domain?: string;
     hasMx?: boolean;
     spfRecord?: string | null;
     dmarcPolicy?: string;
+    bimi?: { record: string; logoUrl: string | null; authorityUrl: string | null } | null;
+    dkimResults?: Array<{ signingDomain?: string; selector?: string; status: string }>;
     error?: string;
   } | null>(null);
 
   useEffect(() => {
     setUnsubscribed(false);
+    setUnsubStatusMsg(null);
     setShowLabelMenu(false);
     setQuickReplyText('');
     setHeaderForensics(null);
@@ -591,27 +596,42 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                     const res = await fetch('/api/mail/auth-verify', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ senderEmail: email.from.email }),
+                      body: JSON.stringify({
+                        senderEmail: email.from.email,
+                        rawHeaders: email.rawHeaders,
+                      }),
                     });
                     const data = (await res.json()) as {
                       ok?: boolean;
                       error?: string;
-                      dns?: { domain?: string; hasMx?: boolean; spfRecord?: string | null; dmarcPolicy?: string };
+                      mailauth?: {
+                        dkim?: Array<{ signingDomain?: string; selector?: string; status: string }>;
+                      } | null;
+                      dns?: {
+                        domain?: string;
+                        hasMx?: boolean;
+                        spfRecord?: string | null;
+                        dmarcPolicy?: string;
+                        bimi?: { record: string; logoUrl: string | null; authorityUrl: string | null } | null;
+                      };
                     };
                     if (!res.ok || !data.ok) {
                       setDnsAuthResult({ error: data.error || 'DNS check failed' });
                     } else {
-                      setDnsAuthResult(data.dns || { error: 'No DNS records found' });
+                      setDnsAuthResult({
+                        ...(data.dns || {}),
+                        dkimResults: data.mailauth?.dkim || [],
+                      });
                     }
                   } catch {
-                    setDnsAuthResult({ error: 'Network error during DNS check' });
+                    setDnsAuthResult({ error: 'Network error during DNS/BIMI check' });
                   } finally {
                     setDnsAuthBusy(false);
                   }
                 }}
                 className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-indigo-300 text-[10px] font-mono disabled:opacity-50"
               >
-                {dnsAuthBusy ? 'Verifying...' : 'Verify Live DNS'}
+                {dnsAuthBusy ? 'Verifying...' : 'Verify Live DNS + BIMI'}
               </button>
             </div>
           </div>
@@ -632,6 +652,27 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                   <span className={dnsAuthResult.dmarcPolicy && dnsAuthResult.dmarcPolicy !== 'none' ? 'text-emerald-300' : 'text-amber-300'}>
                     DMARC Policy: {(dnsAuthResult.dmarcPolicy || 'none').toUpperCase()}
                   </span>
+                  {dnsAuthResult.dkimResults && dnsAuthResult.dkimResults.length > 0 && (
+                    <span className="text-sky-300">
+                      mailauth DKIM: {dnsAuthResult.dkimResults[0].status.toUpperCase()}
+                      {dnsAuthResult.dkimResults[0].selector ? ` (${dnsAuthResult.dkimResults[0].selector})` : ''}
+                    </span>
+                  )}
+                  {dnsAuthResult.bimi ? (
+                    <span className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/50 text-emerald-300">
+                      {dnsAuthResult.bimi.logoUrl && (
+                        <img
+                          src={dnsAuthResult.bimi.logoUrl}
+                          alt="BIMI Verified Brand Logo"
+                          className="w-3.5 h-3.5 rounded-sm bg-white object-contain"
+                          referrerPolicy="no-referrer"
+                        />
+                      )}
+                      <span>BIMI: VERIFIED{dnsAuthResult.bimi.authorityUrl ? ' (VMC)' : ''}</span>
+                    </span>
+                  ) : (
+                    <span className="text-slate-500">BIMI: NONE</span>
+                  )}
                 </>
               )}
             </div>
@@ -778,20 +819,57 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
               <span className="truncate">{unsubAudit.details}</span>
             </div>
             <button
-              onClick={() => {
-                setUnsubscribed(true);
-                onNotify(`Unsubscribed from ${email.from.name} via List-Unsubscribe header.`);
+              disabled={unsubBusy}
+              onClick={async () => {
+                if (unsubAudit.httpsUrl) {
+                  setUnsubBusy(true);
+                  try {
+                    const res = await fetch('/api/mail/unsubscribe-oneclick', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ url: unsubAudit.httpsUrl }),
+                    });
+                    const data = (await res.json().catch(() => ({}))) as {
+                      ok?: boolean;
+                      message?: string;
+                      error?: string;
+                    };
+                    if (res.ok && data.ok) {
+                      setUnsubscribed(true);
+                      setUnsubStatusMsg(data.message || `RFC 8058 POST accepted for ${email.from.name}.`);
+                      onNotify(data.message || `Unsubscribed from ${email.from.name} via RFC 8058 One-Click POST.`);
+                    } else {
+                      setUnsubStatusMsg(data.error || data.message || 'Remote unsubscribe endpoint rejected request.');
+                      onNotify(`RFC 8058 unsubscribe: ${data.error || data.message || 'endpoint unavailable'}`);
+                    }
+                  } catch {
+                    setUnsubStatusMsg('Network error during RFC 8058 POST.');
+                    onNotify('RFC 8058 unsubscribe network error.');
+                  } finally {
+                    setUnsubBusy(false);
+                  }
+                } else {
+                  setUnsubscribed(true);
+                  setUnsubStatusMsg(`Mailto unsubscribe queued for ${email.from.name}.`);
+                  onNotify(`Unsubscribed from ${email.from.name} via List-Unsubscribe mailto header.`);
+                }
               }}
-              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium shrink-0"
+              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-medium shrink-0 inline-flex items-center gap-1.5"
             >
-              1-Click Unsubscribe
+              {unsubBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+              <span>{unsubBusy ? 'Sending RFC 8058...' : '1-Click Unsubscribe'}</span>
             </button>
+          </div>
+        )}
+        {unsubStatusMsg && !unsubscribed && (
+          <div className="p-2 rounded-lg bg-amber-950/30 border border-amber-800/50 text-[11px] font-mono text-amber-200">
+            {unsubStatusMsg}
           </div>
         )}
         {unsubscribed && (
           <div className="p-2.5 rounded-lg bg-emerald-950/40 border border-emerald-800 text-xs text-emerald-300 flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-            <span>Unsubscribed via List-Unsubscribe protocol.</span>
+            <span>{unsubStatusMsg || 'Unsubscribed via RFC 8058 List-Unsubscribe protocol.'}</span>
           </div>
         )}
 

@@ -21,6 +21,7 @@ import {
   parseOfflineCommanderInstruction,
 } from '../logic/aiCommander';
 import type { AttachedDocument } from '../logic/documentIntelligence';
+import { isWebLlmReady, runWebLlmCompletion } from './localBrowserAi';
 
 export type PrivacyGateMode =
   | 'AirgappedLocalOnly'
@@ -76,12 +77,50 @@ export interface AiTaskResponse<T = unknown> {
   data?: T;
   text?: string;
   model: string;
-  provider?: 'gemini' | 'custom_fallback';
+  provider?: 'gemini' | 'custom_fallback' | 'webgpu_local';
   fallbackUsed?: boolean;
   threatsNeutralized: number;
   piiRedactedCount: number;
   redactionEntries: RedactionEntry[];
   privacyMode: PrivacyGateMode;
+}
+
+async function runOnDeviceWebGpuTask<T>(
+  task: AiTaskType,
+  payload: Record<string, unknown>,
+  privacyMode: PrivacyGateMode
+): Promise<AiTaskResponse<T>> {
+  const sysPrompt =
+    'You are OmniMail on-device local WebGPU AI assistant. Answer concisely and accurately. If the task expects structured JSON (e.g. rag_qa with {answer, citedEmailIds, confidence}), return valid JSON; otherwise return plain helpful text.';
+  const userPrompt = `Task: ${task}\nInput:\n${JSON.stringify(payload).slice(0, 6000)}`;
+  const res = await runWebLlmCompletion(sysPrompt, userPrompt);
+  let parsedData: T | undefined;
+  try {
+    const jsonMatch = res.text.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      parsedData = JSON.parse(jsonMatch[0]) as T;
+    }
+  } catch {
+    parsedData = undefined;
+  }
+  if (!parsedData && task === 'rag_qa') {
+    parsedData = {
+      answer: res.text,
+      citedEmailIds: [],
+      confidence: 'medium',
+    } as unknown as T;
+  }
+  return {
+    data: parsedData,
+    text: res.text,
+    model: res.model,
+    provider: 'webgpu_local',
+    fallbackUsed: false,
+    threatsNeutralized: 0,
+    piiRedactedCount: 0,
+    redactionEntries: [],
+    privacyMode,
+  };
 }
 
 export async function runAiTask<T = unknown>(
@@ -93,8 +132,11 @@ export async function runAiTask<T = unknown>(
   const route = resolveEffectiveAiRoute({ privacyMode, settings: hybridSettings });
 
   if (privacyMode === 'AirgappedLocalOnly') {
+    if (isWebLlmReady()) {
+      return runOnDeviceWebGpuTask<T>(task, payload, privacyMode);
+    }
     throw new Error(
-      'Blocked by Privacy Gate (AirgappedLocalOnly). All network AI inference is disabled.'
+      'Blocked by Privacy Gate (AirgappedLocalOnly). Load an on-device WebGPU model in Connections & AI Hub or switch to PiiRedactedCloud.'
     );
   }
 
@@ -110,8 +152,11 @@ export async function runAiTask<T = unknown>(
     }
 
     if (!isLocalTarget || !route.hasCustomFallback) {
+      if (isWebLlmReady()) {
+        return runOnDeviceWebGpuTask<T>(task, payload, privacyMode);
+      }
       throw new Error(
-        'Blocked by Privacy Gate (StrictLocal). Configure a local Ollama/LM Studio loopback endpoint in Connections & AI Hub, or switch to PiiRedactedCloud.'
+        'Blocked by Privacy Gate (StrictLocal). Load an on-device WebGPU LLM or configure a local Ollama/LM Studio loopback endpoint in Connections & AI Hub.'
       );
     }
   }

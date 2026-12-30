@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { X, Shield, Plus, Copy, Check, Trash2, ToggleLeft, ToggleRight, Search, Download, Upload, Sparkles, Loader2, AlertTriangle } from 'lucide-react';
+import { X, Shield, Plus, Copy, Check, Trash2, ToggleLeft, ToggleRight, Search, Download, Upload, Sparkles, Loader2, AlertTriangle, RefreshCw, KeyRound } from 'lucide-react';
 import { Account, PrivacyAlias } from '../types/mail';
 import { exportAliasesToJson } from '../logic/aliasAndExport';
 import { triggerTextDownload } from '../logic/emlExporter';
@@ -45,6 +45,11 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [auditReport, setAuditReport] = useState<AliasExposureReport | null>(null);
+  const [showLiveApi, setShowLiveApi] = useState(false);
+  const [apiProvider, setApiProvider] = useState<'SimpleLogin' | 'Addy.io'>('SimpleLogin');
+  const [apiKeyRam, setApiKeyRam] = useState('');
+  const [liveSyncBusy, setLiveSyncBusy] = useState(false);
+  const [liveSyncStatus, setLiveSyncStatus] = useState<string | null>(null);
 
   const activeCount = aliases.filter((a) => a.active).length;
   const visibleAliases = aliases.filter((a) => {
@@ -70,9 +75,52 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
     return `${user}+${slug}${rand}@${domain}`;
   };
 
-  const handleAdd = (e: React.FormEvent) => {
+  const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!label.trim()) return;
+
+    // If user provided a RAM API key for SimpleLogin or Addy.io, create directly via real provider API
+    if ((provider === 'SimpleLogin' || provider === 'Addy.io') && apiKeyRam.trim()) {
+      setLiveSyncBusy(true);
+      setLiveSyncStatus(null);
+      try {
+        const res = await fetch('/api/aliases/provider', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider,
+            action: 'create',
+            apiKey: apiKeyRam.trim(),
+            note: label.trim(),
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          alias?: { address: string; label: string; provider: PrivacyAlias['provider']; active: boolean };
+        };
+        if (res.ok && data.ok && data.alias?.address) {
+          onCreateAlias({
+            address: data.alias.address,
+            label: label.trim(),
+            provider,
+            targetAccountId,
+            active: data.alias.active,
+          });
+          setLiveSyncStatus(`Created live ${provider} alias: ${data.alias.address}`);
+          setLabel('');
+          return;
+        }
+        setLiveSyncStatus(`Live ${provider} API error: ${data.error || `HTTP ${res.status}`}`);
+        return;
+      } catch (err: unknown) {
+        setLiveSyncStatus(err instanceof Error ? err.message : 'Live alias API failed.');
+        return;
+      } finally {
+        setLiveSyncBusy(false);
+      }
+    }
+
     onCreateAlias({
       address: generateAddress(),
       label: label.trim(),
@@ -81,6 +129,71 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
       active: true,
     });
     setLabel('');
+  };
+
+  const handleSyncRemoteAliases = async () => {
+    setLiveSyncBusy(true);
+    setLiveSyncStatus(null);
+    try {
+      const res = await fetch('/api/aliases/provider', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: apiProvider,
+          action: 'list',
+          apiKey: apiKeyRam.trim() || undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        aliases?: Array<{
+          remoteId?: string;
+          address: string;
+          label: string;
+          provider: PrivacyAlias['provider'];
+          active: boolean;
+          emailsReceived: number;
+        }>;
+      };
+      if (!res.ok || !data.ok) {
+        setLiveSyncStatus(data.error || `HTTP ${res.status}`);
+        return;
+      }
+      const list = data.aliases || [];
+      if (list.length === 0) {
+        setLiveSyncStatus(`Connected to ${apiProvider}: 0 remote aliases found.`);
+        return;
+      }
+      const mapped: PrivacyAlias[] = list.map((a, idx) => ({
+        id: `alias_${apiProvider.toLowerCase()}_${a.remoteId || idx}_${Date.now()}`,
+        address: a.address,
+        label: a.label,
+        provider: a.provider,
+        targetAccountId,
+        active: a.active,
+        createdAt: new Date().toISOString().split('T')[0],
+        emailsReceived: a.emailsReceived,
+      }));
+      if (onImportAliases) {
+        onImportAliases(mapped);
+      } else {
+        mapped.forEach((m) =>
+          onCreateAlias({
+            address: m.address,
+            label: m.label,
+            provider: m.provider,
+            targetAccountId: m.targetAccountId,
+            active: m.active,
+          })
+        );
+      }
+      setLiveSyncStatus(`Synced ${mapped.length} live aliases from ${apiProvider}.`);
+    } catch (err: unknown) {
+      setLiveSyncStatus(err instanceof Error ? err.message : 'Remote alias sync failed.');
+    } finally {
+      setLiveSyncBusy(false);
+    }
   };
 
   return (
@@ -230,16 +343,65 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
                 ))}
               </select>
             </div>
-            <div className="flex justify-end">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setShowLiveApi((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[11px] text-indigo-300 hover:text-indigo-200 font-medium"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>{showLiveApi ? 'Hide Live API Sync' : 'Live SimpleLogin / Addy.io API Sync'}</span>
+              </button>
               <button
                 type="submit"
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                disabled={liveSyncBusy}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Generate Alias</span>
+                {liveSyncBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                <span>{apiKeyRam.trim() && (provider === 'SimpleLogin' || provider === 'Addy.io') ? `Create Live (${provider})` : 'Generate Alias'}</span>
               </button>
             </div>
           </form>
+
+          {showLiveApi && (
+            <div className="p-4 rounded-xl bg-slate-950 border border-indigo-500/35 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-semibold text-indigo-200">Real SimpleLogin / Addy.io API Bridge</span>
+                <span className="text-[10px] font-mono text-slate-400">API key kept strictly in RAM (never saved)</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select
+                  value={apiProvider}
+                  onChange={(e) => setApiProvider(e.target.value as 'SimpleLogin' | 'Addy.io')}
+                  className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-200 outline-none"
+                >
+                  <option value="SimpleLogin">SimpleLogin (app.simplelogin.io)</option>
+                  <option value="Addy.io">Addy.io (app.addy.io)</option>
+                </select>
+                <input
+                  type="password"
+                  value={apiKeyRam}
+                  onChange={(e) => setApiKeyRam(e.target.value)}
+                  placeholder="API Key (or use server env)"
+                  className="sm:col-span-2 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-indigo-500"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[11px] font-mono text-slate-400 truncate">
+                  {liveSyncStatus || 'Enter API key to pull existing aliases or create live masks.'}
+                </span>
+                <button
+                  type="button"
+                  disabled={liveSyncBusy}
+                  onClick={() => void handleSyncRemoteAliases()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${liveSyncBusy ? 'animate-spin' : ''}`} />
+                  <span>Sync Remote Aliases</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">

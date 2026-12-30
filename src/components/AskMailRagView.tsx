@@ -13,6 +13,8 @@ import { EmailMessage } from '../types/mail';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 import { HybridAiSettings, DEFAULT_HYBRID_AI_SETTINGS } from '../logic/aiRouterConfig';
 import { RankedRagHit, queryLocalRagIndex } from '../logic/localRagIndex';
+import { searchOramaMail } from '../logic/oramaSearch';
+import { isWebLlmReady, semanticSearchEmails } from '../services/localBrowserAi';
 
 interface AskMailRagViewProps {
   emails: EmailMessage[];
@@ -58,24 +60,52 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
     setIsLoading(true);
     setError(null);
 
-    // 1. Always run fast offline BM25 multi-field retrieval across the ENTIRE mailbox first
-    const bm25Hits = queryLocalRagIndex(emails, activeQuery, 8);
-    setLocalInstantMatches(bm25Hits);
+    // 1. Run real Orama typo-tolerant search + Local Semantic Vector Search + BM25 fusion across the entire mailbox
+    const [oramaHits, bm25Hits, semanticHits] = await Promise.all([
+      searchOramaMail(emails, activeQuery, { limit: 8, tolerance: 1 }).catch(() => []),
+      Promise.resolve(queryLocalRagIndex(emails, activeQuery, 8)),
+      Promise.resolve(semanticSearchEmails(emails, activeQuery, 8)),
+    ]);
 
-    if (privacyMode === 'AirgappedLocalOnly') {
+    const fusedMap = new Map<string, RankedRagHit>();
+    const addScore = (email: EmailMessage, boost: number, tokenTag: string) => {
+      const existing = fusedMap.get(email.id);
+      if (existing) {
+        existing.score += boost;
+        if (!existing.matchedTerms.includes(tokenTag)) existing.matchedTerms.push(tokenTag);
+      } else {
+        fusedMap.set(email.id, {
+          email,
+          score: boost,
+          matchedTerms: [tokenTag],
+          excerpt: (email.bodyPlain || email.previewSnippet || email.subject).slice(0, 180),
+        });
+      }
+    };
+
+    oramaHits.forEach((h, idx) => addScore(h.email, Math.max(2, 6 - idx * 0.5), 'orama'));
+    bm25Hits.forEach((h) => addScore(h.email, Math.min(5, h.score), 'bm25'));
+    semanticHits.forEach((h) => addScore(h.email, h.similarity * 5, 'semantic'));
+
+    const fusedHits = Array.from(fusedMap.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8);
+    setLocalInstantMatches(fusedHits);
+
+    if (privacyMode === 'AirgappedLocalOnly' && !isWebLlmReady()) {
       setResults((prev) => [
         {
           query: activeQuery,
           answer:
-            bm25Hits.length > 0
-              ? `Offline BM25 Search found ${bm25Hits.length} relevant email(s) across ${emails.length} messages (Cloud AI bypassed under AirgappedLocalOnly). Top match: "${bm25Hits[0].email.subject}".`
-              : `No offline keyword matches found across ${emails.length} indexed messages.`,
-          citedEmailIds: bm25Hits.map((h) => h.email.id),
-          confidence: bm25Hits.length > 0 ? 'high' : 'low',
+            fusedHits.length > 0
+              ? `Offline Orama + Semantic Vector Search found ${fusedHits.length} relevant email(s) across ${emails.length} messages (Cloud AI bypassed under AirgappedLocalOnly). Top match: "${fusedHits[0].email.subject}".`
+              : `No offline Orama or semantic matches found across ${emails.length} indexed messages.`,
+          citedEmailIds: fusedHits.map((h) => h.email.id),
+          confidence: fusedHits.length > 0 ? 'high' : 'low',
           threatsNeutralized: 0,
           piiRedactedCount: 0,
-          model: 'bm25-local-offline',
-          localMatches: bm25Hits,
+          model: 'orama+semantic-local-offline',
+          localMatches: fusedHits,
         },
         ...prev,
       ]);
@@ -85,7 +115,7 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
     }
 
     try {
-      const topEmails = bm25Hits.length > 0 ? bm25Hits.map((h) => h.email) : emails.slice(0, 12);
+      const topEmails = fusedHits.length > 0 ? fusedHits.map((h) => h.email) : emails.slice(0, 12);
       const contextChunks = topEmails
         .map(
           (m) =>
@@ -117,7 +147,7 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
           threatsNeutralized: res.threatsNeutralized,
           piiRedactedCount: res.piiRedactedCount,
           model: res.model,
-          localMatches: bm25Hits,
+          localMatches: fusedHits,
         },
         ...prev,
       ]);
@@ -193,14 +223,14 @@ export const AskMailRagView: React.FC<AskMailRagViewProps> = ({
             <ShieldCheck className="w-3.5 h-3.5" />
             <span>Prompt Injection Guard + PII Redaction ({privacyMode})</span>
           </span>
-          <span>Indexed: {emails.length} messages (Full BM25 + Hybrid AI)</span>
+          <span>Indexed: {emails.length} messages (Orama Fuzzy + Local Vector + Hybrid AI)</span>
         </div>
 
-        {/* Offline BM25 Instant Hits Card */}
+        {/* Offline Orama + Semantic Vector Instant Hits Card */}
         {localInstantMatches.length > 0 && (
           <div className="p-3.5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2 text-xs">
             <div className="text-[11px] font-mono text-sky-300 uppercase tracking-wider">
-              Offline BM25 Index Matches ({localInstantMatches.length})
+              Orama Fuzzy + Semantic Vector Matches ({localInstantMatches.length})
             </div>
             <div className="flex flex-wrap gap-2">
               {localInstantMatches.slice(0, 5).map((hit) => (

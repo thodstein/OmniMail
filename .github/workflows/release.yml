@@ -135,8 +135,15 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify preinstalled Android SDK
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          ls -la "$SDK_DIR"
+          if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Download built web bundle
         uses: actions/download-artifact@v4
@@ -149,6 +156,15 @@ jobs:
           npm install --no-save @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest @capacitor/local-notifications@latest @capacitor/filesystem@latest @capacitor/share@latest
           if [ ! -d "android" ]; then
             npx cap add android
+          fi
+          if [ -f "public/icon-512.png" ]; then
+            for dir in android/app/src/main/res/mipmap-*; do
+              if [ -d "$dir" ]; then
+                cp public/icon-512.png "$dir/ic_launcher.png" || true
+                cp public/icon-512.png "$dir/ic_launcher_round.png" || true
+                cp public/icon-512.png "$dir/ic_launcher_foreground.png" || true
+              fi
+            done
           fi
           npx cap sync android
 
@@ -210,8 +226,11 @@ jobs:
 
       - name: Package Windows installer & portable .exe
         shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+          WIN_CSC_LINK: ""
         run: |
-          npm install --no-save electron electron-builder electron-updater
+          npm install --no-save --legacy-peer-deps electron electron-builder electron-updater
           REPO_OWNER="${GITHUB_REPOSITORY_OWNER}"
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           npx electron-builder --win nsis portable --config electron-builder.yml --publish never \
