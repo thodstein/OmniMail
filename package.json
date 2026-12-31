@@ -3,7 +3,7 @@
   "description": "OmniMail Sovereign — Privacy-first encrypted email, document intelligence, and AI Commander.",
   "author": "OmniMail Contributors <noreply@github.com>",
   "private": true,
-  "version": "2.3.0",
+  "version": "2.4.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

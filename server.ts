@@ -14,6 +14,7 @@ import {
   validateExternalMailHost,
 } from './src/logic/networkSafety';
 import type { HybridAiSettings } from './src/logic/aiRouterConfig';
+import { resolveTargetFolder } from './src/logic/imapFolders';
 import {
   CompactMailboxItem,
   CommanderChatTurn,
@@ -51,6 +52,47 @@ function describeMailConnectionError(err: unknown, protocol: 'IMAP' | 'SMTP'): s
     return `Ошибка проверки TLS-сертификата ${protocol}-сервера. (${tail})`;
   }
   return `${protocol}: ${raw.slice(0, 220) || 'неизвестная ошибка'}`;
+}
+
+interface ImapConnectArgs {
+  host: string;
+  port: number;
+  tls?: boolean;
+  username: string;
+  password: string;
+  proxy?: string;
+}
+
+/** Shared ImapFlow factory with per-account proxy support. */
+function createImapClient(args: ImapConnectArgs): ImapFlow {
+  const proxyUrl = sanitizeProxyUrl(args.proxy);
+  return new ImapFlow({
+    host: args.host,
+    port: args.port,
+    secure: args.tls !== false,
+    auth: { user: args.username, pass: args.password },
+    logger: false,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 12000,
+    ...(proxyUrl ? { proxy: proxyUrl } : {}),
+  });
+}
+
+function validateImapRequestInput(input: {
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+}): { ok: true; host: string; port: number } | { ok: false; status: number; error: string } {
+  const host = String(input.host || '').trim();
+  const port = Number(input.port || 993);
+  const check = validateExternalMailHost(host, port);
+  if (!check.valid) return { ok: false, status: 400, error: check.reason || 'Invalid IMAP host.' };
+  if (!input.username || !input.password) {
+    return { ok: false, status: 400, error: 'Username and password/app-password are required.' };
+  }
+  return { ok: true, host, port };
 }
 
 const ai = new GoogleGenAI({
@@ -1715,7 +1757,7 @@ async function startServer() {
 
   // Real IMAP Sync via ImapFlow
   app.post('/api/mail/imap/sync', async (req, res) => {
-    const { host, port, tls, username, password, limit, proxy } = req.body as {
+    const { host, port, tls, username, password, limit, proxy, folder } = req.body as {
       host?: string;
       port?: number;
       tls?: boolean;
@@ -1723,6 +1765,7 @@ async function startServer() {
       password?: string;
       limit?: number;
       proxy?: string;
+      folder?: string;
     };
 
     const cleanHost = String(host || '').trim();
@@ -1754,7 +1797,8 @@ async function startServer() {
       });
 
       await client.connect();
-      const lock = await client.getMailboxLock('INBOX');
+      const targetBox = String(folder || 'INBOX').trim() || 'INBOX';
+      const lock = await client.getMailboxLock(targetBox);
       const rawMessages: Array<{ uid: number; flags: string[]; rawBase64: string }> = [];
       try {
         const mailboxExists =
@@ -1775,8 +1819,18 @@ async function startServer() {
       } finally {
         lock.release();
       }
+      const uidValidity =
+        client.mailbox && typeof client.mailbox === 'object'
+          ? Number(client.mailbox.uidValidity || 0)
+          : 0;
       await client.logout();
-      res.json({ ok: true, count: rawMessages.length, messages: rawMessages.reverse() });
+      res.json({
+        ok: true,
+        count: rawMessages.length,
+        folder: targetBox,
+        uidValidity,
+        messages: rawMessages.reverse(),
+      });
     } catch (err: unknown) {
       if (client) {
         try {
@@ -1789,6 +1843,180 @@ async function startServer() {
         ok: false,
         error: describeMailConnectionError(err, 'IMAP'),
       });
+    }
+  });
+
+  // List IMAP mailboxes so the client can pick folders and resolve special-use names.
+  app.post('/api/mail/imap/folders', async (req, res) => {
+    const { host, port, tls, username, password, proxy } = req.body as {
+      host?: string;
+      port?: number;
+      tls?: boolean;
+      username?: string;
+      password?: string;
+      proxy?: string;
+    };
+    const validated = validateImapRequestInput({ host, port, username, password });
+    if (!validated.ok) {
+      res.status(validated.status).json({ ok: false, error: validated.error });
+      return;
+    }
+    const client = createImapClient({
+      host: validated.host,
+      port: validated.port,
+      tls,
+      username: String(username),
+      password: String(password),
+      proxy,
+    });
+    try {
+      await assertHostResolvesPublic(validated.host, false);
+      await client.connect();
+      const list = await client.list();
+      const folders = list.map((m) => ({
+        path: m.path,
+        name: m.name || m.path,
+        specialUse: m.specialUse || null,
+        delimiter: m.delimiter || '/',
+      }));
+      await client.logout();
+      res.json({ ok: true, folders });
+    } catch (err: unknown) {
+      try {
+        client.close();
+      } catch {
+        // ignore close error
+      }
+      res.status(502).json({ ok: false, error: describeMailConnectionError(err, 'IMAP') });
+    }
+  });
+
+  // Update message flags (read/star) on the IMAP server.
+  app.post('/api/mail/imap/flags', async (req, res) => {
+    const { host, port, tls, username, password, proxy, folder, uid, flags } = req.body as {
+      host?: string;
+      port?: number;
+      tls?: boolean;
+      username?: string;
+      password?: string;
+      proxy?: string;
+      folder?: string;
+      uid?: number;
+      flags?: { seen?: boolean; flagged?: boolean };
+    };
+    const validated = validateImapRequestInput({ host, port, username, password });
+    if (!validated.ok) {
+      res.status(validated.status).json({ ok: false, error: validated.error });
+      return;
+    }
+    const uidNum = Number(uid);
+    if (!Number.isFinite(uidNum) || uidNum <= 0) {
+      res.status(400).json({ ok: false, error: 'Valid message UID is required.' });
+      return;
+    }
+    const client = createImapClient({
+      host: validated.host,
+      port: validated.port,
+      tls,
+      username: String(username),
+      password: String(password),
+      proxy,
+    });
+    try {
+      await assertHostResolvesPublic(validated.host, false);
+      await client.connect();
+      const targetBox = String(folder || 'INBOX').trim() || 'INBOX';
+      const lock = await client.getMailboxLock(targetBox);
+      try {
+        if (flags && typeof flags.seen === 'boolean') {
+          if (flags.seen) await client.messageFlagsAdd(String(uidNum), ['\\Seen'], { uid: true });
+          else await client.messageFlagsRemove(String(uidNum), ['\\Seen'], { uid: true });
+        }
+        if (flags && typeof flags.flagged === 'boolean') {
+          if (flags.flagged) await client.messageFlagsAdd(String(uidNum), ['\\Flagged'], { uid: true });
+          else await client.messageFlagsRemove(String(uidNum), ['\\Flagged'], { uid: true });
+        }
+      } finally {
+        lock.release();
+      }
+      await client.logout();
+      res.json({ ok: true, uid: uidNum, folder: targetBox });
+    } catch (err: unknown) {
+      try {
+        client.close();
+      } catch {
+        // ignore close error
+      }
+      res.status(502).json({ ok: false, error: describeMailConnectionError(err, 'IMAP') });
+    }
+  });
+
+  // Move a message to Archive/Trash (RFC 6154 special-use) or a raw folder path.
+  app.post('/api/mail/imap/move', async (req, res) => {
+    const { host, port, tls, username, password, proxy, folder, uid, to } = req.body as {
+      host?: string;
+      port?: number;
+      tls?: boolean;
+      username?: string;
+      password?: string;
+      proxy?: string;
+      folder?: string;
+      uid?: number;
+      to?: string;
+    };
+    const validated = validateImapRequestInput({ host, port, username, password });
+    if (!validated.ok) {
+      res.status(validated.status).json({ ok: false, error: validated.error });
+      return;
+    }
+    const uidNum = Number(uid);
+    if (!Number.isFinite(uidNum) || uidNum <= 0) {
+      res.status(400).json({ ok: false, error: 'Valid message UID is required.' });
+      return;
+    }
+    const destination = String(to || '').trim();
+    if (!destination) {
+      res.status(400).json({ ok: false, error: 'Destination folder is required.' });
+      return;
+    }
+    const client = createImapClient({
+      host: validated.host,
+      port: validated.port,
+      tls,
+      username: String(username),
+      password: String(password),
+      proxy,
+    });
+    try {
+      await assertHostResolvesPublic(validated.host, false);
+      await client.connect();
+      const sourceBox = String(folder || 'INBOX').trim() || 'INBOX';
+      const lock = await client.getMailboxLock(sourceBox);
+      let movedTo = destination;
+      try {
+        const mailboxes = await client.list();
+        movedTo = resolveTargetFolder(
+          mailboxes.map((m) => ({
+            path: m.path,
+            name: m.name,
+            specialUse: m.specialUse || null,
+            delimiter: m.delimiter,
+          })),
+          destination
+        );
+        await client.messageMove(String(uidNum), movedTo, { uid: true });
+      } finally {
+        lock.release();
+      }
+      await client.logout();
+      res.json({ ok: true, uid: uidNum, movedTo });
+    } catch (err: unknown) {
+      try {
+        client.close();
+      } catch {
+        // ignore close error
+      }
+      res.status(502).json({ ok: false, error: describeMailConnectionError(err, 'IMAP') });
     }
   });
 

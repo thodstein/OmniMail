@@ -1,4 +1,7 @@
 import test from 'node:test';
+import { resolveTargetFolder } from './imapFolders.ts';
+import { parseMailtoUrl } from '../services/nativeIntents.ts';
+import { sanitizeProxyUrl } from './networkSafety.ts';
 import assert from 'node:assert/strict';
 import { stripTrackingParams, detectAndNeutralizeTrackingPixels, detectHomoglyphSpoof, checkFromReplyToMismatch } from './antiTracking.ts';
 import { checkForgottenAttachments, checkSecretLeaks, checkExternalDomainWarning } from './preSendGuardrails.ts';
@@ -927,7 +930,7 @@ test('networkSafety: blocks SSRF private/metadata destinations while allowing pu
 });
 
 test('alertRules & releaseUpdater: evaluates VIP/OTP/phishing triggers and parses SHA256SUMS + v2.0.0', () => {
-  assert.equal(CURRENT_APP_VERSION, '2.3.0');
+  assert.equal(CURRENT_APP_VERSION, '2.4.0');
   const hashes = parseSha256Checksums(
     'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  OmniMail-v2.0.0-android.apk'
   );
@@ -1491,6 +1494,41 @@ test('dnsAndTemplates: auditUnsubscribeHeader exposes httpsUrl for RFC 8058 One-
   );
   assert.equal(res.status, 'one_click_https');
   assert.equal(res.httpsUrl, 'https://unsubscribe.news.example.com/oneclick?id=42');
+});
+
+test('imapFolders: resolves RFC 6154 special-use mailboxes with fallbacks', () => {
+  const mailboxes = [
+    { path: 'INBOX', name: 'Inbox' },
+    { path: 'Archive', name: 'Archive', specialUse: '\\Archive' },
+    { path: 'Корзина', name: 'Корзина', specialUse: '\\Trash' },
+    { path: 'Custom Folder', name: 'Custom Folder' },
+  ];
+  assert.equal(resolveTargetFolder(mailboxes, 'archive'), 'Archive');
+  assert.equal(resolveTargetFolder(mailboxes, 'trash'), 'Корзина');
+  assert.equal(resolveTargetFolder(mailboxes, 'Custom Folder'), 'Custom Folder');
+  assert.equal(resolveTargetFolder([], 'archive'), 'Archive');
+  assert.equal(resolveTargetFolder([{ path: 'Trash', name: 'Trash' }], 'trash'), 'Trash');
+});
+
+test('nativeIntents: parses mailto URLs with recipients, subject and body', () => {
+  const parsed = parseMailtoUrl(
+    'mailto:a@example.com,b@example.com?cc=c@example.com&bcc=d@example.com&subject=Hello%20World&body=Line1%0ALine2'
+  );
+  assert.ok(parsed);
+  assert.deepEqual(parsed?.to, ['a@example.com', 'b@example.com']);
+  assert.deepEqual(parsed?.cc, ['c@example.com']);
+  assert.deepEqual(parsed?.bcc, ['d@example.com']);
+  assert.equal(parsed?.subject, 'Hello World');
+  assert.equal(parsed?.body, 'Line1\nLine2');
+  assert.equal(parseMailtoUrl('https://example.com'), null);
+});
+
+test('networkSafety: validates proxy URLs for IMAP/SMTP transport', () => {
+  assert.equal(sanitizeProxyUrl('socks5://127.0.0.1:10808'), 'socks5://127.0.0.1:10808');
+  assert.equal(sanitizeProxyUrl('http://proxy.local:8080'), 'http://proxy.local:8080');
+  assert.equal(sanitizeProxyUrl('socks5://host'), undefined);
+  assert.equal(sanitizeProxyUrl('ftp://host:21'), undefined);
+  assert.equal(sanitizeProxyUrl(42), undefined);
 });
 
 

@@ -1561,13 +1561,66 @@ export default function App() {
     scheduledEmails.filter((s) => s.status === 'scheduled').length;
 
   // Handlers
-  const handleToggleStar = (e: React.MouseEvent | string, emailId?: string) => {
+  const getImapLiveTarget = (msg: EmailMessage) => {
+    if (msg.externalProvider !== 'imap' || !msg.externalId) return null;
+    const account = accounts.find((a) => a.id === msg.accountId && a.imapConfig);
+    const password = mailSecretsRef.current[msg.accountId] || imapPasswordRef.current;
+    if (!account?.imapConfig || !password) return null;
+    return {
+      cfg: account.imapConfig,
+      password,
+      proxy: resolveProxyUrl(account),
+      uid: Number(msg.externalId) || msg.externalId,
+    };
+  };
+
+  const sendImapAction = async (
+    msg: EmailMessage,
+    path: '/api/mail/imap/flags' | '/api/mail/imap/move',
+    extra: Record<string, unknown>
+  ): Promise<boolean> => {
+    const target = getImapLiveTarget(msg);
+    if (!target) {
+      showStatusToast('IMAP account credentials are not loaded — reconnect the mailbox.');
+      return false;
+    }
+    try {
+      const res = await apiFetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: target.cfg.imapHost,
+          port: target.cfg.imapPort,
+          tls: target.cfg.imapTls,
+          username: target.cfg.username,
+          password: target.password,
+          folder: 'INBOX',
+          uid: target.uid,
+          ...(target.proxy ? { proxy: target.proxy } : {}),
+          ...extra,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) throw new Error(json.error || `IMAP action failed (${res.status})`);
+      return true;
+    } catch (err: unknown) {
+      showStatusToast(err instanceof Error ? err.message : 'IMAP action failed.');
+      return false;
+    }
+  };
+
+  const handleToggleStar = async (e: React.MouseEvent | string, emailId?: string) => {
     const id = typeof e === 'string' ? e : emailId!;
     if (typeof e !== 'string') e.stopPropagation();
+    const target = displayedEmails.find((m) => m.id === id);
+    if (target?.externalProvider === 'imap') {
+      const ok = await sendImapAction(target, '/api/mail/imap/flags', { flags: { flagged: !target.isStarred } });
+      if (!ok) return;
+    }
     updateDisplayedEmails((prev) => prev.map((m) => (m.id === id ? { ...m, isStarred: !m.isStarred } : m)));
   };
 
-  const handleToggleRead = (e: React.MouseEvent | string, emailId?: string) => {
+  const handleToggleRead = async (e: React.MouseEvent | string, emailId?: string) => {
     const id = typeof e === 'string' ? e : emailId!;
     if (typeof e !== 'string') e.stopPropagation();
     const target = displayedEmails.find((m) => m.id === id);
@@ -1597,10 +1650,14 @@ export default function App() {
       });
       return;
     }
+    if (target?.externalProvider === 'imap') {
+      const ok = await sendImapAction(target, '/api/mail/imap/flags', { flags: { seen: !target.isRead } });
+      if (!ok) return;
+    }
     updateDisplayedEmails((prev) => prev.map((m) => (m.id === id ? { ...m, isRead: !m.isRead } : m)));
   };
 
-  const handleArchiveEmail = (emailId: string) => {
+  const handleArchiveEmail = async (emailId: string) => {
     const target = displayedEmails.find((m) => m.id === emailId);
     if (target?.externalProvider === 'gmail' && target.externalId) {
       const token = getGmailAccessToken();
@@ -1622,6 +1679,10 @@ export default function App() {
       });
       return;
     }
+    if (target?.externalProvider === 'imap') {
+      const ok = await sendImapAction(target, '/api/mail/imap/move', { to: 'archive' });
+      if (!ok) return;
+    }
     updateDisplayedEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, folder: 'archive' } : m)));
     if (target) {
       setLastActionUndo({ label: 'Moved to Archive', emailId, prevFolder: target.folder });
@@ -1631,7 +1692,7 @@ export default function App() {
     }
   };
 
-  const handleDeleteEmail = (emailId: string) => {
+  const handleDeleteEmail = async (emailId: string) => {
     const target = displayedEmails.find((m) => m.id === emailId);
     if (target?.externalProvider === 'gmail' && target.externalId) {
       const token = getGmailAccessToken();
@@ -1653,6 +1714,10 @@ export default function App() {
         },
       });
       return;
+    }
+    if (target?.externalProvider === 'imap') {
+      const ok = await sendImapAction(target, '/api/mail/imap/move', { to: 'trash' });
+      if (!ok) return;
     }
     updateDisplayedEmails((prev) => prev.map((m) => (m.id === emailId ? { ...m, folder: 'trash' } : m)));
     if (target) {
@@ -1838,12 +1903,30 @@ export default function App() {
               else await modifyGmailMessageLabels(token, t.externalId!, [], ['INBOX']);
             }
           }
+          const imapTargets = liveEmails.filter(
+            (m) => selectedBulkIds.includes(m.id) && m.externalProvider === 'imap'
+          );
+          for (const msg of imapTargets) {
+            await sendImapAction(msg, '/api/mail/imap/move', { to: action });
+          }
           applyBulkLocal();
         },
       });
       return;
     }
-    applyBulkLocal();
+    void (async () => {
+      const imapTargets = displayedEmails.filter(
+        (m) => selectedBulkIds.includes(m.id) && m.externalProvider === 'imap'
+      );
+      for (const msg of imapTargets) {
+        if (action === 'read' || action === 'unread') {
+          await sendImapAction(msg, '/api/mail/imap/flags', { flags: { seen: action === 'read' } });
+        } else if (action === 'star') {
+          await sendImapAction(msg, '/api/mail/imap/flags', { flags: { flagged: true } });
+        }
+      }
+      applyBulkLocal();
+    })();
   };
 
   const handleRunBatchSieve = () => {

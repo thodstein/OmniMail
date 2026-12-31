@@ -242,6 +242,12 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
       return;
     }
 
+    // The client may have aborted while the DNS check above was in flight;
+    // bail out instead of opening an IMAP connection nobody is listening to.
+    if (req.destroyed || req.aborted || res.destroyed) {
+      return;
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -282,9 +288,11 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
       if (!res.writableEnded) res.end();
     };
 
-    req.on('close', () => {
+    const onRequestClose = () => {
       void shutdown();
-    });
+    };
+    req.on('close', onRequestClose);
+    res.on('close', onRequestClose);
 
     // Cap each SSE idle session at 5 minutes so connections rotate cleanly
     const maxSessionTimer = setTimeout(() => {
