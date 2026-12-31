@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from '../services/apiClient';
 import React, { useEffect, useState } from 'react';
 import {
   X,
@@ -17,6 +18,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { ImapSmtpConnectionConfig, JmapConnectionConfig } from '../types/mail';
+import { ApiServerSettings } from './ApiServerSettings';
 import {
   AiRoutePreference,
   HYBRID_AI_PRESETS,
@@ -146,7 +148,7 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
       setLocalJmap(jmapConfig);
       setAiProbeResult(null);
       setVaultMsg(null);
-      fetch('/api/ai/status')
+      apiFetch('/api/ai/status')
         .then((r) => r.json())
         .then((d) => setAiServerStatus(d))
         .catch(() => {});
@@ -159,7 +161,7 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
     setAiProbeLoading(true);
     setAiProbeResult(null);
     try {
-      const res = await fetch('/api/ai/test-fallback', {
+      const res = await apiFetch('/api/ai/test-fallback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -245,6 +247,7 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
 
         {/* Body */}
         <div className="p-5 flex-1 overflow-y-auto space-y-4 text-xs select-text">
+          <ApiServerSettings />
           {/* TAB 1: GMAIL OAUTH */}
           {tab === 'gmail' && (
             <div className="space-y-4">

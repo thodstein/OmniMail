@@ -238,7 +238,7 @@ function setupTrayAndNotifications() {
   try {
     const trayIcon = loadAppIcon('tray.png');
     appTray = new Tray(trayIcon.isEmpty() ? loadAppIcon('icon.png') : trayIcon);
-    appTray.setToolTip('OmniMail Sovereign v2.0.0');
+    appTray.setToolTip('OmniMail Sovereign v2.1.0');
     const contextMenu = Menu.buildFromTemplate([
       {
         label: 'Show OmniMail',

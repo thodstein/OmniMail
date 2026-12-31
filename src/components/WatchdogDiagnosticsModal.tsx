@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from '../services/apiClient';
 import React, { useEffect, useState } from 'react';
 import {
   X,
@@ -77,10 +78,10 @@ export const WatchdogDiagnosticsModal: React.FC<WatchdogDiagnosticsModalProps> =
 
     try {
       const [aiRes, mcpRes, alertRes, relRes] = await Promise.all([
-        fetch('/api/ai/status').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/mcp/tools').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/alerts/config').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/releases/config').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        apiFetch('/api/ai/status').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        apiFetch('/api/mcp/tools').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        apiFetch('/api/alerts/config').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        apiFetch('/api/releases/config').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
       if (aiRes) {

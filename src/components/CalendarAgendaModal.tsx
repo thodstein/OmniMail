@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from '../services/apiClient';
 import React, { useRef, useState } from 'react';
 import {
   X,
@@ -245,7 +246,7 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
                 onClick={async () => {
                   setCalDavBusy(true);
                   try {
-                    const res = await fetch('/api/caldav/sync', {
+                    const res = await apiFetch('/api/caldav/sync', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ url: calDavUrl.trim(), username: calDavUser.trim(), password: calDavPass }),

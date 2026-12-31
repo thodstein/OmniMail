@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from '../services/apiClient';
 import React, { useRef, useState } from 'react';
 import { X, Shield, Plus, Copy, Check, Trash2, ToggleLeft, ToggleRight, Search, Download, Upload, Sparkles, Loader2, AlertTriangle, RefreshCw, KeyRound } from 'lucide-react';
 import { Account, PrivacyAlias } from '../types/mail';
@@ -84,7 +85,7 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
       setLiveSyncBusy(true);
       setLiveSyncStatus(null);
       try {
-        const res = await fetch('/api/aliases/provider', {
+        const res = await apiFetch('/api/aliases/provider', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -135,7 +136,7 @@ export const AliasShieldModal: React.FC<AliasShieldModalProps> = ({
     setLiveSyncBusy(true);
     setLiveSyncStatus(null);
     try {
-      const res = await fetch('/api/aliases/provider', {
+      const res = await apiFetch('/api/aliases/provider', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

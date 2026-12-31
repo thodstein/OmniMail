@@ -28,6 +28,29 @@ const DEFAULT_GITHUB_REPO = 'thodstein/OmniMail';
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL = 'gemini-helium';
 
+/** Turn low-level IMAP/SMTP errors into actionable Russian guidance. */
+function describeMailConnectionError(err: unknown, protocol: 'IMAP' | 'SMTP'): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const code = (err as { code?: string } | null)?.code || '';
+  const upper = `${code} ${raw}`.toUpperCase();
+  const tail = raw.slice(0, 160);
+  if (/AUTH|EAUTH|INVALID CREDENTIALS|AUTHENTICATION FAILED|LOGIN FAIL|535|AUTHENTICATIONFAILED/.test(upper)) {
+    return protocol === 'IMAP'
+      ? `Ошибка авторизации IMAP. Для Яндекс Почты и Mail.ru нужен «пароль приложения», а не основной пароль; также убедитесь, что IMAP включён в настройках почтового ящика. (${tail})`
+      : `Ошибка авторизации SMTP. Проверьте логин и пароль приложения и что SMTP включён в настройках почты. (${tail})`;
+  }
+  if (/ENOTFOUND|EAI_AGAIN|GETADDRINFO|NO SUCH HOST|UNKNOWN HOST/.test(upper)) {
+    return `Не найден ${protocol}-сервер: проверьте адрес хоста. (${tail})`;
+  }
+  if (/ETIMEDOUT|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|TIMEOUT/.test(upper)) {
+    return `Не удалось установить соединение с ${protocol}-сервером: проверьте хост, порт и тип шифрования (TLS/STARTTLS). (${tail})`;
+  }
+  if (/CERT|SELF_SIGNED|DEPTH_ZERO|UNABLE_TO_VERIFY/.test(upper)) {
+    return `Ошибка проверки TLS-сертификата ${protocol}-сервера. (${tail})`;
+  }
+  return `${protocol}: ${raw.slice(0, 220) || 'неизвестная ошибка'}`;
+}
+
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
@@ -733,7 +756,41 @@ function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { syst
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '25mb' }));
+
+  // CORS for the Capacitor Android WebView (origin https://localhost) and
+  // self-hosted/remote clients. Reflect the caller origin — access is gated by
+  // the optional bearer token below when OMNIMAIL_API_TOKEN is set.
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
+  // Optional shared-secret protection for remotely exposed deployments.
+  const apiToken = process.env.OMNIMAIL_API_TOKEN || '';
+  if (apiToken) {
+    app.use(['/api', '/mcp'], (req, res, next) => {
+      const auth = req.headers.authorization || '';
+      const provided = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
+      if (provided === apiToken || queryToken === apiToken) {
+        next();
+        return;
+      }
+      res.status(401).json({ ok: false, error: 'Unauthorized: invalid or missing API token.' });
+    });
+  }
 
   const APP_VERSION = '2.0.0';
   const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
@@ -1725,14 +1782,14 @@ async function startServer() {
       }
       res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'IMAP connection or sync failed.',
+        error: describeMailConnectionError(err, 'IMAP'),
       });
     }
   });
 
   // Real SMTP Send via Nodemailer
   app.post('/api/mail/smtp/send', async (req, res) => {
-    const { host, port, secure, username, password, from, to, subject, text, html } = req.body as {
+    const { host, port, secure, username, password, from, to, subject, text, html, attachments } = req.body as {
       host?: string;
       port?: number;
       secure?: boolean;
@@ -1743,6 +1800,7 @@ async function startServer() {
       subject?: string;
       text?: string;
       html?: string;
+      attachments?: Array<{ filename?: string; contentType?: string; contentBase64?: string }>;
     };
 
     const cleanHost = String(host || '').trim();
@@ -1769,19 +1827,30 @@ async function startServer() {
         socketTimeout: 12000,
       });
 
+      const mailAttachments = Array.isArray(attachments)
+        ? attachments
+            .filter((a) => a && typeof a.contentBase64 === 'string' && a.contentBase64.length > 0)
+            .map((a) => ({
+              filename: String(a.filename || 'attachment').slice(0, 255),
+              contentType: a.contentType || 'application/octet-stream',
+              content: Buffer.from(String(a.contentBase64), 'base64'),
+            }))
+        : [];
+
       const info = await transporter.sendMail({
         from: from || username,
         to: to.join(', '),
         subject: String(subject || '(No Subject)'),
         text: String(text || ''),
         ...(html ? { html: String(html) } : {}),
+        ...(mailAttachments.length > 0 ? { attachments: mailAttachments } : {}),
       });
 
       res.json({ ok: true, messageId: info.messageId });
     } catch (err: unknown) {
       res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'SMTP delivery failed.',
+        error: describeMailConnectionError(err, 'SMTP'),
       });
     }
   });

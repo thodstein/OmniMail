@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from '../services/apiClient';
 import React, { useState, useEffect } from 'react';
 import {
   Reply,
@@ -593,7 +594,7 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                   setDnsAuthBusy(true);
                   setDnsAuthResult(null);
                   try {
-                    const res = await fetch('/api/mail/auth-verify', {
+                    const res = await apiFetch('/api/mail/auth-verify', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
@@ -824,7 +825,7 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
                 if (unsubAudit.httpsUrl) {
                   setUnsubBusy(true);
                   try {
-                    const res = await fetch('/api/mail/unsubscribe-oneclick', {
+                    const res = await apiFetch('/api/mail/unsubscribe-oneclick', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ url: unsubAudit.httpsUrl }),

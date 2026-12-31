@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from './services/apiClient';
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   INITIAL_ACCOUNTS,
@@ -103,6 +104,24 @@ import {
   shouldAutoCheck,
 } from './logic/releaseUpdater';
 import { RotateCcw, CheckCircle, ArrowLeft, Server, Upload, Download } from 'lucide-react';
+import { OnboardingModal, OnboardingProvider } from './components/OnboardingModal';
+
+const ONBOARDING_SEEN_KEY = 'omnimail_onboarding_v2_seen';
+const SEED_PURGE_KEY = 'omnimail_seed_purge_v2';
+const SEED_EMAIL_IDS = new Set(INITIAL_EMAILS.map((m) => m.id));
+const SEED_CONTACT_IDS = new Set(INITIAL_CONTACTS.map((c) => c.id));
+const SEED_PGP_IDS = new Set(INITIAL_PGP_KEYS.map((k) => k.id));
+
+/** Neutral first-run account; the real one is added by the connection flow. */
+const LOCAL_ACCOUNT: Account = {
+  ...INITIAL_ACCOUNTS[0],
+  id: 'acc_local',
+  name: 'Локальный профиль',
+  email: 'local@omnimail.app',
+  provider: 'imap',
+  isLiveConnected: false,
+  unreadCount: 0,
+};
 
 const DEFAULT_LABELS: CustomLabel[] = [
   { id: 'lbl_urgent', name: 'Urgent', color: '#ef4444' },
@@ -214,13 +233,15 @@ function loadJson<T>(key: string, fallback: T): T {
 
 export default function App() {
   // Core State
-  const [accounts, setAccounts] = useState<Account[]>(INITIAL_ACCOUNTS);
-  const [activeAccountId, setActiveAccountId] = useState<string>(INITIAL_ACCOUNTS[0].id);
+  const [accounts, setAccounts] = useState<Account[]>([LOCAL_ACCOUNT]);
+  const [activeAccountId, setActiveAccountId] = useState<string>(LOCAL_ACCOUNT.id);
   const [unifiedInboxMode, setUnifiedInboxMode] = useState<boolean>(true);
-  const [emails, setEmails] = useState<EmailMessage[]>(INITIAL_EMAILS);
-  const [contacts, setContacts] = useState<Contact[]>(INITIAL_CONTACTS);
-  const [screenerSenders, setScreenerSenders] = useState<ScreenerSender[]>(INITIAL_SCREENER);
-  const [pgpKeys, setPgpKeys] = useState<PgpKey[]>(INITIAL_PGP_KEYS);
+  // First run starts from an empty mailbox — the user connects a real provider
+  // via the onboarding. The rich INITIAL_* demo dataset is loaded explicitly.
+  const [emails, setEmails] = useState<EmailMessage[]>([]);
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [screenerSenders, setScreenerSenders] = useState<ScreenerSender[]>([]);
+  const [pgpKeys, setPgpKeys] = useState<PgpKey[]>([]);
   const [sieveRules, setSieveRules] = useState<SieveRule[]>(() => loadJson('omnimail_sieve', DEFAULT_SIEVE_RULES));
 
   // New Feature States (persisted in localStorage)
@@ -381,6 +402,13 @@ export default function App() {
   const [isUpdatesOpen, setIsUpdatesOpen] = useState(false);
   const [isConnectionsOpen, setIsConnectionsOpen] = useState(false);
   const [connectionsInitialTab, setConnectionsInitialTab] = useState<'gmail' | 'imap' | 'jmap' | 'ai' | 'vault'>('gmail');
+  const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(ONBOARDING_SEEN_KEY) !== '1';
+    } catch {
+      return true;
+    }
+  });
   const [isAlertsOpen, setIsAlertsOpen] = useState(false);
   const [pendingLiveAction, setPendingLiveAction] = useState<PendingLiveAction | null>(null);
   const [confirmActionBusy, setConfirmActionBusy] = useState(false);
@@ -416,7 +444,7 @@ export default function App() {
     setReleaseCheck((prev) => ({ ...prev, status: 'checking' }));
     try {
       const qs = new URLSearchParams({ repo, channel: cfg.channel });
-      const res = await fetch(`/api/releases/check?${qs.toString()}`);
+      const res = await apiFetch(`/api/releases/check?${qs.toString()}`);
       const data = await res.json().catch(() => ({}));
       const checkedAt = new Date().toISOString();
       setUpdaterConfig((prev) => ({ ...prev, lastCheckedAt: checkedAt }));
@@ -452,7 +480,7 @@ export default function App() {
     let active = true;
     (async () => {
       try {
-        const res = await fetch('/api/releases/config');
+        const res = await apiFetch('/api/releases/config');
         if (!res.ok) return;
         const data = await res.json();
         if (!active) return;
@@ -543,9 +571,33 @@ export default function App() {
         loadVaultSlice<QuickSnippet[]>('snippets'),
         loadVaultSlice<PrivacyAlias[]>('aliases'),
       ]);
-    if (Array.isArray(savedEmails) && savedEmails.length > 0) setEmails(savedEmails);
-    if (Array.isArray(savedContacts) && savedContacts.length > 0) setContacts(savedContacts);
-    if (Array.isArray(savedKeys) && savedKeys.length > 0) setPgpKeys(savedKeys);
+    // One-time migration: v2.0 shipped rich demo seeds as the default mailbox
+    // and the debounced vault writer persisted them. Remove those exact seed
+    // records from pre-existing encrypted vaults so real users start clean.
+    let purgeSeeds = false;
+    try {
+      purgeSeeds = window.localStorage.getItem(SEED_PURGE_KEY) !== '1';
+    } catch {
+      purgeSeeds = false;
+    }
+    const cleanEmails =
+      Array.isArray(savedEmails) && purgeSeeds ? savedEmails.filter((m) => !SEED_EMAIL_IDS.has(m.id)) : savedEmails;
+    const cleanContacts =
+      Array.isArray(savedContacts) && purgeSeeds
+        ? savedContacts.filter((c) => !SEED_CONTACT_IDS.has(c.id))
+        : savedContacts;
+    const cleanKeys =
+      Array.isArray(savedKeys) && purgeSeeds ? savedKeys.filter((k) => !SEED_PGP_IDS.has(k.id)) : savedKeys;
+    if (purgeSeeds) {
+      try {
+        window.localStorage.setItem(SEED_PURGE_KEY, '1');
+      } catch {
+        /* ignore */
+      }
+    }
+    if (Array.isArray(cleanEmails) && cleanEmails.length > 0) setEmails(cleanEmails);
+    if (Array.isArray(cleanContacts) && cleanContacts.length > 0) setContacts(cleanContacts);
+    if (Array.isArray(cleanKeys) && cleanKeys.length > 0) setPgpKeys(cleanKeys);
     if (Array.isArray(savedSieve) && savedSieve.length > 0) setSieveRules(savedSieve);
     if (Array.isArray(savedTasks)) setTasks(savedTasks);
     if (Array.isArray(savedLabels) && savedLabels.length > 0) setLabels(savedLabels);
@@ -655,6 +707,39 @@ export default function App() {
     );
   };
 
+  const completeOnboarding = React.useCallback(() => {
+    setShowOnboarding(false);
+    try {
+      window.localStorage.setItem(ONBOARDING_SEEN_KEY, '1');
+    } catch {
+      /* localStorage unavailable */
+    }
+  }, []);
+
+  const handleOnboardingConnect = React.useCallback(
+    (provider: OnboardingProvider) => {
+      completeOnboarding();
+      setConnectionsInitialTab(provider === 'gmail' ? 'gmail' : 'imap');
+      setIsConnectionsOpen(true);
+    },
+    [completeOnboarding]
+  );
+
+  const handleOnboardingDemo = React.useCallback(() => {
+    setEmails(INITIAL_EMAILS);
+    setContacts(INITIAL_CONTACTS);
+    setScreenerSenders(INITIAL_SCREENER);
+    setPgpKeys(INITIAL_PGP_KEYS);
+    setAccounts(INITIAL_ACCOUNTS);
+    setActiveAccountId(INITIAL_ACCOUNTS[0].id);
+    completeOnboarding();
+    showStatusToast('Демо-данные загружены: это вымышленные письма. Подключите настоящую почту в любой момент.');
+  }, [completeOnboarding]);
+
+  const handleOnboardingBlank = React.useCallback(() => {
+    completeOnboarding();
+  }, [completeOnboarding]);
+
   const triggerAlertsForMessages = async (incoming: EmailMessage[]) => {
     for (const msg of incoming) {
       const verdict = evaluateEmailAlert(msg, alertConfig, contacts);
@@ -664,7 +749,7 @@ export default function App() {
       }
       if (alertConfig.telegramEnabled) {
         try {
-          await fetch('/api/alerts/telegram', {
+          await apiFetch('/api/alerts/telegram', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -783,7 +868,7 @@ export default function App() {
     setImapBusy(true);
     setImapStatus(null);
     try {
-      const res = await fetch('/api/mail/imap/sync', {
+      const res = await apiFetch('/api/mail/imap/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -855,7 +940,7 @@ export default function App() {
 
     void (async () => {
       try {
-        const res = await fetch('/api/mail/imap/idle', {
+        const res = await apiFetch('/api/mail/imap/idle', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -924,7 +1009,7 @@ export default function App() {
     setCardDavBusy(true);
     setCardDavStatus(null);
     try {
-      const res = await fetch('/api/carddav/sync', {
+      const res = await apiFetch('/api/carddav/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -981,7 +1066,7 @@ export default function App() {
     setJmapBusy(true);
     setJmapStatus(null);
     try {
-      const res = await fetch('/api/mail/jmap/sync', {
+      const res = await apiFetch('/api/mail/jmap/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1120,7 +1205,7 @@ export default function App() {
         return;
       }
       const qs = new URLSearchParams({ repo, channel: updaterConfig.channel });
-      const res = await fetch(`/api/releases/check?${qs.toString()}`);
+      const res = await apiFetch(`/api/releases/check?${qs.toString()}`);
       const data = await res.json().catch(() => ({}));
       const checkedAt = new Date().toISOString();
       setUpdaterConfig((prev) => ({ ...prev, lastCheckedAt: checkedAt }));
@@ -2110,7 +2195,7 @@ export default function App() {
         ],
         confirmLabel: 'Send via SMTP',
         onConfirm: async () => {
-          const res = await fetch('/api/mail/smtp/send', {
+          const res = await apiFetch('/api/mail/smtp/send', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -2124,6 +2209,13 @@ export default function App() {
               subject: message.subject,
               text: plainBody,
               html: message.encryptE2ee ? undefined : message.bodyHtml,
+              attachments: message.attachments
+                .filter((a) => Boolean(a.contentBase64))
+                .map((a) => ({
+                  filename: a.name,
+                  contentType: a.type || 'application/octet-stream',
+                  contentBase64: a.contentBase64 as string,
+                })),
             }),
           });
           const json = await res.json().catch(() => ({}));
@@ -3122,6 +3214,12 @@ export default function App() {
         onInstallDesktopUpdate={() => {
           window.omnimailUpdater?.quitAndInstall();
         }}
+      />
+      <OnboardingModal
+        open={showOnboarding}
+        onConnect={handleOnboardingConnect}
+        onDemo={handleOnboardingDemo}
+        onBlank={handleOnboardingBlank}
       />
       <ConnectionsHubModal
         isOpen={isConnectionsOpen}

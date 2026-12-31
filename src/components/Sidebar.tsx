@@ -1,4 +1,5 @@
 import React from 'react';
+import { LanguageToggle } from '../i18n/LocalizationProvider';
 import {
   Inbox,
   UserCheck,
@@ -591,11 +592,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
               style={{ width: `${Math.min(100, (activeAccount.quotaUsedMb / activeAccount.quotaTotalMb) * 100)}%` }}
             />
           </div>
-          <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono">
-            <span>Mode: {workspaceMode === 'live' ? 'LIVE MAIL' : activeAccount.proxyType.toUpperCase()}</span>
-            <button onClick={onOpenSecurity} className="text-indigo-400 hover:text-indigo-300">
-              Config
-            </button>
+          <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 font-mono">
+            <span className="truncate">Mode: {workspaceMode === 'live' ? 'LIVE MAIL' : activeAccount.proxyType.toUpperCase()}</span>
+            <span className="flex items-center gap-2 shrink-0">
+              <LanguageToggle />
+              <button onClick={onOpenSecurity} className="text-indigo-400 hover:text-indigo-300">
+                Config
+              </button>
+            </span>
           </div>
         </div>
       </aside>

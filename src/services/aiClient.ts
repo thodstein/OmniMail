@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from './apiClient';
 /**
  * Client-side Hybrid AI Gateway for OmniMail (Server Gemini + OpenAI-Compatible/Ollama Fallback).
  * Enforces Privacy Gate (AirgappedLocalOnly / StrictLocal / PiiRedactedCloud / OpenCloudAllowed),
@@ -188,7 +189,7 @@ export async function runAiTask<T = unknown>(
     redactionEntries = [...redactionEntries, ...senderRedacted.entries];
   }
 
-  const response = await fetch('/api/ai/task', {
+  const response = await apiFetch('/api/ai/task', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -345,7 +346,7 @@ export async function runAiCommander(params: {
   }));
 
   try {
-    const response = await fetch('/api/ai/commander', {
+    const response = await apiFetch('/api/ai/commander', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

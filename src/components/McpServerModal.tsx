@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from '../services/apiClient';
 import React, { useEffect, useState } from 'react';
 import {
   Bot,
@@ -97,7 +98,7 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
   const syncContextToServer = async () => {
     setIsSyncingCtx(true);
     try {
-      const res = await fetch('/api/mcp/context', {
+      const res = await apiFetch('/api/mcp/context', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ emails: compactEmails }),
@@ -132,7 +133,7 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
     if (!threadIdInput && emails[0]?.id) {
       setThreadIdInput(emails[0].id);
     }
-    void fetch('/api/mcp/tools')
+    void apiFetch('/api/mcp/tools')
       .then((r) => r.json())
       .then((data: { ok?: boolean; protocol?: string; endpoint?: string; sdk?: string; indexedEmails?: number; tools?: McpToolMeta[] }) => {
         if (data.ok) {
@@ -152,8 +153,7 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
 
   if (!isOpen) return null;
 
-  const mcpFullUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/mcp` : 'http://localhost:3000/mcp';
+  const mcpFullUrl = apiUrl('/mcp');
 
   const handleExecuteTool = async () => {
     setIsRunning(true);
@@ -174,7 +174,7 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
             }
           : {};
 
-      const res = await fetch('/api/mcp/call', {
+      const res = await apiFetch('/api/mcp/call', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from '../services/apiClient';
 import React, { useEffect, useState } from 'react';
 import {
   X,
@@ -53,7 +54,7 @@ export const AlertsHubModal: React.FC<AlertsHubModalProps> = ({
     if (typeof Notification !== 'undefined') {
       setNotifPermission(Notification.permission);
     }
-    fetch('/api/alerts/config')
+    apiFetch('/api/alerts/config')
       .then((r) => r.json())
       .then((d) => setTelegramStatus(d))
       .catch(() => {});
@@ -92,7 +93,7 @@ export const AlertsHubModal: React.FC<AlertsHubModalProps> = ({
     }
 
     try {
-      const res = await fetch('/api/alerts/telegram', {
+      const res = await apiFetch('/api/alerts/telegram', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

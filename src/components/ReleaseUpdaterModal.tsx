@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from '../services/apiClient';
 import React, { useState } from 'react';
 import {
   X,
@@ -527,7 +528,7 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
                       setChecksumError(null);
                       try {
                         const qs = new URLSearchParams({ url: classified.checksums!.downloadUrl });
-                        const res = await fetch(`/api/releases/verify-checksum?${qs.toString()}`);
+                        const res = await apiFetch(`/api/releases/verify-checksum?${qs.toString()}`);
                         const json = await res.json().catch(() => ({}));
                         if (!res.ok || !json.ok) {
                           throw new Error(json.error || `HTTP ${res.status}`);

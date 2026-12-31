@@ -1,3 +1,4 @@
+import { apiFetch, apiUrl } from '../services/apiClient';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
@@ -175,7 +176,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
             await pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
-            await fetch('/api/p2p/signal/post', {
+            await apiFetch('/api/p2p/signal/post', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ code, senderRole: 'guest', type: 'answer', payload: answer }),
@@ -200,7 +201,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
     setRtcLog('Creating ephemeral signaling room...');
     setQrDataUrl(null);
     try {
-      const res = await fetch('/api/p2p/signal/create', { method: 'POST' });
+      const res = await apiFetch('/api/p2p/signal/create', { method: 'POST' });
       const data = (await res.json()) as { ok?: boolean; code?: string; error?: string };
       if (!res.ok || !data.ok || !data.code) {
         throw new Error(data.error || 'Could not create signaling room.');
@@ -218,7 +219,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
       pcRef.current = pc;
       pc.onicecandidate = (e) => {
         if (e.candidate) {
-          void fetch('/api/p2p/signal/post', {
+          void apiFetch('/api/p2p/signal/post', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ code, senderRole: 'host', type: 'ice', payload: e.candidate.toJSON() }),
@@ -231,7 +232,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await fetch('/api/p2p/signal/post', {
+      await apiFetch('/api/p2p/signal/post', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, senderRole: 'host', type: 'offer', payload: offer }),
@@ -260,7 +261,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
       pcRef.current = pc;
       pc.onicecandidate = (e) => {
         if (e.candidate) {
-          void fetch('/api/p2p/signal/post', {
+          void apiFetch('/api/p2p/signal/post', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ code, senderRole: 'guest', type: 'ice', payload: e.candidate.toJSON() }),
