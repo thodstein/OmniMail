@@ -123,6 +123,13 @@ const LOCAL_ACCOUNT: Account = {
   unreadCount: 0,
 };
 
+/** Stable per-mailbox id so several IMAP accounts coexist without collisions. */
+const imapAccountId = (cfg: { username?: string; imapHost?: string }): string =>
+  `imap_${String(cfg.username || cfg.imapHost || 'account')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')}`;
+
 const DEFAULT_LABELS: CustomLabel[] = [
   { id: 'lbl_urgent', name: 'Urgent', color: '#ef4444' },
   { id: 'lbl_finance', name: 'Finance', color: '#10b981' },
@@ -316,6 +323,8 @@ export default function App() {
     })
   );
   const imapPasswordRef = React.useRef('');
+  // accountId -> app password, persisted only inside the encrypted vault slice.
+  const mailSecretsRef = React.useRef<Record<string, string>>({});
   const [imapBusy, setImapBusy] = useState(false);
   const [imapStatus, setImapStatus] = useState<string | null>(null);
   const imapIdleAbortRef = React.useRef<AbortController | null>(null);
@@ -402,6 +411,7 @@ export default function App() {
   const [isUpdatesOpen, setIsUpdatesOpen] = useState(false);
   const [isConnectionsOpen, setIsConnectionsOpen] = useState(false);
   const [connectionsInitialTab, setConnectionsInitialTab] = useState<'gmail' | 'imap' | 'jmap' | 'ai' | 'vault'>('gmail');
+  const [connectionsPresetId, setConnectionsPresetId] = useState<string | null>(null);
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(ONBOARDING_SEEN_KEY) !== '1';
@@ -603,6 +613,23 @@ export default function App() {
     if (Array.isArray(savedLabels) && savedLabels.length > 0) setLabels(savedLabels);
     if (Array.isArray(savedSnippets) && savedSnippets.length > 0) setSnippets(savedSnippets);
     if (Array.isArray(savedAliases)) setAliases(savedAliases);
+    // Restore connected mailboxes (configs only) and their encrypted secrets.
+    const savedAccounts = await loadVaultSlice<Account[]>('accounts');
+    if (Array.isArray(savedAccounts) && savedAccounts.length > 0) {
+      setAccounts((prev) => {
+        const merged = [...prev];
+        for (const saved of savedAccounts) {
+          const idx = merged.findIndex((a) => a.id === saved.id);
+          if (idx >= 0) merged[idx] = { ...merged[idx], ...saved };
+          else merged.push(saved);
+        }
+        return merged;
+      });
+    }
+    const savedSecrets = await loadVaultSlice<Record<string, string>>('mailSecrets');
+    if (savedSecrets && typeof savedSecrets === 'object') {
+      mailSecretsRef.current = savedSecrets;
+    }
     vaultReadyRef.current = true;
   }, []);
 
@@ -637,10 +664,11 @@ export default function App() {
         saveVaultSlice('labels', labels),
         saveVaultSlice('snippets', snippets),
         saveVaultSlice('aliases', aliases),
+        saveVaultSlice('accounts', accounts),
       ]);
     }, 350);
     return () => clearTimeout(timer);
-  }, [emails, contacts, pgpKeys, sieveRules, tasks, labels, snippets, aliases, isPanicLocked]);
+  }, [emails, contacts, pgpKeys, sieveRules, tasks, labels, snippets, aliases, accounts, isPanicLocked]);
 
   useEffect(() => {
     return subscribeGmailAuthState((user) => {
@@ -719,7 +747,13 @@ export default function App() {
   const handleOnboardingConnect = React.useCallback(
     (provider: OnboardingProvider) => {
       completeOnboarding();
-      setConnectionsInitialTab(provider === 'gmail' ? 'gmail' : 'imap');
+      if (provider === 'gmail') {
+        setConnectionsInitialTab('gmail');
+        setConnectionsPresetId(null);
+      } else {
+        setConnectionsInitialTab('imap');
+        setConnectionsPresetId(provider === 'yandex' ? 'yandex' : provider === 'mailru' ? 'mailru' : null);
+      }
       setIsConnectionsOpen(true);
     },
     [completeOnboarding]
@@ -887,8 +921,15 @@ export default function App() {
       const items = Array.isArray(json.messages)
         ? (json.messages as Array<{ uid: number; flags: string[]; rawBase64: string }>)
         : [];
-      const accId = 'acc_live_imap';
-      ensureLiveAccount(accId, `IMAP (${cfg.username})`, cfg.username, 'imap', '#0ea5e9');
+      const accId = imapAccountId(cfg);
+      ensureLiveAccount(accId, cfg.username || cfg.imapHost, cfg.username || `${cfg.imapHost}`, 'imap', '#0ea5e9');
+      // Attach the live connection config to the account (passwords never live on Account).
+      setAccounts((prev) =>
+        prev.map((a) => (a.id === accId ? { ...a, imapConfig: cfg, isLiveConnected: true } : a))
+      );
+      imapPasswordRef.current = password;
+      mailSecretsRef.current[accId] = password;
+      void saveVaultSlice('mailSecrets', { ...mailSecretsRef.current });
       const parsedMsgs = await Promise.all(
         items.map(async (item, idx) => {
           const binary = atob(item.rawBase64);
@@ -2150,9 +2191,17 @@ export default function App() {
     const useGmail =
       (message.accountId === 'acc_live_gmail' || (workspaceMode === 'live' && gmailConnected)) &&
       Boolean(getGmailAccessToken());
+    const smtpAccount = accounts.find((a) => a.id === message.accountId && a.imapConfig);
+    const smtpCfg: ImapSmtpConnectionConfig = smtpAccount?.imapConfig ?? imapConfig;
+    const smtpPassword = mailSecretsRef.current[message.accountId] || imapPasswordRef.current;
+    const isLiveImapTarget =
+      Boolean(smtpAccount) ||
+      message.accountId === 'acc_live_imap' ||
+      Boolean(message.accountId && message.accountId.startsWith('imap_'));
     const useSmtp =
-      (message.accountId === 'acc_live_imap' || (workspaceMode === 'live' && !useGmail)) &&
-      Boolean(imapConfig.smtpHost && imapConfig.username && imapPasswordRef.current);
+      (isLiveImapTarget || workspaceMode === 'live') &&
+      !useGmail &&
+      Boolean(smtpCfg.smtpHost && smtpCfg.username && smtpPassword);
 
     if (useGmail) {
       const token = getGmailAccessToken()!;
@@ -2186,9 +2235,9 @@ export default function App() {
       setPendingLiveAction({
         id: `send_smtp_${Date.now()}`,
         title: 'Confirm Real SMTP Send',
-        description: `Deliver this email over TLS via ${imapConfig.smtpHost}:${imapConfig.smtpPort}.`,
+        description: `Deliver this email over TLS via ${smtpCfg.smtpHost}:${smtpCfg.smtpPort}.`,
         details: [
-          `From: ${imapConfig.username}`,
+          `From: ${smtpCfg.username}`,
           `To: ${message.to.join(', ')}`,
           `Subject: ${message.subject}`,
           `OpenPGP Armored: ${message.encryptE2ee ? 'Yes' : 'No'}`,
@@ -2199,12 +2248,12 @@ export default function App() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              host: imapConfig.smtpHost,
-              port: imapConfig.smtpPort,
-              secure: imapConfig.smtpSecure,
-              username: imapConfig.username,
-              password: imapPasswordRef.current,
-              from: imapConfig.username,
+              host: smtpCfg.smtpHost,
+              port: smtpCfg.smtpPort,
+              secure: smtpCfg.smtpSecure,
+              username: smtpCfg.username,
+              password: smtpPassword,
+              from: smtpCfg.username,
               to: message.to,
               subject: message.subject,
               text: plainBody,
@@ -3224,7 +3273,11 @@ export default function App() {
       <ConnectionsHubModal
         isOpen={isConnectionsOpen}
         initialTab={connectionsInitialTab}
-        onClose={() => setIsConnectionsOpen(false)}
+        initialPresetId={connectionsPresetId}
+        onClose={() => {
+          setIsConnectionsOpen(false);
+          setConnectionsPresetId(null);
+        }}
         gmailProfile={gmailProfile}
         gmailConnected={gmailConnected}
         gmailBusy={gmailBusy}

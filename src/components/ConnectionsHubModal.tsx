@@ -25,6 +25,7 @@ import {
   HybridAiSettings,
 } from '../logic/aiRouterConfig';
 import { GmailProfile } from '../services/gmailService';
+import { MAIL_PROVIDER_PRESETS, findProviderPreset } from '../data/mailProviders';
 import {
   getWebLlmState,
   isWebGpuSupported,
@@ -66,22 +67,9 @@ export interface ConnectionsHubModalProps {
   vaultCustomPassphraseEnabled: boolean;
   vaultEmailCount: number;
   onSetVaultPassphrase: (passphrase: string) => Promise<void>;
+  /** Provider id from the first-run quick setup; applied once when opened. */
+  initialPresetId?: string | null;
 }
-
-const IMAP_PRESETS: Array<{ label: string; config: Partial<ImapSmtpConnectionConfig> }> = [
-  {
-    label: 'Yandex Mail',
-    config: { imapHost: 'imap.yandex.ru', imapPort: 993, imapTls: true, smtpHost: 'smtp.yandex.ru', smtpPort: 465, smtpSecure: true },
-  },
-  {
-    label: 'Mail.ru',
-    config: { imapHost: 'imap.mail.ru', imapPort: 993, imapTls: true, smtpHost: 'smtp.mail.ru', smtpPort: 465, smtpSecure: true },
-  },
-  {
-    label: 'Fastmail',
-    config: { imapHost: 'imap.fastmail.com', imapPort: 993, imapTls: true, smtpHost: 'smtp.fastmail.com', smtpPort: 465, smtpSecure: true },
-  },
-];
 
 export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
   isOpen,
@@ -110,6 +98,7 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
   vaultCustomPassphraseEnabled,
   vaultEmailCount,
   onSetVaultPassphrase,
+  initialPresetId = null,
 }) => {
   const [tab, setTab] = useState<'gmail' | 'imap' | 'jmap' | 'ai' | 'vault'>(initialTab);
 
@@ -144,7 +133,8 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setTab(initialTab);
-      setLocalImap(imapConfig);
+      const preset = findProviderPreset(initialPresetId);
+      setLocalImap(preset ? { ...imapConfig, ...preset.config } : imapConfig);
       setLocalJmap(jmapConfig);
       setAiProbeResult(null);
       setVaultMsg(null);
@@ -153,7 +143,7 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
         .then((d) => setAiServerStatus(d))
         .catch(() => {});
     }
-  }, [isOpen, initialTab, imapConfig, jmapConfig]);
+  }, [isOpen, initialTab, initialPresetId, imapConfig, jmapConfig]);
 
   if (!isOpen) return null;
 
@@ -347,10 +337,11 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  {IMAP_PRESETS.map((p) => (
+                  {MAIL_PROVIDER_PRESETS.map((p) => (
                     <button
-                      key={p.label}
+                      key={p.id}
                       type="button"
+                      title={p.hint}
                       onClick={() => setLocalImap((prev) => ({ ...prev, ...p.config }))}
                       className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200"
                     >
