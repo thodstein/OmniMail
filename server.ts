@@ -5,9 +5,11 @@ import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
+import * as SocksModule from 'socks';
 import {
   isIpv4PrivateOrReserved,
   isLoopbackHostname,
+  sanitizeProxyUrl,
   validateCustomAiEndpointUrl,
   validateExternalMailHost,
 } from './src/logic/networkSafety';
@@ -1713,13 +1715,14 @@ async function startServer() {
 
   // Real IMAP Sync via ImapFlow
   app.post('/api/mail/imap/sync', async (req, res) => {
-    const { host, port, tls, username, password, limit } = req.body as {
+    const { host, port, tls, username, password, limit, proxy } = req.body as {
       host?: string;
       port?: number;
       tls?: boolean;
       username?: string;
       password?: string;
       limit?: number;
+      proxy?: string;
     };
 
     const cleanHost = String(host || '').trim();
@@ -1733,6 +1736,7 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'Username and password/app-password are required.' });
       return;
     }
+    const proxyUrl = sanitizeProxyUrl(proxy);
 
     let client: ImapFlow | null = null;
     try {
@@ -1746,6 +1750,7 @@ async function startServer() {
         connectionTimeout: 10000,
         greetingTimeout: 10000,
         socketTimeout: 12000,
+        ...(proxyUrl ? { proxy: proxyUrl } : {}),
       });
 
       await client.connect();
@@ -1789,7 +1794,7 @@ async function startServer() {
 
   // Real SMTP Send via Nodemailer
   app.post('/api/mail/smtp/send', async (req, res) => {
-    const { host, port, secure, username, password, from, to, subject, text, html, attachments } = req.body as {
+    const { host, port, secure, username, password, from, to, subject, text, html, attachments, proxy } = req.body as {
       host?: string;
       port?: number;
       secure?: boolean;
@@ -1801,6 +1806,7 @@ async function startServer() {
       text?: string;
       html?: string;
       attachments?: Array<{ filename?: string; contentType?: string; contentBase64?: string }>;
+      proxy?: string;
     };
 
     const cleanHost = String(host || '').trim();
@@ -1814,6 +1820,7 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'Missing SMTP credentials or recipients.' });
       return;
     }
+    const proxyUrl = sanitizeProxyUrl(proxy);
 
     try {
       await assertHostResolvesPublic(cleanHost, false);
@@ -1825,7 +1832,15 @@ async function startServer() {
         connectionTimeout: 10000,
         greetingTimeout: 10000,
         socketTimeout: 12000,
+        ...(proxyUrl ? { proxy: proxyUrl } : {}),
       });
+      if (proxyUrl && /^socks/i.test(proxyUrl)) {
+        // Nodemailer needs the socks module registered for SOCKS proxies.
+        (transporter as unknown as { set?: (key: string, value: unknown) => void }).set?.(
+          'proxy_socks_module',
+          SocksModule
+        );
+      }
 
       const mailAttachments = Array.isArray(attachments)
         ? attachments

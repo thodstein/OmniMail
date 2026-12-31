@@ -13,7 +13,7 @@ import dns from 'node:dns/promises';
 import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import { authenticate as mailAuthenticate } from 'mailauth';
-import { validateCustomAiEndpointUrl, validateExternalMailHost } from '../logic/networkSafety';
+import { sanitizeProxyUrl, validateCustomAiEndpointUrl, validateExternalMailHost } from '../logic/networkSafety';
 import { parseIcsContent } from '../logic/icsParser';
 import { parseVCardContent } from '../logic/vcardParser';
 
@@ -214,13 +214,14 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
 
   // 2. Real-time IMAP IDLE push via Server-Sent Events (SSE)
   app.post('/api/mail/imap/idle', async (req, res) => {
-    const { host, port, secure, user, pass, mailbox } = req.body as {
+    const { host, port, secure, user, pass, mailbox, proxy } = req.body as {
       host?: string;
       port?: number;
       secure?: boolean;
       user?: string;
       pass?: string;
       mailbox?: string;
+      proxy?: string;
     };
 
     const resolvedPort = Number(port) || 993;
@@ -252,6 +253,7 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
       }
     };
 
+    const proxyUrl = sanitizeProxyUrl(proxy);
     const client = new ImapFlow({
       host: String(host).trim(),
       port: Number(port) || 993,
@@ -259,6 +261,7 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
       auth: { user: String(user).trim(), pass: String(pass) },
       logger: false,
       connectionTimeout: 12000,
+      ...(proxyUrl ? { proxy: proxyUrl } : {}),
     });
 
     let closed = false;

@@ -95,6 +95,7 @@ import {
   parseVcfToContacts,
   dispatchDesktopNotification,
 } from './services/pushAndVcard';
+import { initNativeIntents } from './services/nativeIntents';
 import { ReleaseUpdaterModal, ReleaseCheckResult } from './components/ReleaseUpdaterModal';
 import {
   CURRENT_APP_VERSION,
@@ -129,6 +130,18 @@ const imapAccountId = (cfg: { username?: string; imapHost?: string }): string =>
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')}`;
+
+/** Turn an account's proxy settings into a URL ImapFlow/Nodemailer accept. */
+function resolveProxyUrl(account?: Account): string | undefined {
+  if (!account || account.proxyType === 'direct' || !account.proxyAddress) return undefined;
+  const raw = account.proxyAddress.trim();
+  if (!raw) return undefined;
+  if (/^(socks5|socks4|http|https):\/\//i.test(raw)) return raw;
+  const hostPort = raw.replace(/\s*\(.*\)\s*$/, '').trim();
+  if (!hostPort) return undefined;
+  const scheme = account.proxyType === 'http' ? 'http' : 'socks5';
+  return `${scheme}://${hostPort}`;
+}
 
 const DEFAULT_LABELS: CustomLabel[] = [
   { id: 'lbl_urgent', name: 'Urgent', color: '#ef4444' },
@@ -651,6 +664,31 @@ export default function App() {
     };
   }, [hydrateVaultFromIndexedDb]);
 
+  // Native Android mailto: intents (from FairEmail-derived manifest filters)
+  // open Compose with the recipient/subject/body prefilled.
+  useEffect(() => {
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void initNativeIntents((intent) => {
+      setComposeInitialReply(null);
+      setComposeToPrefill(intent.to.length > 0 ? intent.to : null);
+      setComposeSubjectPrefill(intent.subject || null);
+      setComposeBodyPrefill(intent.body || '');
+      setIsComposeOpen(true);
+    })
+      .then((off) => {
+        if (disposed) off();
+        else cleanup = off;
+      })
+      .catch(() => {
+        /* native intents unavailable in this runtime */
+      });
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, []);
+
   // Debounced AES-GCM encryption of active vault slices into IndexedDB
   useEffect(() => {
     if (!vaultReadyRef.current || isPanicLocked) return;
@@ -901,6 +939,8 @@ export default function App() {
     imapPasswordRef.current = password;
     setImapBusy(true);
     setImapStatus(null);
+    const targetAccountId = imapAccountId(cfg);
+    const proxyUrl = resolveProxyUrl(accounts.find((a) => a.id === targetAccountId));
     try {
       const res = await apiFetch('/api/mail/imap/sync', {
         method: 'POST',
@@ -912,6 +952,7 @@ export default function App() {
           username: cfg.username,
           password,
           limit: 15,
+          ...(proxyUrl ? { proxy: proxyUrl } : {}),
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -921,7 +962,7 @@ export default function App() {
       const items = Array.isArray(json.messages)
         ? (json.messages as Array<{ uid: number; flags: string[]; rawBase64: string }>)
         : [];
-      const accId = imapAccountId(cfg);
+      const accId = targetAccountId;
       ensureLiveAccount(accId, cfg.username || cfg.imapHost, cfg.username || `${cfg.imapHost}`, 'imap', '#0ea5e9');
       // Attach the live connection config to the account (passwords never live on Account).
       setAccounts((prev) =>
@@ -972,6 +1013,7 @@ export default function App() {
       return;
     }
 
+    const idleProxyUrl = resolveProxyUrl(accounts.find((a) => a.id === imapAccountId(cfg)));
     setImapConfig(cfg);
     imapPasswordRef.current = effectivePass;
     const controller = new AbortController();
@@ -991,6 +1033,7 @@ export default function App() {
             user: cfg.username,
             pass: effectivePass,
             mailbox: 'INBOX',
+            ...(idleProxyUrl ? { proxy: idleProxyUrl } : {}),
           }),
           signal: controller.signal,
         });
@@ -2191,9 +2234,12 @@ export default function App() {
     const useGmail =
       (message.accountId === 'acc_live_gmail' || (workspaceMode === 'live' && gmailConnected)) &&
       Boolean(getGmailAccessToken());
-    const smtpAccount = accounts.find((a) => a.id === message.accountId && a.imapConfig);
+    const smtpAccount =
+      accounts.find((a) => a.id === message.accountId && a.imapConfig) ||
+      accounts.find((a) => a.id === imapAccountId(imapConfig) && a.imapConfig);
     const smtpCfg: ImapSmtpConnectionConfig = smtpAccount?.imapConfig ?? imapConfig;
     const smtpPassword = mailSecretsRef.current[message.accountId] || imapPasswordRef.current;
+    const smtpProxyUrl = resolveProxyUrl(smtpAccount);
     const isLiveImapTarget =
       Boolean(smtpAccount) ||
       message.accountId === 'acc_live_imap' ||
@@ -2265,6 +2311,7 @@ export default function App() {
                   contentType: a.type || 'application/octet-stream',
                   contentBase64: a.contentBase64 as string,
                 })),
+              ...(smtpProxyUrl ? { proxy: smtpProxyUrl } : {}),
             }),
           });
           const json = await res.json().catch(() => ({}));

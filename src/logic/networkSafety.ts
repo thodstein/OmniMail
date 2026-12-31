@@ -89,3 +89,24 @@ export function validateCustomAiEndpointUrl(
   }
   return { valid: true, isLocalLoopback: false };
 }
+
+/**
+ * Validate and normalize a per-account proxy URL for IMAP/SMTP transports.
+ * Accepts SOCKS4/5 and HTTP(S) CONNECT proxies with an explicit host and port.
+ * Local proxy hosts (e.g. sing-box on 127.0.0.1:10808) are allowed because the
+ * proxy is configured by the account owner.
+ */
+export function sanitizeProxyUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const value = raw.trim();
+  if (!value || value.length > 512) return undefined;
+  try {
+    const parsed = new URL(value);
+    const scheme = parsed.protocol.toLowerCase();
+    if (!['socks5:', 'socks4:', 'socks4a:', 'socks:', 'http:', 'https:'].includes(scheme)) return undefined;
+    if (!parsed.hostname || !parsed.port) return undefined;
+    return value;
+  } catch {
+    return undefined;
+  }
+}
