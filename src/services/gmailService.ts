@@ -17,6 +17,7 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import { EmailFolder, EmailMessage } from '../types/mail';
 import { parseEmlWithPostalMime } from '../logic/emlImporter';
+import { buildGmailRawMessage } from '../logic/gmailMime';
 
 export const GMAIL_SCOPES = [
   'https://www.googleapis.com/auth/gmail.modify',
@@ -283,21 +284,16 @@ export async function sendGmailMessage(
     subject: string;
     textBody: string;
     isOpenPgpArmored?: boolean;
+    attachments?: Array<{ filename: string; contentType?: string; contentBase64: string }>;
   }
 ): Promise<{ id: string }> {
-  const encodedSubject = `=?UTF-8?B?${uint8ArrayToBase64Url(new TextEncoder().encode(params.subject)).replace(/-/g, '+').replace(/_/g, '/')}?=`;
-  const rfc822 = [
-    `From: ${params.fromEmail}`,
-    `To: ${params.to.join(', ')}`,
-    `Subject: ${encodedSubject}`,
-    `MIME-Version: 1.0`,
-    `Content-Type: text/plain; charset="UTF-8"`,
-    `Content-Transfer-Encoding: 8bit`,
-    '',
-    params.textBody,
-  ].join('\r\n');
-
-  const raw = uint8ArrayToBase64Url(new TextEncoder().encode(rfc822));
+  const raw = buildGmailRawMessage({
+    fromEmail: params.fromEmail,
+    to: params.to,
+    subject: params.subject,
+    textBody: params.textBody,
+    attachments: params.attachments,
+  });
   const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
     method: 'POST',
     headers: {

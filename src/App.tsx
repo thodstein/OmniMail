@@ -2353,6 +2353,13 @@ export default function App() {
             subject: message.subject,
             textBody: plainBody,
             isOpenPgpArmored: message.encryptE2ee,
+            attachments: message.attachments
+              .filter((a) => Boolean(a.contentBase64))
+              .map((a) => ({
+                filename: a.name,
+                contentType: a.type || 'application/octet-stream',
+                contentBase64: a.contentBase64 as string,
+              })),
           });
           showStatusToast(`Delivered live Gmail message to ${message.to.join(', ')}.`);
         },

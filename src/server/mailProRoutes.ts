@@ -13,7 +13,12 @@ import dns from 'node:dns/promises';
 import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import { authenticate as mailAuthenticate } from 'mailauth';
-import { sanitizeProxyUrl, validateCustomAiEndpointUrl, validateExternalMailHost } from '../logic/networkSafety';
+import {
+  fetchWithSafeRedirects,
+  sanitizeProxyUrl,
+  validateCustomAiEndpointUrl,
+  validateExternalMailHost,
+} from '../logic/networkSafety';
 import { parseIcsContent } from '../logic/icsParser';
 import { parseVCardContent } from '../logic/vcardParser';
 
@@ -369,12 +374,16 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
   </C:filter>
 </C:calendar-query>`;
 
-      const calRes = await fetch(cleanUrl, {
-        method: 'REPORT',
-        headers,
-        body: reportBody,
-        signal: controller.signal,
-      });
+      const calRes = await fetchWithSafeRedirects(
+        cleanUrl,
+        {
+          method: 'REPORT',
+          headers,
+          body: reportBody,
+          signal: controller.signal,
+        },
+        (candidate) => validateCustomAiEndpointUrl(candidate, false).valid
+      );
 
       if (!calRes.ok) {
         res.status(502).json({ ok: false, error: `CalDAV server responded HTTP ${calRes.status}.` });
@@ -510,12 +519,16 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
   </D:prop>
 </C:addressbook-query>`;
 
-      const cardRes = await fetch(cleanUrl, {
-        method: 'REPORT',
-        headers,
-        body: reportBody,
-        signal: controller.signal,
-      });
+      const cardRes = await fetchWithSafeRedirects(
+        cleanUrl,
+        {
+          method: 'REPORT',
+          headers,
+          body: reportBody,
+          signal: controller.signal,
+        },
+        (candidate) => validateCustomAiEndpointUrl(candidate, false).valid
+      );
 
       if (!cardRes.ok) {
         res.status(502).json({ ok: false, error: `CardDAV server responded HTTP ${cardRes.status}.` });

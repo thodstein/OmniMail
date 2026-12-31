@@ -1,7 +1,8 @@
 import test from 'node:test';
 import { resolveTargetFolder } from './imapFolders.ts';
 import { parseMailtoUrl } from '../services/nativeIntents.ts';
-import { sanitizeProxyUrl } from './networkSafety.ts';
+import { fetchWithSafeRedirects, sanitizeProxyUrl } from './networkSafety.ts';
+import { buildGmailRawMessage } from './gmailMime.ts';
 import assert from 'node:assert/strict';
 import { stripTrackingParams, detectAndNeutralizeTrackingPixels, detectHomoglyphSpoof, checkFromReplyToMismatch } from './antiTracking.ts';
 import { checkForgottenAttachments, checkSecretLeaks, checkExternalDomainWarning } from './preSendGuardrails.ts';
@@ -930,7 +931,7 @@ test('networkSafety: blocks SSRF private/metadata destinations while allowing pu
 });
 
 test('alertRules & releaseUpdater: evaluates VIP/OTP/phishing triggers and parses SHA256SUMS + v2.0.0', () => {
-  assert.equal(CURRENT_APP_VERSION, '2.4.0');
+  assert.equal(CURRENT_APP_VERSION, '2.5.0');
   const hashes = parseSha256Checksums(
     'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  OmniMail-v2.0.0-android.apk'
   );
@@ -1529,6 +1530,67 @@ test('networkSafety: validates proxy URLs for IMAP/SMTP transport', () => {
   assert.equal(sanitizeProxyUrl('socks5://host'), undefined);
   assert.equal(sanitizeProxyUrl('ftp://host:21'), undefined);
   assert.equal(sanitizeProxyUrl(42), undefined);
+});
+
+test('networkSafety: fetchWithSafeRedirects blocks redirects to private hosts', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    (globalThis as { fetch: typeof fetch }).fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://mail.example.com/jmap/session') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'http://169.254.169.254/latest/meta-data' },
+        });
+      }
+      return new Response('ok', { status: 200 });
+    }) as typeof fetch;
+
+    let blockedMessage = '';
+    try {
+      await fetchWithSafeRedirects(
+        'https://mail.example.com/jmap/session',
+        {},
+        (candidate) => candidate.startsWith('https://mail.example.com/')
+      );
+    } catch (err) {
+      blockedMessage = err instanceof Error ? err.message : String(err);
+    }
+    assert.equal(blockedMessage.includes('Redirect blocked by SSRF protection'), true);
+
+    const allowed = await fetchWithSafeRedirects(
+      'https://mail.example.com/ok',
+      {},
+      (candidate) => candidate.startsWith('https://mail.example.com/')
+    );
+    assert.equal(allowed.status, 200);
+  } finally {
+    (globalThis as { fetch: typeof fetch }).fetch = originalFetch;
+  }
+});
+
+test('gmailMime: builds multipart/mixed raw message with attachments', () => {
+  const raw = buildGmailRawMessage({
+    fromEmail: 'me@example.com',
+    to: ['you@example.com'],
+    subject: 'Test',
+    textBody: 'Hello',
+    attachments: [{ filename: 'report.pdf', contentType: 'application/pdf', contentBase64: 'QUJD' }],
+  });
+  const decoded = Buffer.from(raw.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+  assert.equal(decoded.includes('multipart/mixed'), true);
+  assert.equal(decoded.includes('filename="report.pdf"'), true);
+  assert.equal(decoded.includes('Content-Disposition: attachment'), true);
+
+  const plain = buildGmailRawMessage({
+    fromEmail: 'me@example.com',
+    to: ['you@example.com'],
+    subject: 'Test',
+    textBody: 'Hello',
+  });
+  const plainDecoded = Buffer.from(plain.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+  assert.equal(plainDecoded.includes('Content-Type: text/plain'), true);
+  assert.equal(plainDecoded.includes('multipart/mixed'), false);
 });
 
 

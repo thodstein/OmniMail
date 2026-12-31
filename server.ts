@@ -7,6 +7,7 @@ import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
 import * as SocksModule from 'socks';
 import {
+  fetchWithSafeRedirects,
   isIpv4PrivateOrReserved,
   isLoopbackHostname,
   sanitizeProxyUrl,
@@ -2131,10 +2132,14 @@ async function startServer() {
           ? bearerOrPassword
           : `Bearer ${bearerOrPassword}`;
 
-      const sessionRes = await fetch(cleanUrl, {
-        headers: { Authorization: authHeader, Accept: 'application/json' },
-        signal: controller.signal,
-      });
+      const sessionRes = await fetchWithSafeRedirects(
+        cleanUrl,
+        {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+          signal: controller.signal,
+        },
+        (candidate) => validateCustomAiEndpointUrl(candidate, false).valid
+      );
       if (!sessionRes.ok) {
         res.status(502).json({ ok: false, error: `JMAP session failed (HTTP ${sessionRes.status}).` });
         return;
@@ -2154,11 +2159,13 @@ async function startServer() {
       const apiParsed = new URL(apiUrl);
       await assertHostResolvesPublic(apiParsed.hostname, false);
 
-      const jmapRes = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
+      const jmapRes = await fetchWithSafeRedirects(
+        apiUrl,
+        {
+          method: 'POST',
+          headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
           using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
           methodCalls: [
             [
@@ -2181,7 +2188,9 @@ async function startServer() {
             ],
           ],
         }),
-      });
+        },
+        (candidate) => validateCustomAiEndpointUrl(candidate, false).valid
+      );
 
       if (!jmapRes.ok) {
         res.status(502).json({ ok: false, error: `JMAP query failed (HTTP ${jmapRes.status}).` });
@@ -2289,7 +2298,8 @@ async function startServer() {
     });
   }
 
-  const bindHost = (process.env.OMNIMAIL_BIND_HOST || '0.0.0.0').trim() || '0.0.0.0';
+  // Loopback by default; set OMNIMAIL_BIND_HOST=0.0.0.0 (+ OMNIMAIL_API_TOKEN) to expose remotely (e.g. Android API bridge).
+const bindHost = (process.env.OMNIMAIL_BIND_HOST || '127.0.0.1').trim() || '127.0.0.1';
   app.listen(PORT, bindHost, () => {
     console.log(`OmniMail server listening on http://${bindHost}:${PORT}`);
   });

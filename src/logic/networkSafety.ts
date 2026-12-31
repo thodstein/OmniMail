@@ -110,3 +110,37 @@ export function sanitizeProxyUrl(raw: unknown): string | undefined {
     return undefined;
   }
 }
+
+/**
+ * fetch() that validates every redirect hop instead of following blindly.
+ * Used for user-supplied DAV/JMAP URLs so a 302 to a private or cloud-metadata
+ * host cannot bypass the initial SSRF validation.
+ */
+export async function fetchWithSafeRedirects(
+  initialUrl: string,
+  init: RequestInit,
+  isAllowedUrl: (candidate: string) => boolean,
+  maxRedirects = 3
+): Promise<Response> {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await fetch(currentUrl, { ...init, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) return res;
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, currentUrl).toString();
+      } catch {
+        throw new Error('Redirect has an invalid Location header.');
+      }
+      if (!isAllowedUrl(nextUrl)) {
+        throw new Error('Redirect blocked by SSRF protection.');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return res;
+  }
+  throw new Error('Too many redirects.');
+}
