@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isAllowedApkDownloadUrl, parseAndroidIntentJson, parseMailtoUrl } from './nativeIntents.ts';
+import {
+  isAllowedApkDownloadUrl,
+  parseAndroidIntentJson,
+  parseMailtoUrl,
+  startAndroidBackgroundSync,
+  stopAndroidBackgroundSync,
+} from './nativeIntents.ts';
 
 test('nativeIntents: parses Android mailto VIEW/launch URL JSON', () => {
   const intent = parseAndroidIntentJson(
@@ -64,4 +70,9 @@ test('nativeIntents: APK download URL allowlist only accepts GitHub release host
   assert.equal(isAllowedApkDownloadUrl('https://evil.example/OmniMail.apk'), false);
   assert.equal(isAllowedApkDownloadUrl('https://github.com.evil.example/file.apk'), false);
   assert.equal(isAllowedApkDownloadUrl('not-a-url'), false);
+});
+
+test('nativeIntents: background sync bridge is a safe no-op outside Android', () => {
+  assert.equal(startAndroidBackgroundSync(), false);
+  assert.equal(stopAndroidBackgroundSync(), false);
 });

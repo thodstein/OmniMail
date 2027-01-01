@@ -30,6 +30,7 @@ import {
 import { clearsignText, encryptAndSignText } from '../logic/openpgpCrypto';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 import { RichTextComposeEditor } from './RichTextComposeEditor';
+import { formatBytesCompact } from '../logic/releaseUpdater';
 
 const DRAFT_STORAGE_KEY = 'omnimail_active_compose_draft_v1';
 
@@ -978,7 +979,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                   <div key={idx} className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-800 text-xs text-slate-200 border border-slate-700">
                     <Paperclip className="w-3 h-3 text-indigo-400" />
                     <span>{att.name}</span>
-                    <span className="text-[10px] text-slate-500 font-mono">({(att.size / 1024).toFixed(0)} KB)</span>
+                    <span className="text-[10px] text-slate-500 font-mono">({formatBytesCompact(att.size)})</span>
                     <button onClick={() => handleRemoveAttachment(idx)} className="ml-1 text-slate-400 hover:text-red-400">
                       <X className="w-3 h-3" />
                     </button>

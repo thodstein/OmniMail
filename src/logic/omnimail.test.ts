@@ -933,7 +933,7 @@ test('networkSafety: blocks SSRF private/metadata destinations while allowing pu
 });
 
 test('alertRules & releaseUpdater: evaluates VIP/OTP/phishing triggers and parses SHA256SUMS + v2.0.0', () => {
-  assert.equal(CURRENT_APP_VERSION, '2.7.1');
+  assert.equal(CURRENT_APP_VERSION, '2.7.2');
   const hashes = parseSha256Checksums(
     'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  OmniMail-v2.0.0-android.apk'
   );

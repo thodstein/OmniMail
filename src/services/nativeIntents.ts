@@ -38,6 +38,36 @@ interface AndroidBridgeAttachment {
 interface AndroidIntentBridge {
   consumeIntent?: () => string;
   enqueueApkDownload?: (url: string, filename: string) => void;
+  startBackgroundSync?: () => void;
+  stopBackgroundSync?: () => void;
+}
+
+/** Starts the native Android foreground service that keeps IMAP IDLE alive in background. */
+export function startAndroidBackgroundSync(): boolean {
+  try {
+    const bridge = typeof window !== 'undefined' ? window.OmniMailAndroid : undefined;
+    if (bridge && typeof bridge.startBackgroundSync === 'function') {
+      bridge.startBackgroundSync();
+      return true;
+    }
+  } catch {
+    // Bridge unavailable.
+  }
+  return false;
+}
+
+/** Stops the native Android foreground sync service. */
+export function stopAndroidBackgroundSync(): boolean {
+  try {
+    const bridge = typeof window !== 'undefined' ? window.OmniMailAndroid : undefined;
+    if (bridge && typeof bridge.stopBackgroundSync === 'function') {
+      bridge.stopBackgroundSync();
+      return true;
+    }
+  } catch {
+    // Bridge unavailable.
+  }
+  return false;
 }
 
 /** Only GitHub release hosts may serve update APKs to the native downloader. */

@@ -92,7 +92,13 @@ import {
   parseVcfToContacts,
   dispatchDesktopNotification,
 } from './services/pushAndVcard';
-import { initNativeIntents, parseMailtoUrl, type MailtoIntent } from './services/nativeIntents';
+import {
+  initNativeIntents,
+  parseMailtoUrl,
+  startAndroidBackgroundSync,
+  stopAndroidBackgroundSync,
+  type MailtoIntent,
+} from './services/nativeIntents';
 import {
   mapImapFolderToEmailFolder,
   resolveFolderPathForSync,
@@ -885,6 +891,7 @@ export default function App() {
   );
 
   const triggerPanicLock = () => {
+    stopAndroidBackgroundSync();
     zeroizeVaultMemory();
     clearGmailMemoryToken();
     imapPasswordRef.current = '';
@@ -1241,6 +1248,7 @@ export default function App() {
 
   const handleToggleImapIdle = (cfg: ImapSmtpConnectionConfig, password: string) => {
     if (imapIdleActive) {
+      stopAndroidBackgroundSync();
       imapIdleAbortRef.current?.abort();
       imapIdleAbortRef.current = null;
       setImapIdleActive(false);
@@ -1262,6 +1270,9 @@ export default function App() {
     imapIdleAbortRef.current = controller;
     setImapIdleActive(true);
     setImapIdleStatus(`Opening RFC 2177 IMAP IDLE stream to ${cfg.imapHost}...`);
+    if (startAndroidBackgroundSync()) {
+      setImapIdleStatus(`Opening RFC 2177 IMAP IDLE stream to ${cfg.imapHost} (foreground service active)...`);
+    }
 
     void (async () => {
       let attempt = 0;

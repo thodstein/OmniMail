@@ -823,7 +823,7 @@ async function startServer() {
         'Content-Security-Policy',
         [
           "default-src 'self'",
-          "script-src 'self' 'wasm-unsafe-eval'",
+          "script-src 'self' 'wasm-unsafe-eval' https://apis.google.com",
           "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
           "font-src 'self' data: https://fonts.gstatic.com",
           "img-src 'self' data: blob: https:",
@@ -934,7 +934,7 @@ async function startServer() {
     next();
   });
 
-  const APP_VERSION = '2.7.1';
+  const APP_VERSION = '2.7.2';
   const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 
   let geminiCooldownUntilMs = 0;
