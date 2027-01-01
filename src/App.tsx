@@ -1,4 +1,4 @@
-import { apiFetch, apiUrl } from './services/apiClient';
+import { apiFetch, apiUrl, isNativeMailMode } from './services/apiClient';
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   INITIAL_ACCOUNTS,
@@ -110,6 +110,14 @@ import {
   updateFolderSyncState,
   type FolderSyncStates,
 } from './logic/imapSyncState';
+import {
+  applyScheduledFailure,
+  isScheduledActive,
+  isScheduledDue,
+  mergeScheduledItems,
+  normalizeScheduledItems,
+  SCHEDULED_MAX_ATTEMPTS,
+} from './logic/scheduledSend';
 import type { ReleaseCheckResult } from './components/ReleaseUpdaterModal';
 import {
   CURRENT_APP_VERSION,
@@ -347,7 +355,7 @@ export default function App() {
   );
   const [followUps, setFollowUps] = useState<FollowUpItem[]>(() => loadJson('omnimail_follow_ups', []));
   const [scheduledEmails, setScheduledEmails] = useState<ScheduledEmailItem[]>(() =>
-    loadJson('omnimail_scheduled', [])
+    normalizeScheduledItems(loadJson<unknown[]>('omnimail_scheduled', []))
   );
   const [calendarEvents, setCalendarEvents] = useState<CalendarEventItem[]>(() =>
     loadJson('omnimail_calendar_events', DEFAULT_CALENDAR_EVENTS)
@@ -357,7 +365,10 @@ export default function App() {
   const [selectedBulkIds, setSelectedBulkIds] = useState<string[]>([]);
 
   // Workspace Mode: Local Vault vs Live Connected Mail
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('vault');
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => {
+    const saved = loadJson<string>('omnimail_workspace_mode', 'vault');
+    return saved === 'live' ? 'live' : 'vault';
+  });
   const [liveEmails, setLiveEmails] = useState<EmailMessage[]>([]);
   const [gmailProfile, setGmailProfile] = useState<GmailProfile | null>(null);
   const [gmailConnected, setGmailConnected] = useState(false);
@@ -378,6 +389,7 @@ export default function App() {
   const imapPasswordRef = React.useRef('');
   // accountId -> app password, persisted only inside the encrypted vault slice.
   const mailSecretsRef = React.useRef<Record<string, string>>({});
+  const sendingScheduledIdsRef = React.useRef<Set<string>>(new Set());
   const [imapBusy, setImapBusy] = useState(false);
   const [imapStatus, setImapStatus] = useState<string | null>(null);
   const imapIdleAbortRef = React.useRef<AbortController | null>(null);
@@ -426,7 +438,7 @@ export default function App() {
   useEffect(() => { localStorage.setItem('omnimail_snippets', JSON.stringify(snippets)); }, [snippets]);
   useEffect(() => { localStorage.setItem('omnimail_signatures', JSON.stringify(signatures)); }, [signatures]);
   useEffect(() => { localStorage.setItem('omnimail_follow_ups', JSON.stringify(followUps)); }, [followUps]);
-  useEffect(() => { localStorage.setItem('omnimail_scheduled', JSON.stringify(scheduledEmails)); }, [scheduledEmails]);
+  useEffect(() => { localStorage.setItem('omnimail_workspace_mode', JSON.stringify(workspaceMode)); }, [workspaceMode]);
   useEffect(() => { localStorage.setItem('omnimail_calendar_events', JSON.stringify(calendarEvents)); }, [calendarEvents]);
   useEffect(() => { localStorage.setItem('omnimail_imap_cfg', JSON.stringify(imapConfig)); }, [imapConfig]);
   useEffect(() => { localStorage.setItem('omnimail_jmap_cfg', JSON.stringify(jmapConfig)); }, [jmapConfig]);
@@ -631,17 +643,31 @@ export default function App() {
   const hydrateVaultFromIndexedDb = React.useCallback(
     async (options?: { replace?: boolean }) => {
     const replaceAll = Boolean(options?.replace);
-    const [savedEmails, savedContacts, savedKeys, savedSieve, savedTasks, savedLabels, savedSnippets, savedAliases] =
-      await Promise.all([
-        loadVaultSlice<EmailMessage[]>('emails'),
-        loadVaultSlice<Contact[]>('contacts'),
-        loadVaultSlice<PgpKey[]>('pgpKeys'),
-        loadVaultSlice<SieveRule[]>('sieveRules'),
-        loadVaultSlice<MailTask[]>('tasks'),
-        loadVaultSlice<CustomLabel[]>('labels'),
-        loadVaultSlice<QuickSnippet[]>('snippets'),
-        loadVaultSlice<PrivacyAlias[]>('aliases'),
-      ]);
+    const [
+      savedEmails,
+      savedLiveEmails,
+      savedContacts,
+      savedKeys,
+      savedSieve,
+      savedTasks,
+      savedLabels,
+      savedSnippets,
+      savedAliases,
+      savedScheduledEmails,
+      savedSettings,
+    ] = await Promise.all([
+      loadVaultSlice<EmailMessage[]>('emails'),
+      loadVaultSlice<EmailMessage[]>('liveEmails'),
+      loadVaultSlice<Contact[]>('contacts'),
+      loadVaultSlice<PgpKey[]>('pgpKeys'),
+      loadVaultSlice<SieveRule[]>('sieveRules'),
+      loadVaultSlice<MailTask[]>('tasks'),
+      loadVaultSlice<CustomLabel[]>('labels'),
+      loadVaultSlice<QuickSnippet[]>('snippets'),
+      loadVaultSlice<PrivacyAlias[]>('aliases'),
+      loadVaultSlice<unknown>('scheduledEmails'),
+      loadVaultSlice<Record<string, unknown>>('settings'),
+    ]);
     // One-time migration: v2.0 shipped rich demo seeds as the default mailbox
     // and the debounced vault writer persisted them. Remove those exact seed
     // records from pre-existing encrypted vaults so real users start clean.
@@ -670,6 +696,7 @@ export default function App() {
       // Backup import replaces every slice, including intentionally empty ones,
       // so the next debounced writer cannot resurrect pre-import data.
       setEmails(Array.isArray(cleanEmails) ? cleanEmails : []);
+      setLiveEmails(Array.isArray(savedLiveEmails) ? savedLiveEmails : []);
       setContacts(Array.isArray(cleanContacts) ? cleanContacts : []);
       setPgpKeys(Array.isArray(cleanKeys) ? cleanKeys : []);
       setSieveRules(Array.isArray(savedSieve) ? savedSieve : []);
@@ -679,6 +706,7 @@ export default function App() {
       setAliases(Array.isArray(savedAliases) ? savedAliases : []);
     } else {
       if (Array.isArray(cleanEmails) && cleanEmails.length > 0) setEmails(cleanEmails);
+      if (Array.isArray(savedLiveEmails)) setLiveEmails(savedLiveEmails);
       if (Array.isArray(cleanContacts) && cleanContacts.length > 0) setContacts(cleanContacts);
       if (Array.isArray(cleanKeys) && cleanKeys.length > 0) setPgpKeys(cleanKeys);
       if (Array.isArray(savedSieve) && savedSieve.length > 0) setSieveRules(savedSieve);
@@ -710,6 +738,53 @@ export default function App() {
       mailSecretsRef.current = savedSecrets;
     } else if (replaceAll) {
       mailSecretsRef.current = {};
+    }
+    // Scheduled "Send Later" messages belong to the encrypted vault. Legacy
+    // builds stored them (including body HTML) in localStorage: migrate once
+    // and remove the plaintext copy.
+    const vaultScheduled = normalizeScheduledItems(savedScheduledEmails);
+    let legacyScheduled: ScheduledEmailItem[] = [];
+    try {
+      legacyScheduled = normalizeScheduledItems(
+        JSON.parse(window.localStorage.getItem('omnimail_scheduled') || '[]') as unknown
+      );
+    } catch {
+      legacyScheduled = [];
+    }
+    const nextScheduled = replaceAll
+      ? vaultScheduled
+      : mergeScheduledItems(vaultScheduled, legacyScheduled);
+    setScheduledEmails(nextScheduled);
+    try {
+      window.localStorage.removeItem('omnimail_scheduled');
+    } catch {
+      /* storage unavailable */
+    }
+    if (!replaceAll && legacyScheduled.length > 0) {
+      void saveVaultSlice('scheduledEmails', nextScheduled);
+    }
+    if (savedSettings && typeof savedSettings === 'object' && !Array.isArray(savedSettings)) {
+      const settings = savedSettings as Record<string, unknown>;
+      if (
+        typeof settings.privacyMode === 'string' &&
+        ['AirgappedLocalOnly', 'StrictLocal', 'PiiRedactedCloud', 'OpenCloudAllowed'].includes(
+          settings.privacyMode
+        )
+      ) {
+        setPrivacyMode(settings.privacyMode as PrivacyGateMode);
+      }
+      if (settings.density === 'compact' || settings.density === 'comfortable') {
+        setDensity(settings.density);
+      }
+      if (
+        typeof settings.sortBy === 'string' &&
+        ['newest', 'oldest', 'largest', 'priority'].includes(settings.sortBy)
+      ) {
+        setSortBy(settings.sortBy as 'newest' | 'oldest' | 'largest' | 'priority');
+      }
+      if (settings.workspaceMode === 'live' || settings.workspaceMode === 'vault') {
+        setWorkspaceMode(settings.workspaceMode);
+      }
     }
     vaultReadyRef.current = true;
   },
@@ -825,6 +900,7 @@ export default function App() {
     const timer = setTimeout(() => {
       void Promise.all([
         saveVaultSlice('emails', emails),
+        saveVaultSlice('liveEmails', liveEmails),
         saveVaultSlice('contacts', contacts),
         saveVaultSlice('pgpKeys', pgpKeys),
         saveVaultSlice('sieveRules', sieveRules),
@@ -833,10 +909,22 @@ export default function App() {
         saveVaultSlice('snippets', snippets),
         saveVaultSlice('aliases', aliases),
         saveVaultSlice('accounts', accounts),
+        saveVaultSlice('mailSecrets', { ...mailSecretsRef.current }),
+        saveVaultSlice('settings', { privacyMode, density, sortBy, workspaceMode }),
       ]);
     }, 350);
     return () => clearTimeout(timer);
-  }, [emails, contacts, pgpKeys, sieveRules, tasks, labels, snippets, aliases, accounts, isPanicLocked]);
+  }, [emails, liveEmails, contacts, pgpKeys, sieveRules, tasks, labels, snippets, aliases, accounts, isPanicLocked, privacyMode, density, sortBy, workspaceMode]);
+
+  // Scheduled send status transitions must reach IndexedDB promptly so a crash
+  // mid-delivery is detected (status "sending") instead of resending blindly.
+  useEffect(() => {
+    if (!vaultReadyRef.current || isPanicLocked) return;
+    const timer = setTimeout(() => {
+      void saveVaultSlice('scheduledEmails', scheduledEmails);
+    }, 100);
+    return () => clearTimeout(timer);
+  }, [scheduledEmails, isPanicLocked]);
 
   useEffect(() => {
     return subscribeGmailAuthState((user) => {
@@ -894,8 +982,14 @@ export default function App() {
     stopAndroidBackgroundSync();
     zeroizeVaultMemory();
     clearGmailMemoryToken();
+    mailSecretsRef.current = {};
     imapPasswordRef.current = '';
     jmapSecretRef.current = '';
+    imapIdleAbortRef.current?.abort();
+    imapIdleAbortRef.current = null;
+    sendingScheduledIdsRef.current.clear();
+    setImapIdleActive(false);
+    setImapIdleStatus(null);
     setCommanderMessages([]);
     setIsAiCommanderOpen(false);
     setGmailConnected(false);
@@ -1211,6 +1305,7 @@ export default function App() {
       if (!options?.background) {
         setSelectedImapFolderPath(targetBox);
         setSelectedFolder(mappedFolder);
+        setWorkspaceMode('live');
       }
       const deltaLabel = json.delta ? 'delta' : 'window';
       const truncatedNote = json.truncated
@@ -1862,7 +1957,7 @@ export default function App() {
   const openTasksCount = tasks.filter((t) => t.status !== 'done').length;
   const pendingFollowUpsCount =
     followUps.filter((f) => !f.resolved).length +
-    scheduledEmails.filter((s) => s.status === 'scheduled').length;
+    scheduledEmails.filter(isScheduledActive).length;
 
   // Handlers
   const getImapLiveTarget = (msg: EmailMessage) => {
@@ -2096,6 +2191,7 @@ export default function App() {
   const handleExportVaultBackup = async (passphrase: string): Promise<string> => {
     await Promise.all([
       saveVaultSlice('emails', emails),
+      saveVaultSlice('liveEmails', liveEmails),
       saveVaultSlice('contacts', contacts),
       saveVaultSlice('pgpKeys', pgpKeys),
       saveVaultSlice('sieveRules', sieveRules),
@@ -2107,6 +2203,7 @@ export default function App() {
       saveVaultSlice('mailSecrets', { ...mailSecretsRef.current }),
       saveVaultSlice('drafts', emails.filter((m) => m.folder === 'drafts')),
       saveVaultSlice('settings', { privacyMode, density, sortBy, workspaceMode }),
+      saveVaultSlice('scheduledEmails', scheduledEmails),
     ]);
     return exportVaultBackup(passphrase);
   };
@@ -2738,6 +2835,56 @@ export default function App() {
                   ...(smtpProxyUrl ? { proxy: smtpProxyUrl } : {}),
                 }
               : undefined;
+          const smtpAttachments = [
+            ...message.attachments
+              .filter((a) => Boolean(a.contentBase64))
+              .map((a) => ({
+                filename: a.name,
+                contentType: a.type || 'application/octet-stream',
+                contentBase64: a.contentBase64 as string,
+              })),
+            ...inline.images.map((img) => ({
+              filename: img.filename,
+              contentType: img.contentType,
+              contentBase64: img.contentBase64,
+              cid: img.cid,
+            })),
+          ];
+
+          if (isNativeMailMode()) {
+            // Standalone Android JavaMail engine: no Node outbox; confirmation dialog is the guard.
+            const sendRes = await apiFetch('/api/mail/smtp/send', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                host: smtpCfg.smtpHost,
+                port: smtpCfg.smtpPort,
+                secure: smtpCfg.smtpSecure,
+                username: smtpCfg.username,
+                password: smtpPassword,
+                from: smtpCfg.username,
+                to: message.to,
+                subject: message.subject,
+                text: plainBody,
+                html: message.encryptE2ee ? undefined : inline.html,
+                attachments: smtpAttachments,
+                ...(smtpProxyUrl ? { proxy: smtpProxyUrl } : {}),
+                ...(appendToSent ? { appendToSent } : {}),
+              }),
+            });
+            const sendJson = await sendRes.json().catch(() => ({}));
+            if (!sendRes.ok || !sendJson.ok) {
+              throw new Error(sendJson.error || `SMTP delivery failed (${sendRes.status})`);
+            }
+            const copyNote = sendJson.sentCopyAppended
+              ? ` Copy saved to ${sendJson.sentCopyFolder || 'Sent'}.`
+              : sendJson.sentCopyError
+                ? ` (Sent copy not saved: ${sendJson.sentCopyError})`
+                : '';
+            showStatusToast(`Delivered live SMTP message to ${message.to.join(', ')}.${copyNote}`);
+            return;
+          }
+
           const res = await apiFetch('/api/mail/outbox', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -2757,21 +2904,7 @@ export default function App() {
                 subject: message.subject,
                 text: plainBody,
                 ...(message.encryptE2ee ? {} : { html: inline.html }),
-                attachments: [
-                  ...message.attachments
-                    .filter((a) => Boolean(a.contentBase64))
-                    .map((a) => ({
-                      filename: a.name,
-                      contentType: a.type || 'application/octet-stream',
-                      contentBase64: a.contentBase64 as string,
-                    })),
-                  ...inline.images.map((img) => ({
-                    filename: img.filename,
-                    contentType: img.contentType,
-                    contentBase64: img.contentBase64,
-                    cid: img.cid,
-                  })),
-                ],
+                attachments: smtpAttachments,
               },
               ...(appendToSent ? { saveToSent: appendToSent } : {}),
               undoSeconds: 10,
@@ -2815,6 +2948,7 @@ export default function App() {
     sendAt: string;
     bodyPlainOverride?: string;
   }): Promise<ScheduledEmailItem | null> => {
+    if (isNativeMailMode()) return null;
     const scheduledAccount =
       accounts.find((a) => a.id === input.accountId && a.imapConfig) ||
       accounts.find((a) => a.id === imapAccountId(imapConfig) && a.imapConfig);
@@ -2926,6 +3060,202 @@ export default function App() {
       showStatusToast(`Email scheduled for ${new Date(message.sendAt).toLocaleString()}.`);
     })();
   };
+
+  const sendLocalScheduledItem = async (
+    item: ScheduledEmailItem
+  ): Promise<{ ok: boolean; error?: string; warning?: string; retryable?: boolean }> => {
+    const plain = item.bodyHtml
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (item.accountId === 'acc_live_gmail') {
+      const token = getGmailAccessToken();
+      if (!token) {
+        return {
+          ok: false,
+          retryable: false,
+          error: 'Gmail session expired — reconnect Gmail, then press Send Now.',
+        };
+      }
+      try {
+        const inline = await extractInlineImages(item.bodyHtml);
+        await sendGmailMessage(token, {
+          fromEmail: gmailProfile?.emailAddress || activeAccount.email,
+          to: item.to,
+          subject: item.subject,
+          textBody: plain,
+          htmlBody: inline.html,
+          attachments: inline.images.map((img) => ({
+            filename: img.filename,
+            contentType: img.contentType,
+            contentBase64: img.contentBase64,
+            cid: img.cid,
+          })),
+        });
+        return { ok: true };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          retryable: true,
+          error: err instanceof Error ? err.message : 'Gmail scheduled send failed.',
+        };
+      }
+    }
+
+    const matchedAccount = accounts.find((a) => a.id === item.accountId && a.imapConfig);
+    const fallbackMatches = imapAccountId(imapConfig) === item.accountId;
+    const cfg = matchedAccount?.imapConfig ?? (fallbackMatches ? imapConfig : null);
+    const password =
+      mailSecretsRef.current[item.accountId] ||
+      (matchedAccount ? mailSecretsRef.current[matchedAccount.id] : '') ||
+      (fallbackMatches ? imapPasswordRef.current : '');
+    if (!cfg?.smtpHost || !cfg.username || !password) {
+      return {
+        ok: false,
+        retryable: false,
+        error: 'SMTP credentials are not loaded for this scheduled message.',
+      };
+    }
+    const proxyUrl = resolveProxyUrl(matchedAccount);
+    try {
+      const inline = await extractInlineImages(item.bodyHtml);
+      const appendToSent =
+        cfg.imapHost && cfg.username
+          ? {
+              host: cfg.imapHost,
+              port: cfg.imapPort,
+              tls: cfg.imapTls,
+              username: cfg.username,
+              password,
+              ...(proxyUrl ? { proxy: proxyUrl } : {}),
+            }
+          : undefined;
+      const res = await apiFetch('/api/mail/smtp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: cfg.smtpHost,
+          port: cfg.smtpPort,
+          secure: cfg.smtpSecure,
+          username: cfg.username,
+          password,
+          from: cfg.username,
+          to: item.to,
+          subject: item.subject,
+          text: plain,
+          html: inline.html,
+          attachments: inline.images.map((img) => ({
+            filename: img.filename,
+            contentType: img.contentType,
+            contentBase64: img.contentBase64,
+            cid: img.cid,
+          })),
+          ...(proxyUrl ? { proxy: proxyUrl } : {}),
+          ...(appendToSent ? { appendToSent } : {}),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) throw new Error(json.error || `SMTP send failed (${res.status})`);
+      const warning = json.sentCopyError
+        ? `Sent copy not saved: ${String(json.sentCopyError)}`
+        : undefined;
+      return warning ? { ok: true, warning } : { ok: true };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        retryable: true,
+        error: err instanceof Error ? err.message : 'SMTP scheduled send failed.',
+      };
+    }
+  };
+
+  const runLocalScheduledSend = async (
+    item: ScheduledEmailItem,
+    options?: { resetAttempts?: boolean }
+  ): Promise<void> => {
+    if (sendingScheduledIdsRef.current.has(item.id)) return;
+    sendingScheduledIdsRef.current.add(item.id);
+    const attemptNumber = (options?.resetAttempts ? 0 : item.attempts ?? 0) + 1;
+    const started: ScheduledEmailItem = {
+      ...item,
+      status: 'sending',
+      attempts: attemptNumber,
+      lastError: undefined,
+      nextAttemptAt: undefined,
+    };
+    setScheduledEmails((prev) =>
+      prev.map((entry) =>
+        entry.id === item.id
+          ? {
+              ...entry,
+              status: 'sending',
+              attempts: attemptNumber,
+              lastError: undefined,
+              nextAttemptAt: undefined,
+            }
+          : entry
+      )
+    );
+    let result: Awaited<ReturnType<typeof sendLocalScheduledItem>>;
+    try {
+      result = await sendLocalScheduledItem(item);
+    } catch (err: unknown) {
+      result = {
+        ok: false,
+        retryable: true,
+        error: err instanceof Error ? err.message : 'Scheduled send failed.',
+      };
+    } finally {
+      sendingScheduledIdsRef.current.delete(item.id);
+    }
+    if (result.ok) {
+      setScheduledEmails((prev) =>
+        prev.map((entry) =>
+          entry.id === item.id
+            ? { ...entry, status: 'sent', lastError: undefined, nextAttemptAt: undefined }
+            : entry
+        )
+      );
+      showStatusToast(
+        `Scheduled email "${item.subject}" sent.${result.warning ? ` ${result.warning}` : ''}`
+      );
+      return;
+    }
+    const errorMessage = result.error || 'unknown error';
+    const now = Date.now();
+    const retryable = result.retryable !== false;
+    const preview = applyScheduledFailure(started, errorMessage, now, retryable);
+    setScheduledEmails((prev) =>
+      prev.map((entry) => {
+        if (entry.id !== item.id) return entry;
+        return applyScheduledFailure({ ...entry, attempts: attemptNumber }, errorMessage, now, retryable);
+      })
+    );
+    showStatusToast(
+      preview.status === 'failed'
+        ? `Scheduled send failed: ${errorMessage}`
+        : `Scheduled send failed: ${errorMessage} — will retry (attempt ${attemptNumber}/${SCHEDULED_MAX_ATTEMPTS}).`
+    );
+  };
+
+  useEffect(() => {
+    if (isPanicLocked || !vaultReadyRef.current) return;
+    const runDueScheduled = () => {
+      if (isPanicLocked || !vaultReadyRef.current) return;
+      const now = Date.now();
+      const due = scheduledEmails.filter(
+        (item) => isScheduledDue(item, now) && !sendingScheduledIdsRef.current.has(item.id)
+      );
+      for (const item of due) {
+        void runLocalScheduledSend(item);
+      }
+    };
+    runDueScheduled();
+    const timer = setInterval(runDueScheduled, 15_000);
+    return () => clearInterval(timer);
+  }, [scheduledEmails, accounts, imapConfig, activeAccount, gmailProfile, isPanicLocked]);
 
   const handleImportVcfFile = async (file: File) => {
     try {
@@ -3373,6 +3703,10 @@ export default function App() {
             }}
             onCancelScheduled={(id) => {
               const target = scheduledEmails.find((s) => s.id === id);
+              if (target?.status === 'sending') {
+                showStatusToast('Scheduled email is already sending — wait for delivery to finish.');
+                return;
+              }
               void (async () => {
                 if (target?.serverManaged) {
                   try {
@@ -3388,7 +3722,13 @@ export default function App() {
                     return;
                   }
                 }
-                setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'cancelled' } : s)));
+                setScheduledEmails((prev) =>
+                  prev.map((s) =>
+                    s.id === id
+                      ? { ...s, status: 'cancelled', nextAttemptAt: undefined, lastError: undefined }
+                      : s
+                  )
+                );
                 showStatusToast('Scheduled send cancelled.');
               })();
             }}
@@ -3411,18 +3751,15 @@ export default function App() {
                 })();
                 return;
               }
-              handleQueueSend({
-                accountId: target.accountId,
-                to: target.to,
-                subject: target.subject,
-                bodyHtml: target.bodyHtml,
-                attachments: [],
-                encryptE2ee: false,
-              });
-              setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'sent' } : s)));
+              if (target.status === 'sent' || target.status === 'cancelled') return;
+              void runLocalScheduledSend(target, { resetAttempts: true });
             }}
             onRescheduleEmail={(id, nextIso) => {
               const target = scheduledEmails.find((s) => s.id === id);
+              if (target?.status === 'sending') {
+                showStatusToast('Scheduled email is already sending — wait for delivery to finish.');
+                return;
+              }
               if (target?.serverManaged) {
                 void (async () => {
                   try {
@@ -3467,7 +3804,18 @@ export default function App() {
                 return;
               }
               setScheduledEmails((prev) =>
-                prev.map((s) => (s.id === id ? { ...s, sendAt: nextIso } : s))
+                prev.map((s) =>
+                  s.id === id
+                    ? {
+                        ...s,
+                        sendAt: nextIso,
+                        status: 'scheduled',
+                        attempts: 0,
+                        lastError: undefined,
+                        nextAttemptAt: undefined,
+                      }
+                    : s
+                )
               );
               showStatusToast(`Rescheduled email to ${new Date(nextIso).toLocaleString()}.`);
             }}

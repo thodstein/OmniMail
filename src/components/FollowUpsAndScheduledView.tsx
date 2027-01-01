@@ -3,6 +3,7 @@ import { Clock, Send, CheckCircle2, XCircle, Mail, Sparkles, Loader2, Copy, Chec
 import { FollowUpItem, ScheduledEmailItem } from '../types/mail';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
 import { classifyFollowUpUrgency } from '../logic/vaultAndAudit';
+import { isScheduledActive } from '../logic/scheduledSend';
 
 interface SendTimeRecommendation {
   recommendedIso: string;
@@ -47,7 +48,7 @@ export const FollowUpsAndScheduledView: React.FC<FollowUpsAndScheduledViewProps>
   const [newDueDays, setNewDueDays] = useState(2);
 
   const pendingFollowUps = followUps.filter((f) => !f.resolved);
-  const queuedScheduled = scheduledEmails.filter((s) => s.status === 'scheduled');
+  const queuedScheduled = scheduledEmails.filter(isScheduledActive);
 
   const handleDraftNudge = async (f: FollowUpItem) => {
     setNudgeLoadingId(f.id);
@@ -126,20 +127,50 @@ export const FollowUpsAndScheduledView: React.FC<FollowUpsAndScheduledViewProps>
           </div>
         ) : (
           <div className="space-y-2">
-            {queuedScheduled.map((item) => (
-              <div key={item.id} className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2.5">
+            {queuedScheduled.map((item) => {
+              const isSending = item.status === 'sending';
+              const isFailed = item.status === 'failed';
+              return (
+              <div
+                key={item.id}
+                className={`p-3 rounded-lg bg-slate-950 border space-y-2.5 ${
+                  isFailed ? 'border-red-700/50' : 'border-slate-800'
+                }`}
+              >
                 <div className="flex items-center justify-between gap-3 flex-wrap">
                   <div className="min-w-0 space-y-0.5">
-                    <div className="text-xs font-semibold text-slate-100 truncate">{item.subject}</div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-semibold text-slate-100 truncate">{item.subject}</span>
+                      {isSending && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[10px] border bg-indigo-950/70 border-indigo-700/60 text-indigo-200">
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          Sending…
+                        </span>
+                      )}
+                      {isFailed && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[10px] border bg-red-950/70 border-red-700/60 text-red-200">
+                          <AlertTriangle className="w-2.5 h-2.5" />
+                          Failed
+                        </span>
+                      )}
+                    </div>
                     <div className="text-[11px] text-slate-400 font-mono truncate">To: {item.to.join(', ')}</div>
                     <div className="text-[10px] text-amber-300">
                       Scheduled for: {new Date(item.sendAt).toLocaleString()}
                     </div>
+                    {item.lastError && (
+                      <div className="text-[10px] text-red-300 select-text break-words">{item.lastError}</div>
+                    )}
+                    {item.status === 'scheduled' && item.nextAttemptAt && (
+                      <div className="text-[10px] text-slate-400">
+                        Next retry: {new Date(item.nextAttemptAt).toLocaleString()}
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-2 shrink-0 flex-wrap">
                     <button
                       onClick={() => handleOptimizeSendTime(item)}
-                      disabled={optLoadingId === item.id}
+                      disabled={optLoadingId === item.id || isSending}
                       className="flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/35 text-indigo-200 text-xs font-medium disabled:opacity-50"
                       title="Recommend optimal send window with AI"
                     >
@@ -148,14 +179,16 @@ export const FollowUpsAndScheduledView: React.FC<FollowUpsAndScheduledViewProps>
                     </button>
                     <button
                       onClick={() => onSendScheduledNow(item.id)}
-                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+                      disabled={isSending}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-50"
                     >
                       <Send className="w-3 h-3" />
-                      <span>Send Now</span>
+                      <span>{isFailed ? 'Retry Now' : 'Send Now'}</span>
                     </button>
                     <button
                       onClick={() => onCancelScheduled(item.id)}
-                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-red-500/20 text-slate-300 hover:text-red-300 text-xs"
+                      disabled={isSending}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-red-500/20 text-slate-300 hover:text-red-300 text-xs disabled:opacity-50"
                     >
                       <XCircle className="w-3 h-3" />
                       <span>Cancel</span>
@@ -189,7 +222,8 @@ export const FollowUpsAndScheduledView: React.FC<FollowUpsAndScheduledViewProps>
                   </div>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

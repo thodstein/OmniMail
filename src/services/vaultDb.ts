@@ -4,10 +4,14 @@
  * keeping decrypted keys exclusively in RAM so Panic Lock zeroizes access immediately.
  *
  * Key hierarchy:
- *  - New vaults use a random per-device secret stored through the Electron
- *    safeStorage bridge (DPAPI on Windows) when available, otherwise a random
- *    device key in localStorage. The legacy hardcoded passphrase is removed:
- *    existing legacy vaults are transparently re-encrypted on first unlock.
+ *  - Android: the per-device secret lives in Android Keystore (AES-256-GCM via
+ *    the `OmniMailAndroid.getOrCreateDeviceSecret()` bridge); if the bridge
+ *    exists but fails, the vault fails closed instead of silently creating a
+ *    plaintext localStorage key.
+ *  - Electron: the per-device secret is wrapped by safeStorage (DPAPI on
+ *    Windows). Web fallback uses a random device key in localStorage.
+ *  - The legacy hardcoded passphrase is removed: existing legacy vaults are
+ *    transparently re-encrypted on first unlock.
  *  - Optional user passphrases derive the vault key directly with PBKDF2.
  */
 
@@ -139,6 +143,25 @@ async function idbReplaceRecordsAndMeta(records: EncryptedRecordRow[], meta: Vau
 }
 
 async function getDeviceSecret(): Promise<{ secret: string; source: 'os-keystore' | 'device-key' }> {
+  if (typeof window !== 'undefined') {
+    const androidBridge = (
+      window as unknown as {
+        OmniMailAndroid?: { getOrCreateDeviceSecret?: () => string };
+      }
+    ).OmniMailAndroid;
+    if (androidBridge && typeof androidBridge.getOrCreateDeviceSecret === 'function') {
+      let secret: unknown = '';
+      try {
+        secret = androidBridge.getOrCreateDeviceSecret();
+      } catch {
+        throw new Error('Android Keystore is unavailable; refusing to fall back to plaintext key storage.');
+      }
+      if (typeof secret === 'string' && secret.length >= 32) {
+        return { secret, source: 'os-keystore' };
+      }
+      throw new Error('Android Keystore returned an empty device secret.');
+    }
+  }
   const bridge = typeof window !== 'undefined' ? window.omnimailUpdater?.keystore : undefined;
   if (bridge?.getOrCreateSecret) {
     try {
@@ -353,10 +376,62 @@ export async function initOrAutoUnlockDefaultVault(): Promise<boolean> {
         await runMigrationsAfterUnlock();
         return true;
       }
-      const { secret } = await getDeviceSecret();
-      const key = await deriveAesKeyFromPassphrase(secret, base64ToBytes(meta.saltB64), meta.iterations);
-      if (await verifyKey(key, meta)) {
+      const newInfo = await getDeviceSecret();
+      let legacyLocalSecret: string | null = null;
+      try {
+        if (typeof localStorage !== 'undefined') {
+          legacyLocalSecret = localStorage.getItem(DEVICE_KEY_STORAGE);
+        }
+      } catch {
+        legacyLocalSecret = null;
+      }
+      const candidates: Array<{ secret: string; source: 'os-keystore' | 'device-key' }> = [];
+      if (source === 'device-key' && legacyLocalSecret && legacyLocalSecret.length >= 32) {
+        candidates.push({ secret: legacyLocalSecret, source: 'device-key' });
+      }
+      candidates.push(newInfo);
+
+      for (const candidate of candidates) {
+        const key = await deriveAesKeyFromPassphrase(
+          candidate.secret,
+          base64ToBytes(meta.saltB64),
+          meta.iterations
+        );
+        if (!(await verifyKey(key, meta))) continue;
+
+        if (
+          candidate.source === 'device-key' &&
+          newInfo.source === 'os-keystore' &&
+          newInfo.secret !== candidate.secret
+        ) {
+          // Upgrade a legacy WebView device key to the OS Keystore secret atomically.
+          const { meta: newMeta, key: newKey } = await createMetaForSecret(
+            newInfo.secret,
+            'os-keystore',
+            false,
+            meta.iterations || 60_000
+          );
+          newMeta.schemaVersion = meta.schemaVersion;
+          const rows = await prepareReencryptedRows(key, newKey);
+          await idbReplaceRecordsAndMeta(rows, newMeta);
+          activeRamKey = newKey;
+          try {
+            localStorage.removeItem(DEVICE_KEY_STORAGE);
+          } catch {
+            // ignore
+          }
+          await runMigrationsAfterUnlock();
+          return true;
+        }
+
         activeRamKey = key;
+        if (candidate.source !== source) {
+          await idbPut<VaultMetaRecord>(STORE_META, {
+            ...meta,
+            keySource: candidate.source,
+            updatedAt: new Date().toISOString(),
+          });
+        }
         await runMigrationsAfterUnlock();
         return true;
       }

@@ -151,7 +151,9 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
         .then((d) => setAiServerStatus(d))
         .catch(() => {});
     }
-  }, [isOpen, initialTab, initialPresetId, imapConfig, jmapConfig]);
+    // Only re-initialize when the modal opens or its initial preset/tab changes.
+    // Sync updates imapConfig and must not kick the user back to the Gmail tab.
+  }, [isOpen, initialTab, initialPresetId]);
 
   if (!isOpen) return null;
 
@@ -392,7 +394,7 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
                 <div>
                   <h3 className="font-semibold text-sm text-slate-100">Native IMAP &amp; SMTP Gateway</h3>
                   <p className="text-[11px] text-slate-400">
-                    Real RFC 3501 / RFC 5321 sync &amp; send via server <code className="text-indigo-300">ImapFlow</code> + <code className="text-indigo-300">Nodemailer</code> with SSRF host validation. App passwords stay in RAM only.
+                    Real RFC 3501 / RFC 5321 sync &amp; send via the embedded <code className="text-indigo-300">ImapFlow</code> + <code className="text-indigo-300">Nodemailer</code> server with SSRF host validation, or the native Android <code className="text-indigo-300">JavaMail</code> engine when no server is configured. App passwords stay in encrypted storage / RAM only.
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">

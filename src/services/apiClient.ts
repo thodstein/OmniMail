@@ -9,6 +9,8 @@
  * (OMNIMAIL_API_TOKEN on the server).
  */
 
+import { isNativeMailAvailable, nativeMailFetch } from './nativeMailApi';
+
 const BASE_KEY = 'omnimail_api_base';
 const TOKEN_KEY = 'omnimail_api_token';
 
@@ -54,8 +56,17 @@ export function apiUrl(path: string): string {
   return `${base}${suffix}`;
 }
 
+/** True when mail routes should run through the standalone Android JavaMail engine. */
+export function isNativeMailMode(): boolean {
+  return !getApiBase() && isNativeMailAvailable();
+}
+
 /** fetch() replacement that prefixes the configured API base and auth token. */
 export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  if (isNativeMailMode()) {
+    const nativeResponse = await nativeMailFetch(input, init);
+    if (nativeResponse) return nativeResponse;
+  }
   const url = apiUrl(input);
   const headers = new Headers(init.headers || {});
   const token = getApiToken();

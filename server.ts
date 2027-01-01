@@ -934,7 +934,7 @@ async function startServer() {
     next();
   });
 
-  const APP_VERSION = '2.7.2';
+  const APP_VERSION = '2.8.0';
   const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 
   let geminiCooldownUntilMs = 0;

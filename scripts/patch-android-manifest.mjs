@@ -56,6 +56,63 @@ if (missingPermissions.length > 0) {
   console.log(`[android-intents] added permissions: ${missingPermissions.join(', ')}`);
 }
 
+// Inject JavaMail dependencies for the standalone Android IMAP/SMTP engine.
+const appBuildGradlePath = path.resolve(root, 'android/app/build.gradle');
+if (fs.existsSync(appBuildGradlePath)) {
+  let gradle = fs.readFileSync(appBuildGradlePath, 'utf8');
+  let gradleChanged = false;
+  if (!gradle.includes('com.sun.mail:android-mail')) {
+    if (gradle.includes("implementation project(':capacitor-android')")) {
+      gradle = gradle.replace(
+        "implementation project(':capacitor-android')",
+        "implementation project(':capacitor-android')\n" +
+          "    implementation 'com.sun.mail:android-mail:1.6.7'\n" +
+          "    implementation 'com.sun.mail:android-activation:1.6.7'"
+      );
+      gradleChanged = true;
+      console.log('[android-intents] added JavaMail (android-mail/android-activation 1.6.7) dependencies.');
+    } else {
+      console.warn('[android-intents] capacitor-android dependency marker not found; JavaMail not injected.');
+    }
+  }
+  if (!gradle.includes('META-INF/NOTICE.md') && gradle.includes('buildTypes {')) {
+    const packagingBlock =
+      "    packagingOptions {\n" +
+      "        resources {\n" +
+      "            excludes += ['META-INF/NOTICE.md', 'META-INF/LICENSE.md', 'META-INF/NOTICE', 'META-INF/LICENSE', 'META-INF/DEPENDENCIES']\n" +
+      "        }\n" +
+      "    }\n" +
+      "    buildTypes {";
+    gradle = gradle.replace('    buildTypes {', packagingBlock);
+    gradleChanged = true;
+    console.log('[android-intents] added JavaMail META-INF packaging excludes.');
+  }
+  // Older patch revisions excluded META-INF/mailcap, which breaks JavaMail's
+  // multipart DataContentHandler lookup; keep mailcap and mimetypes.default.
+  if (gradle.includes("'META-INF/mailcap'") || gradle.includes("'META-INF/mimetypes.default'")) {
+    gradle = gradle.replace(
+      /^(\s*excludes \+= \[)([^\]]*)(\]\s*)$/gm,
+      (match, prefix, list, suffix) => {
+        const kept = String(list)
+          .split(',')
+          .map((token) => token.trim())
+          .filter(
+            (token) =>
+              token.length > 0 &&
+              token !== "'META-INF/mailcap'" &&
+              token !== "'META-INF/mimetypes.default'"
+          );
+        return `${prefix}${kept.join(', ')}${suffix}`;
+      }
+    );
+    gradleChanged = true;
+    console.log('[android-intents] restored JavaMail META-INF/mailcap/mimetypes resources.');
+  }
+  if (gradleChanged) {
+    fs.writeFileSync(appBuildGradlePath, gradle, 'utf8');
+  }
+}
+
 const applicationIndex = xml.indexOf('<application');
 if (applicationIndex === -1) {
   console.error('[android-intents] <application> element not found');
@@ -64,6 +121,15 @@ if (applicationIndex === -1) {
 const applicationOpenEnd = xml.indexOf('>', applicationIndex);
 let applicationTag = xml.slice(applicationIndex, applicationOpenEnd + 1);
 let applicationTagChanged = false;
+if (!applicationTag.includes('android:allowBackup=')) {
+  // Vault key material in SharedPreferences must never leave the device via
+  // Android auto-backup (the AndroidKeyStore key is non-exportable anyway).
+  applicationTag = applicationTag.replace(/\s*>$/, '\n        android:allowBackup="false" >');
+  applicationTagChanged = true;
+} else if (/android:allowBackup="(?!false")[^"]*"/.test(applicationTag)) {
+  applicationTag = applicationTag.replace(/android:allowBackup="[^"]*"/, 'android:allowBackup="false"');
+  applicationTagChanged = true;
+}
 if (!applicationTag.includes('android:usesCleartextTraffic=')) {
   applicationTag = applicationTag.replace(/\s*>$/, '\n        android:usesCleartextTraffic="false" >');
   applicationTagChanged = true;
@@ -227,6 +293,7 @@ import android.os.Environment;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebView;
 import com.getcapacitor.BridgeActivity;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -243,12 +310,14 @@ import org.json.JSONObject;
 public class MainActivity extends BridgeActivity {
   private static final int MAX_INTENT_FILE_BYTES = 10 * 1024 * 1024;
   private String pendingIntentJson = "{}";
+  private WebView webViewRef;
 
   @Override
   public void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
     if (getBridge() != null && getBridge().getWebView() != null) {
-      getBridge().getWebView().addJavascriptInterface(new OmniMailIntentBridge(), "OmniMailAndroid");
+      webViewRef = getBridge().getWebView();
+      webViewRef.addJavascriptInterface(new OmniMailIntentBridge(), "OmniMailAndroid");
     }
     captureIntent(getIntent());
   }
@@ -434,6 +503,27 @@ public class MainActivity extends BridgeActivity {
     }
 
     @JavascriptInterface
+    public void performMailAction(String requestId, String action, String payloadJson) {
+      if (webViewRef != null) {
+        OmniMailNativeMail.execute(webViewRef, requestId, action, payloadJson);
+      }
+    }
+
+    @JavascriptInterface
+    public void stopMailStream(String requestId) {
+      OmniMailNativeMail.stopStream(requestId);
+    }
+
+    @JavascriptInterface
+    public String getOrCreateDeviceSecret() {
+      try {
+        return OmniMailKeystore.getOrCreateSecret(getApplicationContext());
+      } catch (Exception ignored) {
+        return "";
+      }
+    }
+
+    @JavascriptInterface
     public void stopBackgroundSync() {
       runOnUiThread(new Runnable() {
         @Override
@@ -593,4 +683,64 @@ if (existingService !== backgroundServiceSource) {
   console.log(`[android-intents] wrote foreground sync service to ${backgroundServicePath}`);
 } else {
   console.log('[android-intents] OmniMailBackgroundService already up to date.');
+}
+
+// Keep JavaMail/JavaActivation providers and bridge classes intact under R8 minification.
+const proguardPath = path.resolve(root, 'android/app/proguard-rules.pro');
+const PROGUARD_MARKER = '# OmniMail native mail engine (generated by patch-android-manifest.mjs)';
+const proguardRules = `${PROGUARD_MARKER}
+-keep class ${appId}.OmniMailNativeMail { *; }
+-keep class ${appId}.OmniMailKeystore { *; }
+-keep class ${appId}.MainActivity { *; }
+-keep class ${appId}.MainActivity$OmniMailIntentBridge { *; }
+-keep class ${appId}.OmniMailBackgroundService { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions
+-keep class javax.mail.** { *; }
+-keep class javax.activation.** { *; }
+-keep class com.sun.mail.** { *; }
+-keep class myjava.awt.datatransfer.** { *; }
+-dontwarn java.awt.**
+-dontwarn javax.security.**
+`;
+const existingProguard = fs.existsSync(proguardPath) ? fs.readFileSync(proguardPath, 'utf8') : '';
+if (!existingProguard.includes(PROGUARD_MARKER)) {
+  const nextProguard = `${existingProguard.trimEnd()}\n\n${proguardRules}`;
+  fs.writeFileSync(proguardPath, nextProguard, 'utf8');
+  console.log(`[android-intents] added JavaMail/bridge keep rules to ${proguardPath}`);
+} else if (!existingProguard.includes(`-keep class ${appId}.OmniMailNativeMail`)) {
+  // Regenerate the generated block if the applicationId changed.
+  const withoutGenerated = existingProguard.replace(
+    new RegExp(`\\n*${PROGUARD_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*$`),
+    ''
+  );
+  fs.writeFileSync(proguardPath, `${withoutGenerated.trimEnd()}\n\n${proguardRules}`, 'utf8');
+  console.log('[android-intents] refreshed JavaMail/bridge keep rules in proguard-rules.pro');
+}
+
+// Copy standalone Java helpers (native mail engine, Android Keystore) from repo.
+const javaHelpersDir = path.resolve(root, 'scripts/android');
+if (!fs.existsSync(javaHelpersDir)) {
+  console.error(`[android-intents] missing native helper sources at ${javaHelpersDir}`);
+  process.exit(1);
+}
+const helperFiles = fs.readdirSync(javaHelpersDir).filter((name) => name.endsWith('.java'));
+if (helperFiles.length === 0) {
+  console.error(`[android-intents] no .java helper sources found in ${javaHelpersDir}`);
+  process.exit(1);
+}
+{
+  const packageDir = path.dirname(mainActivityPath);
+  for (const helper of helperFiles) {
+    const src = path.join(javaHelpersDir, helper);
+    const dst = path.join(packageDir, helper);
+    const next = fs.readFileSync(src, 'utf8');
+    const prev = fs.existsSync(dst) ? fs.readFileSync(dst, 'utf8') : '';
+    if (prev !== next) {
+      fs.writeFileSync(dst, next, 'utf8');
+      console.log(`[android-intents] copied native helper ${helper}`);
+    }
+  }
 }

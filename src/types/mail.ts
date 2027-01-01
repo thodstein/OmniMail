@@ -241,7 +241,13 @@ export interface ScheduledEmailItem {
   subject: string;
   bodyHtml: string;
   sendAt: string;
-  status: 'scheduled' | 'sent' | 'cancelled';
+  status: 'scheduled' | 'sending' | 'sent' | 'cancelled' | 'failed';
   /** True when the server-side encrypted outbox owns the timer (survives app close). */
   serverManaged?: boolean;
+  /** Local delivery attempts (standalone Android / offline scheduling). */
+  attempts?: number;
+  /** Last local delivery error, surfaced in Follow-Ups & Scheduled Outbox. */
+  lastError?: string;
+  /** Earliest ISO instant for the next automatic retry after a transient failure. */
+  nextAttemptAt?: string;
 }
