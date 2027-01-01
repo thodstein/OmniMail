@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'path';
 import dns from 'node:dns/promises';
+import { createHash } from 'node:crypto';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import { ImapFlow } from 'imapflow';
@@ -24,6 +25,8 @@ import {
 } from './src/logic/aiCommander';
 import { registerMcpRoutes } from './src/server/mcpRoutes';
 import { registerMailProRoutes } from './src/server/mailProRoutes';
+import { ImapConnectionPool, type ImapLease } from './src/server/imapPool';
+import { createRateLimiter } from './src/logic/rateLimit';
 
 dotenv.config();
 
@@ -78,6 +81,11 @@ function createImapClient(args: ImapConnectArgs): ImapFlow {
     socketTimeout: 12000,
     ...(proxyUrl ? { proxy: proxyUrl } : {}),
   });
+}
+
+function buildImapPoolKey(args: ImapConnectArgs): string {
+  const secret = createHash('sha256').update(args.password).digest('hex').slice(0, 16);
+  return `${args.host}:${args.port}:${args.tls === false ? 'plain' : 'tls'}:${args.username}:${args.proxy || '-'}:${secret}`;
 }
 
 function validateImapRequestInput(input: {
@@ -803,6 +811,23 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
+  // Warm IMAP pool for request/response routes (IDLE keeps its dedicated stream).
+  const imapPoolArgs = new Map<string, ImapConnectArgs>();
+  const imapPool = new ImapConnectionPool<ImapFlow>({
+    maxPerKey: 2,
+    idleMs: 90_000,
+    factory: (key) => {
+      const args = imapPoolArgs.get(key);
+      if (!args) throw new Error('Missing IMAP connection arguments.');
+      return createImapClient(args);
+    },
+  });
+  const acquireImapClient = async (args: ImapConnectArgs): Promise<ImapLease<ImapFlow>> => {
+    const key = buildImapPoolKey(args);
+    imapPoolArgs.set(key, args);
+    return imapPool.acquire(key);
+  };
+
   // CORS for the Capacitor Android WebView (origin https://localhost) and
   // self-hosted/remote clients. Reflect the caller origin — access is gated by
   // the optional bearer token below when OMNIMAIL_API_TOKEN is set.
@@ -837,7 +862,19 @@ async function startServer() {
     });
   }
 
-  const APP_VERSION = '2.0.0';
+  // Gentle per-IP rate limit for network-facing endpoints (120 req/min).
+  const apiRateLimiter = createRateLimiter({ limit: 120, windowMs: 60_000 });
+  app.use(['/api/mail', '/api/ai', '/api/alerts', '/api/aliases', '/api/mcp'], (req, res, next) => {
+    const decision = apiRateLimiter.check(req.ip || req.socket.remoteAddress || 'unknown');
+    if (!decision.allowed) {
+      res.setHeader('Retry-After', String(decision.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'Too many requests — please retry in a few seconds.' });
+      return;
+    }
+    next();
+  });
+
+  const APP_VERSION = '2.6.0';
   const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 
   let geminiCooldownUntilMs = 0;
@@ -1782,22 +1819,19 @@ async function startServer() {
     }
     const proxyUrl = sanitizeProxyUrl(proxy);
 
-    let client: ImapFlow | null = null;
+    let lease: ImapLease<ImapFlow> | null = null;
+    let failed = false;
     try {
       await assertHostResolvesPublic(cleanHost, false);
-      client = new ImapFlow({
+      lease = await acquireImapClient({
         host: cleanHost,
         port: numericPort,
-        secure: tls !== false,
-        auth: { user: String(username), pass: String(password) },
-        logger: false,
-        connectionTimeout: 10000,
-        greetingTimeout: 10000,
-        socketTimeout: 12000,
-        ...(proxyUrl ? { proxy: proxyUrl } : {}),
+        tls: tls !== false,
+        username: String(username),
+        password: String(password),
+        proxy: proxyUrl,
       });
-
-      await client.connect();
+      const client = lease.client;
       const targetBox = String(folder || 'INBOX').trim() || 'INBOX';
       const lock = await client.getMailboxLock(targetBox);
       const rawMessages: Array<{ uid: number; flags: string[]; rawBase64: string }> = [];
@@ -1824,7 +1858,6 @@ async function startServer() {
         client.mailbox && typeof client.mailbox === 'object'
           ? Number(client.mailbox.uidValidity || 0)
           : 0;
-      await client.logout();
       res.json({
         ok: true,
         count: rawMessages.length,
@@ -1833,17 +1866,13 @@ async function startServer() {
         messages: rawMessages.reverse(),
       });
     } catch (err: unknown) {
-      if (client) {
-        try {
-          client.close();
-        } catch {
-          // ignore close error
-        }
-      }
+      failed = true;
       res.status(502).json({
         ok: false,
         error: describeMailConnectionError(err, 'IMAP'),
       });
+    } finally {
+      lease?.release(failed);
     }
   });
 
@@ -1862,17 +1891,19 @@ async function startServer() {
       res.status(validated.status).json({ ok: false, error: validated.error });
       return;
     }
-    const client = createImapClient({
-      host: validated.host,
-      port: validated.port,
-      tls,
-      username: String(username),
-      password: String(password),
-      proxy,
-    });
+    let lease: ImapLease<ImapFlow> | null = null;
+    let failed = false;
     try {
       await assertHostResolvesPublic(validated.host, false);
-      await client.connect();
+      lease = await acquireImapClient({
+        host: validated.host,
+        port: validated.port,
+        tls,
+        username: String(username),
+        password: String(password),
+        proxy: sanitizeProxyUrl(proxy),
+      });
+      const client = lease.client;
       const list = await client.list();
       const folders = list.map((m) => ({
         path: m.path,
@@ -1880,15 +1911,12 @@ async function startServer() {
         specialUse: m.specialUse || null,
         delimiter: m.delimiter || '/',
       }));
-      await client.logout();
       res.json({ ok: true, folders });
     } catch (err: unknown) {
-      try {
-        client.close();
-      } catch {
-        // ignore close error
-      }
+      failed = true;
       res.status(502).json({ ok: false, error: describeMailConnectionError(err, 'IMAP') });
+    } finally {
+      lease?.release(failed);
     }
   });
 
@@ -1915,17 +1943,19 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'Valid message UID is required.' });
       return;
     }
-    const client = createImapClient({
-      host: validated.host,
-      port: validated.port,
-      tls,
-      username: String(username),
-      password: String(password),
-      proxy,
-    });
+    let lease: ImapLease<ImapFlow> | null = null;
+    let failed = false;
     try {
       await assertHostResolvesPublic(validated.host, false);
-      await client.connect();
+      lease = await acquireImapClient({
+        host: validated.host,
+        port: validated.port,
+        tls,
+        username: String(username),
+        password: String(password),
+        proxy: sanitizeProxyUrl(proxy),
+      });
+      const client = lease.client;
       const targetBox = String(folder || 'INBOX').trim() || 'INBOX';
       const lock = await client.getMailboxLock(targetBox);
       try {
@@ -1940,15 +1970,12 @@ async function startServer() {
       } finally {
         lock.release();
       }
-      await client.logout();
       res.json({ ok: true, uid: uidNum, folder: targetBox });
     } catch (err: unknown) {
-      try {
-        client.close();
-      } catch {
-        // ignore close error
-      }
+      failed = true;
       res.status(502).json({ ok: false, error: describeMailConnectionError(err, 'IMAP') });
+    } finally {
+      lease?.release(failed);
     }
   });
 
@@ -1980,17 +2007,19 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'Destination folder is required.' });
       return;
     }
-    const client = createImapClient({
-      host: validated.host,
-      port: validated.port,
-      tls,
-      username: String(username),
-      password: String(password),
-      proxy,
-    });
+    let lease: ImapLease<ImapFlow> | null = null;
+    let failed = false;
     try {
       await assertHostResolvesPublic(validated.host, false);
-      await client.connect();
+      lease = await acquireImapClient({
+        host: validated.host,
+        port: validated.port,
+        tls,
+        username: String(username),
+        password: String(password),
+        proxy: sanitizeProxyUrl(proxy),
+      });
+      const client = lease.client;
       const sourceBox = String(folder || 'INBOX').trim() || 'INBOX';
       const lock = await client.getMailboxLock(sourceBox);
       let movedTo = destination;
@@ -2009,15 +2038,12 @@ async function startServer() {
       } finally {
         lock.release();
       }
-      await client.logout();
       res.json({ ok: true, uid: uidNum, movedTo });
     } catch (err: unknown) {
-      try {
-        client.close();
-      } catch {
-        // ignore close error
-      }
+      failed = true;
       res.status(502).json({ ok: false, error: describeMailConnectionError(err, 'IMAP') });
+    } finally {
+      lease?.release(failed);
     }
   });
 

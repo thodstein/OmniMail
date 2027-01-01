@@ -3,6 +3,8 @@ import { resolveTargetFolder } from './imapFolders.ts';
 import { parseMailtoUrl } from '../services/nativeIntents.ts';
 import { fetchWithSafeRedirects, sanitizeProxyUrl } from './networkSafety.ts';
 import { buildGmailRawMessage } from './gmailMime.ts';
+import { createRateLimiter } from './rateLimit.ts';
+import { ImapConnectionPool, type ImapLease } from '../server/imapPool.ts';
 import assert from 'node:assert/strict';
 import { stripTrackingParams, detectAndNeutralizeTrackingPixels, detectHomoglyphSpoof, checkFromReplyToMismatch } from './antiTracking.ts';
 import { checkForgottenAttachments, checkSecretLeaks, checkExternalDomainWarning } from './preSendGuardrails.ts';
@@ -931,7 +933,7 @@ test('networkSafety: blocks SSRF private/metadata destinations while allowing pu
 });
 
 test('alertRules & releaseUpdater: evaluates VIP/OTP/phishing triggers and parses SHA256SUMS + v2.0.0', () => {
-  assert.equal(CURRENT_APP_VERSION, '2.5.0');
+  assert.equal(CURRENT_APP_VERSION, '2.6.0');
   const hashes = parseSha256Checksums(
     'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  OmniMail-v2.0.0-android.apk'
   );
@@ -1591,6 +1593,123 @@ test('gmailMime: builds multipart/mixed raw message with attachments', () => {
   const plainDecoded = Buffer.from(plain.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
   assert.equal(plainDecoded.includes('Content-Type: text/plain'), true);
   assert.equal(plainDecoded.includes('multipart/mixed'), false);
+});
+
+class FakeImapClient {
+  usable = true;
+  connects = 0;
+  logouts = 0;
+  closes = 0;
+  private listeners: Record<string, Array<() => void>> = {};
+
+  async connect(): Promise<void> {
+    this.connects++;
+  }
+
+  async logout(): Promise<void> {
+    this.logouts++;
+  }
+
+  close(): void {
+    this.closes++;
+  }
+
+  on(event: string, listener: (...args: unknown[]) => void): this {
+    (this.listeners[event] ||= []).push(listener);
+    return this;
+  }
+
+  emit(event: string): void {
+    (this.listeners[event] || []).forEach((listener) => listener());
+  }
+}
+
+test('imapPool: reuses a warm connection and shuts down idle ones', async () => {
+  const created: FakeImapClient[] = [];
+  const pool = new ImapConnectionPool<FakeImapClient>({
+    factory: () => {
+      const client = new FakeImapClient();
+      created.push(client);
+      return client;
+    },
+    maxPerKey: 2,
+  });
+  const first = await pool.acquire('k');
+  assert.equal(created.length, 1);
+  assert.equal(created[0].connects, 1);
+  first.release();
+  const second = await pool.acquire('k');
+  assert.equal(created.length, 1);
+  assert.equal(second.client, first.client);
+  second.release();
+  await pool.shutdown();
+  assert.equal(created[0].logouts, 1);
+});
+
+test('imapPool: caps concurrent connections per key and wakes waiters', async () => {
+  const created: FakeImapClient[] = [];
+  const pool = new ImapConnectionPool<FakeImapClient>({
+    factory: () => {
+      const client = new FakeImapClient();
+      created.push(client);
+      return client;
+    },
+    maxPerKey: 2,
+  });
+  const a = await pool.acquire('k');
+  const b = await pool.acquire('k');
+  let third: ImapLease<FakeImapClient> | null = null;
+  const pending = pool.acquire('k').then((lease) => {
+    third = lease;
+  });
+  await Promise.resolve();
+  assert.equal(third, null);
+  a.release();
+  await pending;
+  const acquired = third as ImapLease<FakeImapClient> | null;
+  assert.ok(acquired);
+  assert.equal(created.length, 2);
+  assert.equal(acquired.client, a.client);
+  b.release();
+  acquired.release();
+  await pool.shutdown();
+});
+
+test('imapPool: replaces broken or closed connections instead of reusing them', async () => {
+  const created: FakeImapClient[] = [];
+  const pool = new ImapConnectionPool<FakeImapClient>({
+    factory: () => {
+      const client = new FakeImapClient();
+      created.push(client);
+      return client;
+    },
+    maxPerKey: 2,
+  });
+  const broken = await pool.acquire('k');
+  broken.client.usable = false;
+  broken.release();
+  const fresh = await pool.acquire('k');
+  assert.equal(created.length, 2);
+  assert.notEqual(fresh.client, broken.client);
+  fresh.client.emit('close');
+  fresh.release();
+  const third = await pool.acquire('k');
+  assert.equal(created.length, 3);
+  third.release();
+  await pool.shutdown();
+});
+
+test('rateLimit: enforces per-key window and resets after the window', () => {
+  let now = 1000;
+  const limiter = createRateLimiter({ limit: 2, windowMs: 10_000, now: () => now });
+  assert.equal(limiter.check('ip1').allowed, true);
+  assert.equal(limiter.check('ip1').allowed, true);
+  const blocked = limiter.check('ip1');
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.retryAfterSec >= 1, true);
+  assert.equal(limiter.check('ip2').allowed, true);
+  now = 12_000;
+  assert.equal(limiter.check('ip1').allowed, true);
 });
 
 
