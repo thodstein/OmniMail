@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Mail, ShieldCheck, KeyRound, Sparkles, HardDriveDownload, X, ArrowLeft, ExternalLink } from 'lucide-react';
 
 export type OnboardingProvider = 'yandex' | 'mailru' | 'gmail' | 'imap';
@@ -92,6 +92,9 @@ const PASSWORD_GUIDE: Record<OnboardingProvider, { title: string; steps: string[
 
 export const OnboardingModal: React.FC<OnboardingModalProps> = ({ open, onConnect, onDemo, onBlank }) => {
   const [selectedProvider, setSelectedProvider] = useState<OnboardingProvider | null>(null);
+  useEffect(() => {
+    if (!open) setSelectedProvider(null);
+  }, [open]);
   if (!open) return null;
 
   if (selectedProvider) {

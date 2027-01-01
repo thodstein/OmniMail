@@ -90,7 +90,11 @@ test('roundtrips slices with Cyrillic text, attachments and nested records', asy
   assert.equal(typeof envelope.cipherB64, 'string');
 
   const parsed = await parseVaultBackup(json, PASSPHRASE);
-  assert.deepEqual(parsed, { createdAt, slices });
+  assert.deepEqual(parsed, { createdAt, slices, schemaVersion: 1 });
+
+  const v2Json = await createVaultBackup(slices, PASSPHRASE, FIXED_NOW_MS, 2);
+  const parsedV2 = await parseVaultBackup(v2Json, PASSPHRASE);
+  assert.equal(parsedV2.schemaVersion, 2);
 });
 
 test('rejects an incorrect passphrase with the standard error message', async () => {

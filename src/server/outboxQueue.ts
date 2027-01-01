@@ -77,7 +77,7 @@ export interface OutboxItem {
 export interface OutboxQueueOptions {
   filePath: string;
   now?: () => number;
-  send: (payload: OutboxPayload, item: OutboxItem) => Promise<{ messageId?: string }>;
+  send: (payload: OutboxPayload, item: OutboxItem) => Promise<{ messageId?: string; warning?: string }>;
   tickMs?: number;
   maxItems?: number;
 }
@@ -420,7 +420,7 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
 export class OutboxQueue {
   private readonly filePath: string;
   private readonly now: () => number;
-  private readonly send: (payload: OutboxPayload, item: OutboxItem) => Promise<{ messageId?: string }>;
+  private readonly send: (payload: OutboxPayload, item: OutboxItem) => Promise<{ messageId?: string; warning?: string }>;
   private readonly tickMs: number;
   private readonly maxItems: number;
 
@@ -492,6 +492,9 @@ export class OutboxQueue {
       };
       const record: OutboxRecord = { item, payload: this.encryptPayload(payload) };
       const next = pruneTerminalRecords([...this.records, record], this.maxItems);
+      if (next.length > this.maxItems) {
+        throw new Error(`Outbox queue is full (${this.maxItems} pending or active items)`);
+      }
       await this.persistRecords(next);
       this.records = next;
       return toPublicItem(item);
@@ -801,6 +804,7 @@ export class OutboxQueue {
 
       const publicItem = toPublicItem(sending.item);
       let messageId: string | undefined;
+      let warning: string | undefined;
       let dispatchFailed = false;
       let sendError: unknown;
       try {
@@ -811,6 +815,9 @@ export class OutboxQueue {
         const result = await this.send(payload, publicItem);
         if (result && typeof result.messageId === 'string' && result.messageId.length > 0) {
           messageId = result.messageId;
+        }
+        if (result && typeof result.warning === 'string' && result.warning.trim().length > 0) {
+          warning = result.warning;
         }
       } catch (error) {
         dispatchFailed = true;
@@ -830,6 +837,7 @@ export class OutboxQueue {
           } else {
             updatedItem.status = 'sent';
             delete updatedItem.lastError;
+            if (warning !== undefined) updatedItem.lastError = truncateError(warning);
             if (messageId !== undefined) updatedItem.messageId = messageId;
           }
           const updated: OutboxRecord = dispatchFailed

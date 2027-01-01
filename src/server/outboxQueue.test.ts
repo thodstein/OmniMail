@@ -485,7 +485,7 @@ test('key sidecar is created with mode 0600 and outbox file has no plaintext sec
   });
 });
 
-test('enqueue validates required payload fields and prunes only terminal items beyond cap', async () => {
+test('enqueue validates required payload fields, prunes terminal items and rejects overflow of pending items', async () => {
   await withTempFile(async (filePath) => {
     let now = 1_700_000_000_000;
     const queue = new OutboxQueue({
@@ -535,14 +535,17 @@ test('enqueue validates required payload fields and prunes only terminal items b
     assert.deepEqual(items.map((entry) => entry.id), [trigger.id, pendingKeep.id]);
 
     now += 1;
-    const extraPending = await queue.enqueue({ payload: createPayload(), holdMs: 5_000 });
+    await assert.rejects(
+      () => queue.enqueue({ payload: createPayload(), holdMs: 5_000 }),
+      /Outbox queue is full \(2 pending or active items\)/,
+    );
     const allPending = await queue.list();
-    assert.equal(allPending.length, 3);
-    assert.deepEqual(allPending.map((entry) => entry.id), [extraPending.id, trigger.id, pendingKeep.id]);
+    assert.equal(allPending.length, 2);
+    assert.deepEqual(allPending.map((entry) => entry.id), [trigger.id, pendingKeep.id]);
     assert.equal(allPending.every((entry) => entry.status === 'pending'), true);
 
     const disk = await readDiskFile(filePath);
-    assert.equal(disk.items.length, 3);
+    assert.equal(disk.items.length, 2);
     assert.equal(disk.items.every((entry) => entry.payload !== undefined), true);
   });
 });

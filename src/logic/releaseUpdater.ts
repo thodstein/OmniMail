@@ -1,4 +1,4 @@
-export const CURRENT_APP_VERSION = '2.7.0';
+export const CURRENT_APP_VERSION = '2.7.1';
 
 export type UpdateChannel = 'stable' | 'beta';
 

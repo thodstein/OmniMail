@@ -622,7 +622,9 @@ export default function App() {
     desktopUpdate?.state === 'downloaded';
 
   // Hydrate Encrypted IndexedDB Vault on mount & subscribe to Firebase Gmail auth state
-  const hydrateVaultFromIndexedDb = React.useCallback(async () => {
+  const hydrateVaultFromIndexedDb = React.useCallback(
+    async (options?: { replace?: boolean }) => {
+    const replaceAll = Boolean(options?.replace);
     const [savedEmails, savedContacts, savedKeys, savedSieve, savedTasks, savedLabels, savedSnippets, savedAliases] =
       await Promise.all([
         loadVaultSlice<EmailMessage[]>('emails'),
@@ -658,17 +660,35 @@ export default function App() {
         /* ignore */
       }
     }
-    if (Array.isArray(cleanEmails) && cleanEmails.length > 0) setEmails(cleanEmails);
-    if (Array.isArray(cleanContacts) && cleanContacts.length > 0) setContacts(cleanContacts);
-    if (Array.isArray(cleanKeys) && cleanKeys.length > 0) setPgpKeys(cleanKeys);
-    if (Array.isArray(savedSieve) && savedSieve.length > 0) setSieveRules(savedSieve);
-    if (Array.isArray(savedTasks)) setTasks(savedTasks);
-    if (Array.isArray(savedLabels) && savedLabels.length > 0) setLabels(savedLabels);
-    if (Array.isArray(savedSnippets) && savedSnippets.length > 0) setSnippets(savedSnippets);
-    if (Array.isArray(savedAliases)) setAliases(savedAliases);
+    if (replaceAll) {
+      // Backup import replaces every slice, including intentionally empty ones,
+      // so the next debounced writer cannot resurrect pre-import data.
+      setEmails(Array.isArray(cleanEmails) ? cleanEmails : []);
+      setContacts(Array.isArray(cleanContacts) ? cleanContacts : []);
+      setPgpKeys(Array.isArray(cleanKeys) ? cleanKeys : []);
+      setSieveRules(Array.isArray(savedSieve) ? savedSieve : []);
+      setTasks(Array.isArray(savedTasks) ? savedTasks : []);
+      setLabels(Array.isArray(savedLabels) ? savedLabels : []);
+      setSnippets(Array.isArray(savedSnippets) ? savedSnippets : []);
+      setAliases(Array.isArray(savedAliases) ? savedAliases : []);
+    } else {
+      if (Array.isArray(cleanEmails) && cleanEmails.length > 0) setEmails(cleanEmails);
+      if (Array.isArray(cleanContacts) && cleanContacts.length > 0) setContacts(cleanContacts);
+      if (Array.isArray(cleanKeys) && cleanKeys.length > 0) setPgpKeys(cleanKeys);
+      if (Array.isArray(savedSieve) && savedSieve.length > 0) setSieveRules(savedSieve);
+      if (Array.isArray(savedTasks)) setTasks(savedTasks);
+      if (Array.isArray(savedLabels) && savedLabels.length > 0) setLabels(savedLabels);
+      if (Array.isArray(savedSnippets) && savedSnippets.length > 0) setSnippets(savedSnippets);
+      if (Array.isArray(savedAliases)) setAliases(savedAliases);
+    }
     // Restore connected mailboxes (configs only) and their encrypted secrets.
     const savedAccounts = await loadVaultSlice<Account[]>('accounts');
-    if (Array.isArray(savedAccounts) && savedAccounts.length > 0) {
+    if (replaceAll) {
+      const nextAccounts = Array.isArray(savedAccounts) && savedAccounts.length > 0 ? savedAccounts : [LOCAL_ACCOUNT];
+      setAccounts(nextAccounts);
+      setActiveAccountId(nextAccounts[0].id);
+      setUnifiedInboxMode(false);
+    } else if (Array.isArray(savedAccounts) && savedAccounts.length > 0) {
       setAccounts((prev) => {
         const merged = [...prev];
         for (const saved of savedAccounts) {
@@ -682,9 +702,13 @@ export default function App() {
     const savedSecrets = await loadVaultSlice<Record<string, string>>('mailSecrets');
     if (savedSecrets && typeof savedSecrets === 'object') {
       mailSecretsRef.current = savedSecrets;
+    } else if (replaceAll) {
+      mailSecretsRef.current = {};
     }
     vaultReadyRef.current = true;
-  }, []);
+  },
+    []
+  );
 
   useEffect(() => {
     let active = true;
@@ -838,7 +862,7 @@ export default function App() {
   };
 
   const totalUnreadCount = useMemo(
-    () => displayedEmails.reduce((sum, msg) => sum + (msg.isRead ? 0 : 1), 0),
+    () => displayedEmails.reduce((sum, msg) => sum + (msg.folder === 'inbox' && !msg.isRead ? 1 : 0), 0),
     [displayedEmails]
   );
   useEffect(() => {
@@ -1096,7 +1120,7 @@ export default function App() {
   const handleSyncImap = async (
     cfg: ImapSmtpConnectionConfig,
     password: string,
-    options?: { folder?: string; forceFolders?: boolean }
+    options?: { folder?: string; forceFolders?: boolean; background?: boolean }
   ) => {
     setImapConfig(cfg);
     imapPasswordRef.current = password;
@@ -1166,18 +1190,25 @@ export default function App() {
         })
       );
       const uidValidity = Number(json.uidValidity) || 0;
+      const skippedUids = Array.isArray(json.skippedUids)
+        ? (json.skippedUids as unknown[]).map((value) => Number(value) || 0).filter((uid) => uid > 0)
+        : [];
       const nextStates = updateFolderSyncState(deltaStates, {
         folder: targetBox,
         uidValidity,
         fetchedUids: items.map((item) => Number(item.uid) || 0),
-        previousLastUid: deltaRequest.sinceUid,
+        skippedUids,
       });
       saveImapDeltaStates(targetAccountId, nextStates);
       mergeLiveMessages(parsedMsgs);
-      setSelectedImapFolderPath(targetBox);
-      setSelectedFolder(mappedFolder);
+      if (!options?.background) {
+        setSelectedImapFolderPath(targetBox);
+        setSelectedFolder(mappedFolder);
+      }
       const deltaLabel = json.delta ? 'delta' : 'window';
-      const truncatedNote = json.truncated ? ' · 20 MB response cap reached' : '';
+      const truncatedNote = json.truncated
+        ? ` · 20 MB response cap reached${skippedUids.length > 0 ? `, skipped ${skippedUids.length} oversized message(s)` : ''}`
+        : '';
       setImapStatus(
         `Connected · synced ${parsedMsgs.length} IMAP message(s) (${deltaLabel}) from ${cfg.imapHost}/${targetBox}${truncatedNote}.`
       );
@@ -1289,7 +1320,7 @@ export default function App() {
                 const added = Number(payload.newMessages || 1);
                 setImapIdleStatus(`Push event: +${added} new message(s) at ${new Date().toLocaleTimeString()}`);
                 showStatusToast(`IMAP IDLE Push: ${added} new email(s) arrived — syncing...`);
-                void handleSyncImap(cfg, effectivePass);
+                void handleSyncImap(cfg, effectivePass, { folder: 'INBOX', background: true });
               } else if (evName === 'error') {
                 setImapIdleStatus(`IDLE Error: ${String(payload.message || 'stream failed')} — retrying...`);
               } else if (evName === 'rotate') {
@@ -1310,11 +1341,15 @@ export default function App() {
         if (controller.signal.aborted) break;
         const backoffMs = Math.min(30_000, 1500 * Math.max(1, attempt));
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, backoffMs);
-          controller.signal.addEventListener('abort', () => {
+          const onAbort = () => {
             clearTimeout(timer);
             resolve();
-          }, { once: true });
+          };
+          const timer = setTimeout(() => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, backoffMs);
+          controller.signal.addEventListener('abort', onAbort, { once: true });
         });
       }
       if (imapIdleAbortRef.current === controller) {
@@ -1563,20 +1598,24 @@ export default function App() {
     }
   };
 
-  // Undo Send countdown
+  // Undo Send countdown: one interval per toast; side effects run outside state updaters.
   useEffect(() => {
     if (!undoToast) return;
     const timer = setInterval(() => {
       setUndoToast((prev) => {
         if (!prev) return null;
-        if (prev.secondsLeft <= 1) {
-          finalizeOutboxDelivery(prev.id);
-          return null;
-        }
+        if (prev.secondsLeft <= 1) return { ...prev, secondsLeft: 0 };
         return { ...prev, secondsLeft: prev.secondsLeft - 1 };
       });
     }, 1000);
     return () => clearInterval(timer);
+  }, [undoToast?.id]);
+
+  useEffect(() => {
+    if (!undoToast || undoToast.secondsLeft > 0) return;
+    const finishedId = undoToast.id;
+    setUndoToast(null);
+    finalizeOutboxDelivery(finishedId);
   }, [undoToast]);
 
   const finalizeOutboxDelivery = (outboxId: string) => {
@@ -2066,7 +2105,7 @@ export default function App() {
     passphrase: string
   ): Promise<{ importedSlices: number }> => {
     const result = await importVaultBackup(backupJson, passphrase);
-    await hydrateVaultFromIndexedDb();
+    await hydrateVaultFromIndexedDb({ replace: true });
     return { importedSlices: result.importedSlices };
   };
 
@@ -3376,24 +3415,42 @@ export default function App() {
               if (target?.serverManaged) {
                 void (async () => {
                   try {
-                    await apiFetch(`/api/mail/outbox/${encodeURIComponent(id)}`, { method: 'DELETE' });
-                    const replacement = await enqueueServerScheduledSend({
-                      accountId: target.accountId,
-                      to: target.to,
-                      subject: target.subject,
-                      bodyHtml: target.bodyHtml,
-                      sendAt: nextIso,
+                    const delRes = await apiFetch(`/api/mail/outbox/${encodeURIComponent(id)}`, {
+                      method: 'DELETE',
                     });
-                    if (!replacement) throw new Error('SMTP credentials are not loaded.');
-                    setScheduledEmails((prev) => [
-                      replacement,
-                      ...prev.map((s) => (s.id === id ? { ...s, status: 'cancelled' as const } : s)),
-                    ]);
-                    showStatusToast(`Rescheduled server-side to ${new Date(nextIso).toLocaleString()}.`);
-                    return;
+                    if (!delRes.ok) {
+                      const json = await delRes.json().catch(() => ({}));
+                      throw new Error(
+                        json.error ||
+                          (delRes.status === 404
+                            ? 'Cannot reschedule: the message was already sent or cancelled.'
+                            : `Cannot reschedule (cancel failed with HTTP ${delRes.status}).`)
+                      );
+                    }
+                    // The old server item is cancelled now; reflect that before enqueueing the replacement.
+                    setScheduledEmails((prev) =>
+                      prev.map((s) => (s.id === id ? { ...s, status: 'cancelled' as const } : s))
+                    );
+                    try {
+                      const replacement = await enqueueServerScheduledSend({
+                        accountId: target.accountId,
+                        to: target.to,
+                        subject: target.subject,
+                        bodyHtml: target.bodyHtml,
+                        sendAt: nextIso,
+                      });
+                      if (!replacement) throw new Error('SMTP credentials are not loaded.');
+                      setScheduledEmails((prev) => [replacement, ...prev]);
+                      showStatusToast(`Rescheduled server-side to ${new Date(nextIso).toLocaleString()}.`);
+                    } catch (enqueueErr: unknown) {
+                      showStatusToast(
+                        `Old schedule cancelled, but new schedule failed: ${
+                          enqueueErr instanceof Error ? enqueueErr.message : 'unknown error'
+                        }`
+                      );
+                    }
                   } catch (err: unknown) {
                     showStatusToast(err instanceof Error ? err.message : 'Reschedule failed.');
-                    return;
                   }
                 })();
                 return;

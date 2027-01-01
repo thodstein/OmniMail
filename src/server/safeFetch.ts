@@ -342,6 +342,16 @@ function buildRequestHeaders(baseHeaders: Record<string, string>, serialized: Se
   return headers;
 }
 
+function stripSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
+  const blocked = new Set(['authorization', 'cookie', 'proxy-authorization']);
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (blocked.has(key.toLowerCase())) continue;
+    result[key] = value;
+  }
+  return result;
+}
+
 function removeBodyHeaders(headers: Record<string, string>): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(headers)) {
@@ -913,6 +923,11 @@ export function createSafeFetch(options: SafeFetchOptions): (initialUrl: string,
       }
 
       const nextUrl = resolveRedirectTarget(hop.redirectLocation, currentUrl, options.validateUrl);
+
+      // Never forward credentials across origins on redirect (matches browser fetch).
+      if (nextUrl.origin !== currentUrl.origin) {
+        baseHeaders = stripSensitiveHeaders(baseHeaders);
+      }
 
       if (hop.status === 303) {
         if (method !== 'HEAD') {

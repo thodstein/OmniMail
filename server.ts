@@ -2,7 +2,7 @@ import express from 'express';
 import path from 'path';
 import os from 'node:os';
 import dns from 'node:dns/promises';
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import { ImapFlow } from 'imapflow';
@@ -30,7 +30,7 @@ import { createRateLimiter } from './src/logic/rateLimit';
 import { OutboxQueue, type OutboxConnection, type OutboxMessage, type OutboxPayload } from './src/server/outboxQueue';
 import { buildRawMime } from './src/logic/rawMime';
 import { resolveSmtpTransportOptions } from './src/logic/smtpConfig';
-import { createSafeFetch } from './src/server/safeFetch';
+import { createSafeFetch, isPublicIpAddress } from './src/server/safeFetch';
 
 dotenv.config();
 
@@ -862,16 +862,33 @@ async function startServer() {
     return imapPool.acquire(key);
   };
 
-  // CORS for the Capacitor Android WebView (origin https://localhost) and
-  // self-hosted/remote clients. Reflect the caller origin — access is gated by
-  // the optional bearer token below when OMNIMAIL_API_TOKEN is set.
+  const tokenEquals = (expected: string, provided: unknown): boolean => {
+    if (typeof provided !== 'string' || !provided || provided.length !== expected.length) return false;
+    try {
+      return timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(provided, 'utf8'));
+    } catch {
+      return false;
+    }
+  };
+
+  // CORS: only same-machine web origins (Capacitor WebView, localhost dev) and
+  // explicitly configured origins receive CORS headers. Random websites cannot
+  // read local API responses or submit credentialed JSON requests.
+  const allowedOrigins = new Set<string>();
+  for (const entry of (process.env.OMNIMAIL_ALLOWED_ORIGINS || '').split(',')) {
+    const trimmed = entry.trim();
+    if (trimmed) allowedOrigins.add(trimmed);
+  }
+  allowedOrigins.add('https://localhost');
+  allowedOrigins.add('capacitor://localhost');
+  const isAllowedOrigin = (origin: string): boolean =>
+    allowedOrigins.has(origin) || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
   app.use((req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin) {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (origin && isAllowedOrigin(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-MCP-Token, X-OmniMail-MCP-Session');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
     }
     if (req.method === 'OPTIONS') {
@@ -885,10 +902,15 @@ async function startServer() {
   const apiToken = process.env.OMNIMAIL_API_TOKEN || '';
   if (apiToken) {
     app.use(['/api', '/mcp'], (req, res, next) => {
+      if (req.originalUrl.split('?')[0] === '/mcp' && process.env.OMNIMAIL_MCP_TOKEN) {
+        // /mcp uses its own dedicated token gate (registerMcpRoutes).
+        next();
+        return;
+      }
       const auth = req.headers.authorization || '';
       const provided = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
       const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
-      if (provided === apiToken || queryToken === apiToken) {
+      if (tokenEquals(apiToken, provided) || tokenEquals(apiToken, queryToken)) {
         next();
         return;
       }
@@ -912,25 +934,13 @@ async function startServer() {
     next();
   });
 
-  const APP_VERSION = '2.7.0';
+  const APP_VERSION = '2.7.1';
   const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 
   let geminiCooldownUntilMs = 0;
   let lastTelegramSentMs = 0;
 
-  const isPrivateResolvedIp = (ip: string): boolean => {
-    const clean = ip.toLowerCase().trim();
-    if (clean.includes('.')) {
-      return isIpv4PrivateOrReserved(clean);
-    }
-    return (
-      clean === '::' ||
-      clean === '::1' ||
-      clean.startsWith('fe80:') ||
-      clean.startsWith('fc') ||
-      clean.startsWith('fd')
-    );
-  };
+  const isPrivateResolvedIp = (ip: string): boolean => !isPublicIpAddress(ip);
 
   const assertHostResolvesPublic = async (hostname: string, allowLoopback = false): Promise<void> => {
     const clean = hostname.trim().toLowerCase();
@@ -1146,7 +1156,12 @@ async function startServer() {
     tickMs: Number.isFinite(outboxTickMs) && outboxTickMs >= 50 ? outboxTickMs : 5000,
     send: async (payload) => {
       const result = await sendSmtpAndMaybeAppend(payload.connection, payload.message, payload.saveToSent);
-      return { messageId: result.messageId };
+      return {
+        messageId: result.messageId,
+        ...(result.sentCopyError
+          ? { warning: `Message sent, but the Sent-folder copy was not saved: ${result.sentCopyError}` }
+          : {}),
+      };
     },
   });
   try {
@@ -1162,8 +1177,8 @@ async function startServer() {
   app.get('/api/mail/outbox', async (_req, res) => {
     try {
       res.json({ ok: true, items: await outboxQueue.list() });
-    } catch (err: unknown) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to read outbox.' });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Outbox storage is unavailable.' });
     }
   });
 
@@ -1248,8 +1263,23 @@ async function startServer() {
       });
       res.json({ ok: true, item });
     } catch (err: unknown) {
-      const status = (err as { httpStatus?: number } | null)?.httpStatus || 400;
-      res.status(status).json({ ok: false, error: err instanceof Error ? err.message : 'Outbox enqueue failed.' });
+      const rawMessage = err instanceof Error ? err.message : '';
+      const explicitStatus = (err as { httpStatus?: number } | null)?.httpStatus;
+      if (rawMessage.startsWith('Outbox queue is full')) {
+        res.status(409).json({ ok: false, error: rawMessage });
+        return;
+      }
+      const isValidation =
+        explicitStatus === 400 ||
+        rawMessage.startsWith('Outbox payload') ||
+        rawMessage.startsWith('Outbox enqueue') ||
+        rawMessage.startsWith('Outbox holdMs') ||
+        rawMessage.startsWith('Outbox sendAt');
+      if (isValidation) {
+        res.status(400).json({ ok: false, error: rawMessage || 'Invalid outbox request.' });
+        return;
+      }
+      res.status(500).json({ ok: false, error: 'Outbox storage is unavailable.' });
     }
   });
 
@@ -1261,8 +1291,8 @@ async function startServer() {
         return;
       }
       res.json({ ok: true });
-    } catch (err: unknown) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Outbox cancel failed.' });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Outbox storage is unavailable.' });
     }
   });
 
@@ -1274,8 +1304,8 @@ async function startServer() {
         return;
       }
       res.json({ ok: true });
-    } catch (err: unknown) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Outbox send-now failed.' });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Outbox storage is unavailable.' });
     }
   });
 
@@ -1287,8 +1317,8 @@ async function startServer() {
         return;
       }
       res.json({ ok: true });
-    } catch (err: unknown) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Outbox retry failed.' });
+    } catch {
+      res.status(500).json({ ok: false, error: 'Outbox storage is unavailable.' });
     }
   });
 
@@ -2218,6 +2248,7 @@ async function startServer() {
       let truncated = false;
       let isDelta = false;
       let mailboxUidValidity = 0;
+      const skippedUids: number[] = [];
       try {
         const mailboxExists =
           client.mailbox && typeof client.mailbox === 'object' ? Number(client.mailbox.exists || 0) : 0;
@@ -2245,7 +2276,9 @@ async function startServer() {
               const sourceBytes = Buffer.byteLength(msg.source);
               if (syncedRawBytes + sourceBytes > maxSyncRawBytes) {
                 truncated = true;
-                break;
+                skippedUids.push(Number(msg.uid));
+                if (skippedUids.length >= 50) break;
+                continue;
               }
               syncedRawBytes += sourceBytes;
               rawMessages.push({
@@ -2263,6 +2296,8 @@ async function startServer() {
               const sourceBytes = Buffer.byteLength(msg.source);
               if (syncedRawBytes + sourceBytes > maxSyncRawBytes) {
                 truncated = true;
+                skippedUids.push(Number(msg.uid));
+                if (skippedUids.length >= 50) break;
                 continue;
               }
               syncedRawBytes += sourceBytes;
@@ -2288,6 +2323,7 @@ async function startServer() {
         uidValidity,
         delta: isDelta,
         truncated,
+        skippedUids,
         messages: rawMessages.reverse(),
       });
     } catch (err: unknown) {

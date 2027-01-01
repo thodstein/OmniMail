@@ -148,7 +148,7 @@ const intentFilters = [
             </intent-filter>`,
   },
   {
-    key: 'android:mimeType="message/rfc822"',
+    key: 'android:scheme="content"',
     block: `
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -286,9 +286,23 @@ public class MainActivity extends BridgeActivity {
         if (eml != null) out.put("eml", eml);
       } else if (!streamUris.isEmpty()) {
         JSONArray attachments = new JSONArray();
+        long totalAttachmentBytes = 0;
         for (Uri uri : streamUris) {
           JSONObject attachment = readAttachment(uri, mimeType);
-          if (attachment != null) attachments.put(attachment);
+          if (attachment == null) continue;
+          long attachmentSize = attachment.optLong("size", 0);
+          if (!attachment.optBoolean("tooLarge", false)
+              && totalAttachmentBytes + attachmentSize > 25L * 1024L * 1024L) {
+            JSONObject tooLarge = new JSONObject();
+            tooLarge.put("name", attachment.optString("name", "attachment"));
+            tooLarge.put("type", attachment.optString("type", "application/octet-stream"));
+            tooLarge.put("size", attachmentSize);
+            tooLarge.put("tooLarge", true);
+            attachment = tooLarge;
+          } else if (!attachment.optBoolean("tooLarge", false)) {
+            totalAttachmentBytes += attachmentSize;
+          }
+          attachments.put(attachment);
         }
         if (attachments.length() > 0) out.put("attachments", attachments);
       }
@@ -384,8 +398,14 @@ public class MainActivity extends BridgeActivity {
     public void enqueueApkDownload(String url, String filename) {
       try {
         if (url == null || !url.startsWith("https://")) return;
+        Uri downloadUri = Uri.parse(url);
+        String scheme = downloadUri.getScheme();
+        String host = downloadUri.getHost();
+        if (scheme == null || !scheme.equalsIgnoreCase("https") || host == null) return;
+        String lowerHost = host.toLowerCase();
+        if (!(lowerHost.equals("github.com") || lowerHost.endsWith(".github.com") || lowerHost.endsWith(".githubusercontent.com"))) return;
         String safeName = filename == null || filename.isEmpty() ? "OmniMail-update.apk" : filename.replaceAll("[^A-Za-z0-9._-]", "_");
-        DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+        DownloadManager.Request request = new DownloadManager.Request(downloadUri);
         request.setTitle(safeName);
         request.setDescription("OmniMail update");
         request.setMimeType("application/vnd.android.package-archive");

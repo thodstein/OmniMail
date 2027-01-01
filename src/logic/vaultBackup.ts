@@ -29,6 +29,7 @@ const SALT_LENGTH_BYTES = 16;
 export interface VaultBackupData {
   createdAt: string;
   slices: Record<string, unknown>;
+  schemaVersion: number;
 }
 
 export interface VaultBackupEnvelope {
@@ -146,11 +147,15 @@ function parseBackupEnvelope(jsonText: string): ParsedEnvelope {
 export async function createVaultBackup(
   slices: Record<string, unknown>,
   passphrase: string,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  schemaVersion: number = 1
 ): Promise<string> {
   assertValidBackupPassphrase(passphrase);
   if (!isPlainObject(slices)) {
     throw new Error('Vault backup slices must be a plain object.');
+  }
+  if (!Number.isInteger(schemaVersion) || schemaVersion < 1) {
+    throw new Error('Invalid vault schema version.');
   }
   const createdDate = new Date(nowMs);
   if (!Number.isFinite(nowMs) || Number.isNaN(createdDate.getTime())) {
@@ -163,6 +168,7 @@ export async function createVaultBackup(
   const { ivB64, cipherB64 } = await encryptWithKey(key, {
     magic: BACKUP_MAGIC,
     createdAt,
+    schemaVersion,
     slices,
   });
 
@@ -223,6 +229,18 @@ export async function parseVaultBackup(
   if (!isPlainObject(slices)) {
     throw new Error(INVALID_BACKUP_ERROR);
   }
+  const rawSchemaVersion = payload.schemaVersion;
+  const schemaVersion =
+    rawSchemaVersion === undefined
+      ? 1
+      : typeof rawSchemaVersion === 'number' &&
+          Number.isInteger(rawSchemaVersion) &&
+          rawSchemaVersion >= 1
+        ? rawSchemaVersion
+        : Number.NaN;
+  if (!Number.isInteger(schemaVersion)) {
+    throw new Error(INVALID_BACKUP_ERROR);
+  }
 
-  return { createdAt, slices };
+  return { createdAt, slices, schemaVersion };
 }

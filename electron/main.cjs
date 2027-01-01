@@ -29,7 +29,9 @@ let mainWindow = null;
 let appTray = null;
 let embeddedServerProcess = null;
 let embeddedServerUrl = null;
-let desktopSettings = { autoLaunch: false };
+let desktopSettings = { autoLaunch: false, globalHotkey: true };
+let globalHotkeyRegistered = false;
+let keystorePromise = null;
 const pendingRendererEvents = [];
 
 function desktopSettingsPath() {
@@ -42,6 +44,9 @@ function loadDesktopSettings() {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed.autoLaunch === 'boolean') {
       desktopSettings.autoLaunch = parsed.autoLaunch;
+    }
+    if (parsed && typeof parsed.globalHotkey === 'boolean') {
+      desktopSettings.globalHotkey = parsed.globalHotkey;
     }
   } catch {
     // No settings file yet — defaults apply.
@@ -127,32 +132,61 @@ function setupKeystoreHandlers() {
     }
   });
 
-  ipcMain.handle('keystore:get-or-create', () => {
-    try {
-      if (!safeStorage.isEncryptionAvailable()) {
-        return { available: false, secret: null };
-      }
-      const file = keystoreFilePath();
-      if (fs.existsSync(file)) {
-        const encrypted = fs.readFileSync(file);
-        if (encrypted.length > 0) {
-          const secret = safeStorage.decryptString(encrypted);
-          if (typeof secret === 'string' && secret.length >= 32) {
-            return { available: true, secret };
-          }
-        }
-      }
-      const secret = crypto.randomBytes(32).toString('base64');
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, safeStorage.encryptString(secret), { mode: 0o600 });
-      return { available: true, secret };
-    } catch (err) {
-      return {
-        available: false,
-        secret: null,
-        error: err && err.message ? String(err.message) : 'OS keystore unavailable.',
-      };
+  const getOrCreateKeystoreSecret = async () => {
+    if (!safeStorage.isEncryptionAvailable()) {
+      return { available: false, secret: null };
     }
+    const file = keystoreFilePath();
+    if (fs.existsSync(file)) {
+      try {
+        const encrypted = fs.readFileSync(file);
+        if (encrypted.length === 0) {
+          return { available: false, secret: null, error: 'OS keystore file is empty or corrupted.' };
+        }
+        const secret = safeStorage.decryptString(encrypted);
+        if (typeof secret === 'string' && secret.length >= 32) {
+          return { available: true, secret };
+        }
+        // Never overwrite an existing keystore: that would destroy access to the vault.
+        return { available: false, secret: null, error: 'OS keystore secret is invalid.' };
+      } catch (err) {
+        return {
+          available: false,
+          secret: null,
+          error: err && err.message ? String(err.message) : 'Unable to decrypt OS keystore.',
+        };
+      }
+    }
+    const secret = crypto.randomBytes(32).toString('base64');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const encrypted = safeStorage.encryptString(secret);
+    const tmpFile = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      fs.writeFileSync(tmpFile, encrypted, { mode: 0o600 });
+      fs.renameSync(tmpFile, file);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {
+        // Temp cleanup is best-effort.
+      }
+      throw err;
+    }
+    return { available: true, secret };
+  };
+
+  ipcMain.handle('keystore:get-or-create', () => {
+    if (!keystorePromise) {
+      keystorePromise = getOrCreateKeystoreSecret().catch((err) => {
+        keystorePromise = null;
+        return {
+          available: false,
+          secret: null,
+          error: err && err.message ? String(err.message) : 'OS keystore unavailable.',
+        };
+      });
+    }
+    return keystorePromise;
   });
 }
 
@@ -218,8 +252,12 @@ function setupJumpList() {
 }
 
 function registerGlobalShortcuts() {
+  if (desktopSettings.globalHotkey === false) {
+    globalHotkeyRegistered = false;
+    return false;
+  }
   try {
-    globalShortcut.register('CommandOrControl+K', () => {
+    globalHotkeyRegistered = globalShortcut.register('CommandOrControl+K', () => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
@@ -227,8 +265,9 @@ function registerGlobalShortcuts() {
       dispatchRendererEvent('app:open-command-palette');
     });
   } catch {
-    // Global shortcut registration may fail when another app owns the combo.
+    globalHotkeyRegistered = false;
   }
+  return globalHotkeyRegistered;
 }
 
 function handleLaunchArguments(argv) {
@@ -420,6 +459,15 @@ async function createWindow() {
     return { action: 'deny' };
   });
 
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    if (!(input.control || input.meta) || input.alt) return;
+    if (typeof input.key !== 'string' || input.key.toLowerCase() !== 'k') return;
+    if (globalHotkeyRegistered) return;
+    event.preventDefault();
+    dispatchRendererEvent('app:open-command-palette');
+  });
+
   mainWindow.webContents.on('did-finish-load', () => {
     flushRendererEvents();
   });
@@ -499,6 +547,28 @@ function setupTrayAndNotifications() {
           desktopSettings.autoLaunch = Boolean(menuItem.checked);
           saveDesktopSettings();
           applyAutoLaunch(desktopSettings.autoLaunch);
+        },
+      },
+      {
+        label: 'Global Ctrl+K shortcut',
+        type: 'checkbox',
+        checked: desktopSettings.globalHotkey !== false,
+        click: (menuItem) => {
+          desktopSettings.globalHotkey = Boolean(menuItem.checked);
+          saveDesktopSettings();
+          if (desktopSettings.globalHotkey) {
+            if (!registerGlobalShortcuts()) {
+              desktopSettings.globalHotkey = false;
+              saveDesktopSettings();
+            }
+          } else {
+            try {
+              globalShortcut.unregister('CommandOrControl+K');
+            } catch {
+              // ignore
+            }
+            globalHotkeyRegistered = false;
+          }
         },
       },
       { type: 'separator' },

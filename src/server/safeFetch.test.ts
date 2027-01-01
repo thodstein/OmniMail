@@ -503,6 +503,64 @@ test('createSafeFetch: follows relative redirects and re-pins every hop', async 
   assert.equal(records[2].options.pinnedFamily, 4);
 });
 
+test('createSafeFetch: strips Authorization on cross-origin redirect but keeps it same-origin', async () => {
+  const headerValue = (record: RecordedRequest, name: string): string | undefined => {
+    const entries = Object.entries((record.options.headers || {}) as Record<string, string>);
+    return entries.find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
+  };
+  const { request, records } = createFakeRequest((record, sendResponse) => {
+    if (record.url.pathname === '/start') {
+      sendResponse(new FakeIncomingMessage(302, { location: 'https://other.example/next' }, 'Found'));
+    } else if (record.url.pathname === '/next') {
+      sendResponse(new FakeIncomingMessage(302, { location: '/final' }, 'Found'));
+    } else {
+      sendResponse(new FakeIncomingMessage(200, {}, 'OK'));
+    }
+  });
+  const fetchFn = createSafeFetch({
+    validateUrl: allowAll,
+    deps: {
+      resolveHost: resolveWith({
+        'example.com': [{ address: '93.184.216.34', family: 4 }],
+        'other.example': [{ address: '93.184.216.35', family: 4 }],
+      }),
+      request,
+    },
+  });
+  const response = await fetchFn('https://example.com/start', {
+    headers: { Authorization: 'Bearer secret-token', Cookie: 'sid=1', 'X-Trace': 'keep-me' },
+  });
+  await response.text();
+  assert.equal(records.length, 3);
+  assert.equal(headerValue(records[0], 'authorization'), 'Bearer secret-token');
+  assert.equal(headerValue(records[1], 'authorization'), undefined);
+  assert.equal(headerValue(records[1], 'cookie'), undefined);
+  assert.equal(headerValue(records[1], 'x-trace'), 'keep-me');
+  assert.equal(headerValue(records[2], 'authorization'), undefined);
+  assert.equal(headerValue(records[2], 'x-trace'), 'keep-me');
+
+  const sameOrigin = createFakeRequest((record, sendResponse) => {
+    if (record.url.pathname === '/start') {
+      sendResponse(new FakeIncomingMessage(302, { location: '/next' }, 'Found'));
+    } else {
+      sendResponse(new FakeIncomingMessage(200, {}, 'OK'));
+    }
+  });
+  const sameOriginFetch = createSafeFetch({
+    validateUrl: allowAll,
+    deps: {
+      resolveHost: resolveWith({ 'example.com': [{ address: '93.184.216.34', family: 4 }] }),
+      request: sameOrigin.request,
+    },
+  });
+  const okRes = await sameOriginFetch('https://example.com/start', {
+    headers: { Authorization: 'Bearer same-origin' },
+  });
+  await okRes.text();
+  assert.equal(sameOrigin.records.length, 2);
+  assert.equal(headerValue(sameOrigin.records[1], 'authorization'), 'Bearer same-origin');
+});
+
 test('createSafeFetch: follows relative https redirect with same host pin', async () => {
   const { request, records } = createFakeRequest((record, sendResponse) => {
     if (record.url.pathname === '/start') {

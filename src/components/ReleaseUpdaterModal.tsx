@@ -27,7 +27,7 @@ import {
   isValidGithubRepo,
 } from '../logic/releaseUpdater';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
-import { enqueueAndroidApkDownload } from '../services/nativeIntents';
+import { enqueueAndroidApkDownload, isAllowedApkDownloadUrl } from '../services/nativeIntents';
 
 export type UpdateCheckStatus =
   | 'idle'
@@ -96,6 +96,10 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
   const [apkError, setApkError] = useState<string | null>(null);
 
   const handleDownloadApk = async (url: string, version: string) => {
+    if (!isAllowedApkDownloadUrl(url)) {
+      setApkError('Release asset URL is not on an allowed GitHub host.');
+      return;
+    }
     const filename = `OmniMail-${version}-android.apk`;
     setApkQueued(false);
     if (enqueueAndroidApkDownload(url, filename)) {

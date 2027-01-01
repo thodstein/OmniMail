@@ -8,6 +8,7 @@
  */
 
 import type { Express } from 'express';
+import { timingSafeEqual } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
@@ -380,12 +381,23 @@ export const MCP_TOOL_CATALOG = [
 
 export function registerMcpRoutes(app: Express): void {
   const mcpToken = process.env.OMNIMAIL_MCP_TOKEN || '';
+  const tokenEquals = (expected: string, provided: unknown): boolean => {
+    if (typeof provided !== 'string' || !provided || provided.length !== expected.length) return false;
+    try {
+      return timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(provided, 'utf8'));
+    } catch {
+      return false;
+    }
+  };
   if (mcpToken) {
-    app.use(['/mcp', '/api/mcp'], (req, res, next) => {
+    // OMNIMAIL_MCP_TOKEN protects only the external MCP endpoint (/mcp). The
+    // in-app /api/mcp/* routes are protected by OMNIMAIL_API_TOKEN so an MCP
+    // agent holding the MCP token cannot approve its own HITL drafts.
+    app.use('/mcp', (req, res, next) => {
       const auth = req.headers.authorization || '';
       const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
       const headerToken = typeof req.headers['x-mcp-token'] === 'string' ? req.headers['x-mcp-token'] : '';
-      if (bearer === mcpToken || headerToken === mcpToken) {
+      if (tokenEquals(mcpToken, bearer) || tokenEquals(mcpToken, headerToken)) {
         next();
         return;
       }

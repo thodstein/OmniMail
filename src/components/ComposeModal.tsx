@@ -143,6 +143,22 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const draftSessionIdRef = useRef<string>(`draft_compose_${Date.now()}`);
+  const onAutoSaveDraftRef = useRef(onAutoSaveDraft);
+  const draftSnapshotRef = useRef({ toInput: '', subject: '', bodyText: '', selectedAccountId: activeAccount.id });
+
+  useEffect(() => {
+    onAutoSaveDraftRef.current = onAutoSaveDraft;
+  }, [onAutoSaveDraft]);
+
+  useEffect(() => {
+    draftSnapshotRef.current = { toInput, subject, bodyText, selectedAccountId };
+  }, [toInput, subject, bodyText, selectedAccountId]);
+
+  useEffect(() => {
+    if (isOpen) {
+      draftSessionIdRef.current = `draft_compose_${Date.now()}`;
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen && recognitionRef.current) {
@@ -226,34 +242,31 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     activeAccount.id,
   ]);
 
-  // Draft auto-save every 5s: localStorage mirror + encrypted vault draft.
+  // Stable 5s interval: latest field values and callback are read from refs so
+  // typing does not reset the timer or spawn duplicate vault drafts.
   useEffect(() => {
     if (!isOpen) return;
-    draftSessionIdRef.current = `draft_compose_${Date.now()}`;
     const interval = setInterval(() => {
-      if (toInput || subject || bodyText) {
-        try {
-          localStorage.setItem(
-            DRAFT_STORAGE_KEY,
-            JSON.stringify({ toInput, subject, bodyText, selectedAccountId })
-          );
-          setDraftSavedTime(
-            new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-          );
-        } catch {
-          // localStorage unavailable: vault autosave below still runs.
-        }
-        onAutoSaveDraft?.({
-          draftId: draftSessionIdRef.current,
-          accountId: selectedAccountId,
-          to: toInput.split(',').map((s) => s.trim()).filter(Boolean),
-          subject: subject || '(No Subject)',
-          bodyPlain: bodyText,
-        });
+      const snapshot = draftSnapshotRef.current;
+      if (!snapshot.toInput && !snapshot.subject && !snapshot.bodyText) return;
+      try {
+        localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(snapshot));
+        setDraftSavedTime(
+          new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        );
+      } catch {
+        // localStorage unavailable: vault autosave below still runs.
       }
+      onAutoSaveDraftRef.current?.({
+        draftId: draftSessionIdRef.current,
+        accountId: snapshot.selectedAccountId,
+        to: snapshot.toInput.split(',').map((s) => s.trim()).filter(Boolean),
+        subject: snapshot.subject || '(No Subject)',
+        bodyPlain: snapshot.bodyText,
+      });
     }, 5000);
     return () => clearInterval(interval);
-  }, [isOpen, toInput, subject, bodyText, selectedAccountId, onAutoSaveDraft]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -521,6 +534,14 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       return;
     }
     setValidationError(null);
+
+    const unreadableAttachments = attachments.filter((a) => !a.contentBase64);
+    if (unreadableAttachments.length > 0) {
+      setValidationError(
+        `Cannot attach ${unreadableAttachments.map((a) => a.name).join(', ')}: file data was unavailable (shared files over 10 MB or unreadable by Android are skipped).`
+      );
+      return;
+    }
 
     const attachmentCheck = checkForgottenAttachments(bodyText, attachments.length);
     if (attachmentCheck.hasForgottenAttachment) {

@@ -56,4 +56,24 @@ test('imapSyncState: update keeps max UID and resets on UIDVALIDITY change', () 
   });
   assert.equal(reset.INBOX.uidValidity, 99);
   assert.equal(reset.INBOX.lastUid, 9);
+
+  // UIDVALIDITY reset must discard the old high cursor even if a large UID
+  // was seen before (regression: previously lastUid stayed at 100).
+  const highCursor: FolderSyncStates = {
+    INBOX: { folder: 'INBOX', uidValidity: 10, lastUid: 115, syncedAt: '' },
+  };
+  const afterReset = updateFolderSyncState(highCursor, {
+    folder: 'INBOX',
+    uidValidity: 99,
+    fetchedUids: [1, 10],
+  });
+  assert.equal(afterReset.INBOX.lastUid, 10);
+
+  const withSkipped = updateFolderSyncState(initial, {
+    folder: 'INBOX',
+    uidValidity: 10,
+    fetchedUids: [101],
+    skippedUids: [120],
+  });
+  assert.equal(withSkipped.INBOX.lastUid, 120);
 });

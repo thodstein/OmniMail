@@ -121,6 +121,23 @@ async function idbDelete(storeName: string, key: string): Promise<void> {
   });
 }
 
+async function idbReplaceRecordsAndMeta(records: EncryptedRecordRow[], meta: VaultMetaRecord): Promise<void> {
+  const db = await openVaultDb();
+  await new Promise<void>((resolve, reject) => {
+    // Single readwrite transaction over both stores: either every re-encrypted
+    // record and the new key metadata commit together, or nothing changes.
+    const tx = db.transaction([STORE_RECORDS, STORE_META], 'readwrite');
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Vault re-encryption transaction failed.'));
+    tx.onabort = () => reject(tx.error || new Error('Vault re-encryption transaction aborted.'));
+    const recordsStore = tx.objectStore(STORE_RECORDS);
+    for (const record of records) {
+      recordsStore.put(record);
+    }
+    tx.objectStore(STORE_META).put(meta);
+  });
+}
+
 async function getDeviceSecret(): Promise<{ secret: string; source: 'os-keystore' | 'device-key' }> {
   const bridge = typeof window !== 'undefined' ? window.omnimailUpdater?.keystore : undefined;
   if (bridge?.getOrCreateSecret) {
@@ -177,22 +194,36 @@ async function createMetaForSecret(
   return { meta, key };
 }
 
-async function reencryptAllRecords(oldKey: CryptoKey, newKey: CryptoKey): Promise<void> {
+async function prepareReencryptedRows(
+  oldKey: CryptoKey,
+  newKey: CryptoKey,
+  extraSlices?: Record<string, unknown>
+): Promise<EncryptedRecordRow[]> {
   const rows = await idbGetAll<EncryptedRecordRow>(STORE_RECORDS);
-  const updated: EncryptedRecordRow[] = [];
+  const byId = new Map<string, EncryptedRecordRow>();
+  const updatedAt = new Date().toISOString();
   for (const row of rows) {
     const value = await decryptWithKey<unknown>(oldKey, row.ivB64, row.cipherB64);
     const encrypted = await encryptWithKey(newKey, value);
-    updated.push({
+    byId.set(row.id, {
       id: row.id,
       ivB64: encrypted.ivB64,
       cipherB64: encrypted.cipherB64,
-      updatedAt: new Date().toISOString(),
+      updatedAt,
     });
   }
-  for (const row of updated) {
-    await idbPut<EncryptedRecordRow>(STORE_RECORDS, row);
+  if (extraSlices && typeof extraSlices === 'object') {
+    for (const [sliceId, value] of Object.entries(extraSlices)) {
+      const encrypted = await encryptWithKey(newKey, value);
+      byId.set(sliceId, {
+        id: sliceId,
+        ivB64: encrypted.ivB64,
+        cipherB64: encrypted.cipherB64,
+        updatedAt,
+      });
+    }
   }
+  return Array.from(byId.values());
 }
 
 async function migrateLegacyVault(meta: VaultMetaRecord): Promise<boolean> {
@@ -212,8 +243,8 @@ async function migrateLegacyVault(meta: VaultMetaRecord): Promise<boolean> {
   const { secret, source } = await getDeviceSecret();
   const { meta: newMeta, key: newKey } = await createMetaForSecret(secret, source, false, 60_000);
   newMeta.schemaVersion = meta.schemaVersion;
-  await reencryptAllRecords(legacyKey, newKey);
-  await idbPut<VaultMetaRecord>(STORE_META, newMeta);
+  const reencrypted = await prepareReencryptedRows(legacyKey, newKey);
+  await idbReplaceRecordsAndMeta(reencrypted, newMeta);
   activeRamKey = newKey;
   return true;
 }
@@ -363,6 +394,10 @@ export async function unlockVaultWithPassphrase(passphrase: string): Promise<boo
     }
 
     const source = meta.keySource ?? 'legacy';
+    if (source === 'legacy' && !meta.hasCustomPassphrase) {
+      // The legacy hardcoded passphrase must never be accepted as a user passphrase.
+      return false;
+    }
     const passphraseVault = meta.hasCustomPassphrase || source === 'passphrase' || source === 'legacy';
     if (!passphraseVault) {
       // Device-key vaults are unlocked automatically; an arbitrary passphrase must not unlock them.
@@ -393,24 +428,23 @@ export async function setVaultCustomPassphrase(
   newPassphrase: string,
   currentSnapshot?: Record<string, unknown>
 ): Promise<void> {
-  if (newPassphrase.length < 8) {
+  const cleanPassphrase = String(newPassphrase ?? '').trim();
+  if (cleanPassphrase.length < 8) {
     throw new Error('Passphrase must be at least 8 characters.');
   }
   if (!activeRamKey) {
     throw new Error('Vault is locked.');
   }
   const { meta: newMeta, key: newKey } = await createMetaForSecret(
-    newPassphrase,
+    cleanPassphrase,
     'passphrase',
     true,
     120_000
   );
-  await reencryptAllRecords(activeRamKey, newKey);
-  await idbPut<VaultMetaRecord>(STORE_META, newMeta);
+  const oldKey = activeRamKey;
+  const reencrypted = await prepareReencryptedRows(oldKey, newKey, currentSnapshot);
+  await idbReplaceRecordsAndMeta(reencrypted, newMeta);
   activeRamKey = newKey;
-  if (currentSnapshot && typeof currentSnapshot === 'object') {
-    await saveVaultSnapshot(currentSnapshot);
-  }
 }
 
 export function zeroizeVaultMemory(): void {
@@ -460,7 +494,7 @@ export async function exportVaultBackup(passphrase: string): Promise<string> {
     const value = await decryptWithKey<unknown>(activeRamKey, row.ivB64, row.cipherB64);
     slices[row.id] = value;
   }
-  return createVaultBackup(slices, passphrase);
+  return createVaultBackup(slices, passphrase, Date.now(), CURRENT_VAULT_SCHEMA_VERSION);
 }
 
 export async function importVaultBackup(
@@ -471,6 +505,11 @@ export async function importVaultBackup(
     throw new Error('Vault is locked. Unlock it before importing a backup.');
   }
   const backup = await parseVaultBackup(backupJson, passphrase);
+  if (backup.schemaVersion > CURRENT_VAULT_SCHEMA_VERSION) {
+    throw new Error(
+      `Backup schema v${backup.schemaVersion} is newer than this app supports (v${CURRENT_VAULT_SCHEMA_VERSION}).`
+    );
+  }
   const entries = Object.entries(backup.slices).filter(
     ([key]) => /^[a-zA-Z0-9_.-]{1,80}$/.test(key) && !key.startsWith(SNAPSHOT_PREFIX)
   );
@@ -485,7 +524,10 @@ export async function importVaultBackup(
     const existing = await loadVaultSlice(key);
     previous.set(key, existing);
     if (existing !== null) {
-      await saveVaultSlice(`${snapshotPrefix}${key}`, existing);
+      const snapshotSaved = await saveVaultSlice(`${snapshotPrefix}${key}`, existing);
+      if (!snapshotSaved) {
+        throw new Error(`Unable to save pre-import snapshot for slice ${key}; import aborted.`);
+      }
     }
   }
 
@@ -509,6 +551,15 @@ export async function importVaultBackup(
     throw err;
   }
 
+  // Imported slices may come from an older schema: run migrations from the backup version.
+  const metaAfterImport = await getMeta();
+  if (metaAfterImport) {
+    await idbPut<VaultMetaRecord>(STORE_META, {
+      ...metaAfterImport,
+      schemaVersion: Math.min(backup.schemaVersion, CURRENT_VAULT_SCHEMA_VERSION),
+      updatedAt: new Date().toISOString(),
+    });
+  }
   await runMigrationsAfterUnlock();
   return { importedSlices: entries.length, snapshotPrefix };
 }

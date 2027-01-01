@@ -40,8 +40,21 @@ interface AndroidIntentBridge {
   enqueueApkDownload?: (url: string, filename: string) => void;
 }
 
+/** Only GitHub release hosts may serve update APKs to the native downloader. */
+export function isAllowedApkDownloadUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'github.com' || host.endsWith('.github.com') || host.endsWith('.githubusercontent.com');
+  } catch {
+    return false;
+  }
+}
+
 /** Starts the native Android DownloadManager for an APK update; false on web/desktop. */
 export function enqueueAndroidApkDownload(url: string, filename: string): boolean {
+  if (!isAllowedApkDownloadUrl(url)) return false;
   try {
     const bridge = typeof window !== 'undefined' ? window.OmniMailAndroid : undefined;
     if (bridge && typeof bridge.enqueueApkDownload === 'function') {

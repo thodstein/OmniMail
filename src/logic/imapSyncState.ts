@@ -60,15 +60,23 @@ export function updateFolderSyncState(
     folder: string;
     uidValidity: number;
     fetchedUids: number[];
-    previousLastUid?: number;
+    /** UIDs deliberately skipped by the size cap; the cursor advances past them. */
+    skippedUids?: number[];
     nowIso?: string;
   }
 ): FolderSyncStates {
-  const { folder, uidValidity, fetchedUids } = params;
+  const { folder, uidValidity, fetchedUids, skippedUids = [] } = params;
   const previous = states[folder];
-  const previousUidValid = previous && previous.uidValidity === uidValidity ? previous.lastUid : params.previousLastUid ?? 0;
-  const maxFetched = fetchedUids.reduce((max, uid) => (Number.isFinite(uid) && uid > max ? uid : max), 0);
-  const lastUid = Math.max(previousUidValid || 0, maxFetched);
+  // Only keep the previous cursor when UIDVALIDITY still matches the server.
+  // After a UIDVALIDITY reset old UIDs are meaningless and must not monkey-patch
+  // the new sequence (otherwise new low-UID mail would be skipped forever).
+  const sameValidity = Boolean(previous && uidValidity > 0 && previous.uidValidity === uidValidity);
+  const baseLastUid = sameValidity && previous ? previous.lastUid : 0;
+  const maxSeen = [...fetchedUids, ...skippedUids].reduce(
+    (max, uid) => (Number.isFinite(uid) && uid > max ? uid : max),
+    0
+  );
+  const lastUid = Math.max(baseLastUid, maxSeen);
   return {
     ...states,
     [folder]: {

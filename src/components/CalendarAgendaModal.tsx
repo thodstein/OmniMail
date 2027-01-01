@@ -148,6 +148,10 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.ok) throw new Error(json.error || `CalDAV ${action} failed.`);
+      if (action === 'delete' && json.deleted === false) {
+        onNotify(`CalDAV: "${event.title}" was already absent on the server (no item at expected UID path).`);
+        return;
+      }
       onNotify(`CalDAV ${action === 'upsert' ? 'saved' : 'deleted'} "${event.title}".`);
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : 'CalDAV write failed.');

@@ -209,6 +209,12 @@ test('server integration: headers, CORS, validation, outbox worker, P2P auth, MC
     });
     assert.equal(preflight.status, 204);
     assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://localhost');
+    const evilPreflight = await fetch(`${server.base}/api/mail/outbox`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'POST' },
+    });
+    assert.equal(evilPreflight.status, 204);
+    assert.equal(evilPreflight.headers.get('access-control-allow-origin'), null);
 
     // SSRF/private host rejection on mail + SMTP routes
     const blockedSync = await fetch(`${server.base}/api/mail/imap/sync`, {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseAndroidIntentJson, parseMailtoUrl } from './nativeIntents.ts';
+import { isAllowedApkDownloadUrl, parseAndroidIntentJson, parseMailtoUrl } from './nativeIntents.ts';
 
 test('nativeIntents: parses Android mailto VIEW/launch URL JSON', () => {
   const intent = parseAndroidIntentJson(
@@ -54,4 +54,14 @@ test('nativeIntents: parses opened .eml payload and rejects malformed input', ()
   assert.equal(parseAndroidIntentJson('not-json'), null);
   assert.equal(parseAndroidIntentJson('{}'), null);
   assert.equal(parseAndroidIntentJson(JSON.stringify({ action: 'android.intent.action.VIEW' })), null);
+});
+
+test('nativeIntents: APK download URL allowlist only accepts GitHub release hosts', () => {
+  assert.equal(isAllowedApkDownloadUrl('https://github.com/thodstein/OmniMail/releases/download/v2.7.0/OmniMail.apk'), true);
+  assert.equal(isAllowedApkDownloadUrl('https://objects.githubusercontent.com/assets/OmniMail.apk'), true);
+  assert.equal(isAllowedApkDownloadUrl('https://release-assets.githubusercontent.com/asset.apk'), true);
+  assert.equal(isAllowedApkDownloadUrl('http://github.com/file.apk'), false);
+  assert.equal(isAllowedApkDownloadUrl('https://evil.example/OmniMail.apk'), false);
+  assert.equal(isAllowedApkDownloadUrl('https://github.com.evil.example/file.apk'), false);
+  assert.equal(isAllowedApkDownloadUrl('not-a-url'), false);
 });
