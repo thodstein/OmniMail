@@ -193,7 +193,7 @@ jobs:
           yes | "$SDKMANAGER" "platform-tools" > /dev/null 2>&1 || true
 
       - name: Download built web bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omnimail-web-dist
           path: dist
@@ -285,13 +285,13 @@ jobs:
           node-version: 24
 
       - name: Download built web bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omnimail-web-dist
           path: dist
 
       - name: Download embedded server bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omnimail-server-dist
           path: dist-server
@@ -336,7 +336,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true
