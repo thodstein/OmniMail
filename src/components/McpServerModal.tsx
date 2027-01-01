@@ -21,7 +21,7 @@ interface McpServerModalProps {
 }
 
 interface McpToolMeta {
-  id: 'search' | 'summarize' | 'deadlines' | 'draft';
+  id: 'search' | 'summarize' | 'deadlines' | 'draft' | 'drafts';
   name: string;
   description: string;
   requiresApproval: boolean;
@@ -32,7 +32,7 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
   onClose,
   emails,
 }) => {
-  const [selectedTool, setSelectedTool] = useState<'search' | 'summarize' | 'deadlines' | 'draft'>('search');
+  const [selectedTool, setSelectedTool] = useState<'search' | 'summarize' | 'deadlines' | 'draft' | 'drafts'>('search');
   const [queryInput, setQueryInput] = useState('');
   const [threadIdInput, setThreadIdInput] = useState('');
   const [draftTo, setDraftTo] = useState('');
@@ -76,6 +76,37 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
   const [isSyncingCtx, setIsSyncingCtx] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copiedConfig, setCopiedConfig] = useState(false);
+  const [drafts, setDrafts] = useState<
+    Array<{ id: string; to: string; subject: string; body: string; createdAt: string; status: string }>
+  >([]);
+  const [draftsBusy, setDraftsBusy] = useState(false);
+
+  const loadDrafts = async () => {
+    try {
+      const res = await apiFetch('/api/mcp/drafts');
+      const json = (await res.json()) as {
+        ok?: boolean;
+        drafts?: Array<{ id: string; to: string; subject: string; body: string; createdAt: string; status: string }>;
+      };
+      if (res.ok && json.ok && Array.isArray(json.drafts)) setDrafts(json.drafts);
+    } catch {
+      // Offline / server unavailable.
+    }
+  };
+
+  const decideDraft = async (id: string, decision: 'approve' | 'reject') => {
+    setDraftsBusy(true);
+    try {
+      const res = await apiFetch(`/api/mcp/drafts/${encodeURIComponent(id)}/${decision}`, { method: 'POST' });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || `Draft ${decision} failed.`);
+      await loadDrafts();
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : `Draft ${decision} failed.`);
+    } finally {
+      setDraftsBusy(false);
+    }
+  };
 
   const compactEmails = emails.slice(0, 150).map((e) => ({
     id: e.id,
@@ -148,6 +179,7 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
       })
       .catch(() => {});
     void syncContextToServer();
+    void loadDrafts();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, emails.length]);
 
@@ -188,6 +220,9 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
         throw new Error(json.error || `MCP server error (HTTP ${res.status})`);
       }
       setToolResult(json.result);
+      if (selectedTool === 'draft') {
+        await loadDrafts();
+      }
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to execute MCP tool.');
     } finally {
@@ -221,7 +256,7 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
       <div className="w-full max-w-3xl bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="p-4 border-b border-slate-800 flex items-center justify-between">
@@ -417,6 +452,69 @@ export const McpServerModal: React.FC<McpServerModalProps> = ({
               <pre className="p-3 text-xs font-mono text-slate-300 overflow-x-auto max-h-64 leading-relaxed">
                 {JSON.stringify(toolResult, null, 2)}
               </pre>
+            </div>
+          )}
+
+          {/* Human-in-the-Loop draft queue */}
+          {drafts.length > 0 && (
+            <div className="rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
+              <div className="h-8 bg-slate-900 border-b border-slate-800 px-3 flex items-center justify-between text-xs text-slate-400">
+                <span className="font-mono text-[11px] text-indigo-300">
+                  Draft approval queue ({drafts.filter((d) => d.status === 'pending_approval').length} pending)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void loadDrafts()}
+                  className="flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Refresh
+                </button>
+              </div>
+              <div className="divide-y divide-slate-800 max-h-52 overflow-y-auto">
+                {drafts.slice(0, 8).map((draft) => (
+                  <div key={draft.id} className="p-3 text-[11px] space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-100 truncate">{draft.subject}</div>
+                        <div className="font-mono text-[10px] text-slate-500 truncate">To: {draft.to}</div>
+                      </div>
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-mono text-[10px] uppercase border ${
+                          draft.status === 'approved'
+                            ? 'bg-emerald-950 text-emerald-300 border-emerald-700/50'
+                            : draft.status === 'rejected'
+                            ? 'bg-red-950 text-red-300 border-red-700/50'
+                            : 'bg-amber-950 text-amber-300 border-amber-700/50'
+                        }`}
+                      >
+                        {draft.status.replace('_', ' ')}
+                      </span>
+                    </div>
+                    <div className="text-slate-400 line-clamp-2">{draft.body}</div>
+                    {draft.status === 'pending_approval' && (
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={draftsBusy}
+                          onClick={() => void decideDraft(draft.id, 'approve')}
+                          className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={draftsBusy}
+                          onClick={() => void decideDraft(draft.id, 'reject')}
+                          className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-semibold"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

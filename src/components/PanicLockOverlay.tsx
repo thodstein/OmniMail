@@ -29,7 +29,7 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
     setChecking(true);
     setError(null);
     try {
-      if (onAttemptPassphrase && customPassphraseEnabled) {
+      if (customPassphraseEnabled && onAttemptPassphrase) {
         const ok = await onAttemptPassphrase(passphrase);
         if (ok) {
           setPassphrase('');
@@ -40,12 +40,9 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
         return;
       }
 
-      if (passphrase === 'omnicore' || passphrase === 'password' || passphrase.length >= 4) {
-        setPassphrase('');
-        onUnlock();
-      } else {
-        setError('Invalid passphrase. Default demo passphrase is "omnicore".');
-      }
+      // Device-key vaults (DPAPI / local device key) unlock without a user passphrase.
+      setPassphrase('');
+      onUnlock();
     } finally {
       setChecking(false);
     }
@@ -79,7 +76,7 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#070a10] select-none text-slate-100">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#070a10] select-none text-slate-100">
       <div className="w-full max-w-md p-8 rounded-2xl bg-slate-900/90 border border-slate-800 shadow-2xl text-center space-y-6">
         <div className="w-16 h-16 rounded-2xl bg-red-950/80 border border-red-700/60 flex items-center justify-center text-red-400 mx-auto shadow-lg shadow-red-950/50">
           <Lock className="w-8 h-8" />
@@ -98,19 +95,25 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
         </div>
 
         <form onSubmit={handleAttemptUnlock} className="space-y-3">
-          <div className="relative">
-            <input
-              type="password"
-              placeholder={customPassphraseEnabled ? 'Enter Master Vault Passphrase' : 'Enter Master Passphrase (e.g. omnicore)'}
-              value={passphrase}
-              onChange={(e) => {
-                setPassphrase(e.target.value);
-                setError(null);
-              }}
-              autoFocus
-              className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-lg px-4 py-2.5 text-sm text-center font-mono outline-none text-white placeholder-slate-600 transition-colors"
-            />
-          </div>
+          {customPassphraseEnabled ? (
+            <div className="relative">
+              <input
+                type="password"
+                placeholder="Enter Master Vault Passphrase"
+                value={passphrase}
+                onChange={(e) => {
+                  setPassphrase(e.target.value);
+                  setError(null);
+                }}
+                autoFocus
+                className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-lg px-4 py-2.5 text-sm text-center font-mono outline-none text-white placeholder-slate-600 transition-colors"
+              />
+            </div>
+          ) : (
+            <p className="text-xs text-slate-400">
+              Device vault key is protected by the OS keystore on this device — unlock to derive the vault key again.
+            </p>
+          )}
 
           {error && (
             <p className="text-xs text-red-400 font-mono">
@@ -125,7 +128,13 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
               className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold text-xs transition-all shadow-md active:scale-95"
             >
               <KeyRound className="w-4 h-4" />
-              <span>{checking ? 'Verifying...' : 'Unlock Vault'}</span>
+              <span>
+                {checking
+                  ? 'Verifying...'
+                  : customPassphraseEnabled
+                  ? 'Unlock Vault'
+                  : 'Unlock with Device Key'}
+              </span>
             </button>
 
             <button
@@ -149,7 +158,7 @@ export const PanicLockOverlay: React.FC<PanicLockOverlayProps> = ({
             ? 'PBKDF2-SHA256 (120,000 iterations) master passphrase active.'
             : enrolledPasskey
             ? `WebAuthn Passkey enrolled (${enrolledPasskey.label}) · click Fingerprint to verify.`
-            : <>Hint: type <strong className="text-slate-300">omnicore</strong> or click the fingerprint icon.</>}
+            : 'Device vault key protected by the OS keystore where available (DPAPI / device key).'}
         </div>
       </div>
     </div>

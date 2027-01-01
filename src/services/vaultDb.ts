@@ -2,6 +2,13 @@
  * Local-First Encrypted IndexedDB Vault Storage
  * Persists OmniMail state locally in encrypted AES-256-GCM records inside IndexedDB,
  * keeping decrypted keys exclusively in RAM so Panic Lock zeroizes access immediately.
+ *
+ * Key hierarchy:
+ *  - New vaults use a random per-device secret stored through the Electron
+ *    safeStorage bridge (DPAPI on Windows) when available, otherwise a random
+ *    device key in localStorage. The legacy hardcoded passphrase is removed:
+ *    existing legacy vaults are transparently re-encrypted on first unlock.
+ *  - Optional user passphrases derive the vault key directly with PBKDF2.
  */
 
 import {
@@ -12,11 +19,19 @@ import {
   encryptWithKey,
   randomBytes,
 } from '../logic/vaultCrypto';
+import {
+  CURRENT_VAULT_SCHEMA_VERSION,
+  runVaultMigrations,
+  type VaultMigrationContext,
+} from '../logic/vaultMigrations';
+import { createVaultBackup, parseVaultBackup } from '../logic/vaultBackup';
 
 const DB_NAME = 'omnimail_sovereign_vault_v2';
 const DB_VERSION = 1;
 const STORE_META = 'vault_meta';
 const STORE_RECORDS = 'vault_records';
+
+type VaultKeySource = 'legacy' | 'os-keystore' | 'device-key' | 'passphrase';
 
 interface VaultMetaRecord {
   id: 'primary';
@@ -25,6 +40,8 @@ interface VaultMetaRecord {
   verifierIvB64: string;
   verifierCipherB64: string;
   hasCustomPassphrase: boolean;
+  keySource?: VaultKeySource;
+  schemaVersion?: number;
   updatedAt: string;
 }
 
@@ -35,10 +52,13 @@ interface EncryptedRecordRow {
   updatedAt: string;
 }
 
-const DEFAULT_DEMO_PASSPHRASE = 'omnicore-default-vault';
+const LEGACY_DEFAULT_PASSPHRASE = 'omnicore-default-vault';
+const DEVICE_KEY_STORAGE = 'omnimail_device_key_v1';
 const VERIFIER_MAGIC = 'OMNIMAIL_VAULT_OK_V2';
+const SNAPSHOT_PREFIX = 'snapshot:';
 
 let activeRamKey: CryptoKey | null = null;
+let lastMigrationError: string | null = null;
 
 function openVaultDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -71,6 +91,16 @@ async function idbGet<T>(storeName: string, key: string): Promise<T | null> {
   });
 }
 
+async function idbGetAll<T>(storeName: string): Promise<T[]> {
+  const db = await openVaultDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => resolve((req.result as T[]) ?? []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
 async function idbPut<T>(storeName: string, value: T): Promise<void> {
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
@@ -81,99 +111,277 @@ async function idbPut<T>(storeName: string, value: T): Promise<void> {
   });
 }
 
+async function idbDelete(storeName: string, key: string): Promise<void> {
+  const db = await openVaultDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const req = tx.objectStore(storeName).delete(key);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function getDeviceSecret(): Promise<{ secret: string; source: 'os-keystore' | 'device-key' }> {
+  const bridge = typeof window !== 'undefined' ? window.omnimailUpdater?.keystore : undefined;
+  if (bridge?.getOrCreateSecret) {
+    try {
+      const result = await bridge.getOrCreateSecret();
+      if (result?.available && typeof result.secret === 'string' && result.secret.length >= 32) {
+        return { secret: result.secret, source: 'os-keystore' };
+      }
+    } catch {
+      // Electron keystore unavailable (e.g. headless CI) — fall through.
+    }
+  }
+  if (typeof localStorage !== 'undefined') {
+    const existing = localStorage.getItem(DEVICE_KEY_STORAGE);
+    if (existing && existing.length >= 32) {
+      return { secret: existing, source: 'device-key' };
+    }
+    const generated = bytesToBase64(randomBytes(32));
+    localStorage.setItem(DEVICE_KEY_STORAGE, generated);
+    return { secret: generated, source: 'device-key' };
+  }
+  throw new Error('No secure local storage is available for the vault device key.');
+}
+
+async function verifyKey(key: CryptoKey, meta: VaultMetaRecord): Promise<boolean> {
+  try {
+    const decoded = await decryptWithKey<{ magic?: string }>(key, meta.verifierIvB64, meta.verifierCipherB64);
+    return decoded.magic === VERIFIER_MAGIC;
+  } catch {
+    return false;
+  }
+}
+
+async function createMetaForSecret(
+  secret: string,
+  source: VaultKeySource,
+  hasCustomPassphrase: boolean,
+  iterations = 60_000
+): Promise<{ meta: VaultMetaRecord; key: CryptoKey }> {
+  const salt = randomBytes(16);
+  const key = await deriveAesKeyFromPassphrase(secret, salt, iterations);
+  const verifier = await encryptWithKey(key, { magic: VERIFIER_MAGIC });
+  const meta: VaultMetaRecord = {
+    id: 'primary',
+    saltB64: bytesToBase64(salt),
+    iterations,
+    verifierIvB64: verifier.ivB64,
+    verifierCipherB64: verifier.cipherB64,
+    hasCustomPassphrase,
+    keySource: source,
+    schemaVersion: CURRENT_VAULT_SCHEMA_VERSION,
+    updatedAt: new Date().toISOString(),
+  };
+  return { meta, key };
+}
+
+async function reencryptAllRecords(oldKey: CryptoKey, newKey: CryptoKey): Promise<void> {
+  const rows = await idbGetAll<EncryptedRecordRow>(STORE_RECORDS);
+  const updated: EncryptedRecordRow[] = [];
+  for (const row of rows) {
+    const value = await decryptWithKey<unknown>(oldKey, row.ivB64, row.cipherB64);
+    const encrypted = await encryptWithKey(newKey, value);
+    updated.push({
+      id: row.id,
+      ivB64: encrypted.ivB64,
+      cipherB64: encrypted.cipherB64,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  for (const row of updated) {
+    await idbPut<EncryptedRecordRow>(STORE_RECORDS, row);
+  }
+}
+
+async function migrateLegacyVault(meta: VaultMetaRecord): Promise<boolean> {
+  if (meta.hasCustomPassphrase) {
+    await idbPut<VaultMetaRecord>(STORE_META, {
+      ...meta,
+      keySource: 'passphrase',
+      updatedAt: new Date().toISOString(),
+    });
+    return false;
+  }
+  const salt = base64ToBytes(meta.saltB64);
+  const legacyKey = await deriveAesKeyFromPassphrase(LEGACY_DEFAULT_PASSPHRASE, salt, meta.iterations || 60_000);
+  if (!(await verifyKey(legacyKey, meta))) {
+    return false;
+  }
+  const { secret, source } = await getDeviceSecret();
+  const { meta: newMeta, key: newKey } = await createMetaForSecret(secret, source, false, 60_000);
+  newMeta.schemaVersion = meta.schemaVersion;
+  await reencryptAllRecords(legacyKey, newKey);
+  await idbPut<VaultMetaRecord>(STORE_META, newMeta);
+  activeRamKey = newKey;
+  return true;
+}
+
+async function getMeta(): Promise<VaultMetaRecord | null> {
+  return idbGet<VaultMetaRecord>(STORE_META, 'primary');
+}
+
+function buildMigrationContext(): VaultMigrationContext {
+  return {
+    async getSchemaVersion(): Promise<number> {
+      const meta = await getMeta();
+      return meta?.schemaVersion ?? 0;
+    },
+    async setSchemaVersion(version: number): Promise<void> {
+      const meta = await getMeta();
+      if (!meta) throw new Error('Vault metadata missing.');
+      await idbPut<VaultMetaRecord>(STORE_META, {
+        ...meta,
+        schemaVersion: version,
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    async getSlice<T = unknown>(sliceId: string): Promise<T | null> {
+      return loadVaultSlice<T>(sliceId);
+    },
+    async setSlice(sliceId: string, value: unknown): Promise<void> {
+      const ok = await saveVaultSlice(sliceId, value);
+      if (!ok) throw new Error(`Unable to persist vault slice ${sliceId}.`);
+    },
+    async deleteSlice(sliceId: string): Promise<void> {
+      await idbDelete(STORE_RECORDS, sliceId);
+    },
+    async saveSnapshot(snapshotId: string, _sliceId: string, value: unknown): Promise<void> {
+      const ok = await saveVaultSlice(snapshotId, value);
+      if (!ok) throw new Error(`Unable to persist vault snapshot ${snapshotId}.`);
+    },
+  };
+}
+
+async function runMigrationsAfterUnlock(): Promise<void> {
+  if (!activeRamKey) return;
+  try {
+    await runVaultMigrations(buildMigrationContext());
+    lastMigrationError = null;
+  } catch (err: unknown) {
+    // The migration runner restores the pre-migration slices on failure, so the
+    // vault stays usable on the previous schema and the error is surfaced in status.
+    lastMigrationError = err instanceof Error ? err.message : 'Vault migration failed.';
+  }
+}
+
 export async function getVaultStatus(): Promise<{
   initialized: boolean;
   unlocked: boolean;
   hasCustomPassphrase: boolean;
+  schemaVersion: number;
+  keySource: VaultKeySource | null;
+  migrationError: string | null;
 }> {
   try {
-    const meta = await idbGet<VaultMetaRecord>(STORE_META, 'primary');
+    const meta = await getMeta();
     return {
       initialized: Boolean(meta),
       unlocked: Boolean(activeRamKey),
       hasCustomPassphrase: Boolean(meta?.hasCustomPassphrase),
+      schemaVersion: meta?.schemaVersion ?? 0,
+      keySource: meta?.keySource ?? (meta ? 'legacy' : null),
+      migrationError: lastMigrationError,
     };
   } catch {
-    return { initialized: false, unlocked: Boolean(activeRamKey), hasCustomPassphrase: false };
+    return {
+      initialized: false,
+      unlocked: Boolean(activeRamKey),
+      hasCustomPassphrase: false,
+      schemaVersion: 0,
+      keySource: null,
+      migrationError: lastMigrationError,
+    };
   }
 }
 
 export async function initOrAutoUnlockDefaultVault(): Promise<boolean> {
   try {
-    const meta = await idbGet<VaultMetaRecord>(STORE_META, 'primary');
+    const meta = await getMeta();
     if (!meta) {
-      const salt = randomBytes(16);
-      const key = await deriveAesKeyFromPassphrase(DEFAULT_DEMO_PASSPHRASE, salt, 60_000);
-      const verifier = await encryptWithKey(key, { magic: VERIFIER_MAGIC });
-      await idbPut<VaultMetaRecord>(STORE_META, {
-        id: 'primary',
-        saltB64: bytesToBase64(salt),
-        iterations: 60_000,
-        verifierIvB64: verifier.ivB64,
-        verifierCipherB64: verifier.cipherB64,
-        hasCustomPassphrase: false,
-        updatedAt: new Date().toISOString(),
-      });
+      const { secret, source } = await getDeviceSecret();
+      const { meta: newMeta, key } = await createMetaForSecret(secret, source, false, 60_000);
+      await idbPut<VaultMetaRecord>(STORE_META, newMeta);
       activeRamKey = key;
+      await runMigrationsAfterUnlock();
       return true;
     }
 
-    if (!meta.hasCustomPassphrase) {
-      const key = await deriveAesKeyFromPassphrase(
-        DEFAULT_DEMO_PASSPHRASE,
-        base64ToBytes(meta.saltB64),
-        meta.iterations
-      );
-      const decoded = await decryptWithKey<{ magic: string }>(
-        key,
-        meta.verifierIvB64,
-        meta.verifierCipherB64
-      );
-      if (decoded.magic === VERIFIER_MAGIC) {
-        activeRamKey = key;
+    const source = meta.keySource ?? 'legacy';
+    if (source === 'legacy') {
+      if (await migrateLegacyVault(meta)) {
+        await runMigrationsAfterUnlock();
         return true;
       }
+      return Boolean(activeRamKey);
     }
 
-    return Boolean(activeRamKey);
+    if (source === 'os-keystore' || source === 'device-key') {
+      if (activeRamKey) {
+        await runMigrationsAfterUnlock();
+        return true;
+      }
+      const { secret } = await getDeviceSecret();
+      const key = await deriveAesKeyFromPassphrase(secret, base64ToBytes(meta.saltB64), meta.iterations);
+      if (await verifyKey(key, meta)) {
+        activeRamKey = key;
+        await runMigrationsAfterUnlock();
+        return true;
+      }
+      return false;
+    }
+
+    // Passphrase-protected vault: requires explicit unlock.
+    if (activeRamKey) {
+      await runMigrationsAfterUnlock();
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
+}
+
+async function createVaultWithPassphrase(passphrase: string): Promise<boolean> {
+  const clean = passphrase.trim();
+  if (clean.length < 8) return false;
+  const { meta, key } = await createMetaForSecret(clean, 'passphrase', true, 120_000);
+  await idbPut<VaultMetaRecord>(STORE_META, meta);
+  activeRamKey = key;
+  await runMigrationsAfterUnlock();
+  return true;
 }
 
 export async function unlockVaultWithPassphrase(passphrase: string): Promise<boolean> {
   const clean = passphrase.trim();
   if (!clean) return false;
   try {
-    const meta = await idbGet<VaultMetaRecord>(STORE_META, 'primary');
+    const meta = await getMeta();
     if (!meta) {
-      return initOrAutoUnlockDefaultVault();
+      return createVaultWithPassphrase(clean);
     }
 
-    // Support both user-configured passphrase and default demo passphrase
-    const candidates = meta.hasCustomPassphrase
-      ? [clean, ...(clean === 'omnicore' ? [DEFAULT_DEMO_PASSPHRASE] : [])]
-      : [DEFAULT_DEMO_PASSPHRASE, clean];
+    const source = meta.keySource ?? 'legacy';
+    const passphraseVault = meta.hasCustomPassphrase || source === 'passphrase' || source === 'legacy';
+    if (!passphraseVault) {
+      // Device-key vaults are unlocked automatically; an arbitrary passphrase must not unlock them.
+      return false;
+    }
 
-    for (const candidate of candidates) {
-      try {
-        const key = await deriveAesKeyFromPassphrase(
-          candidate,
-          base64ToBytes(meta.saltB64),
-          meta.iterations
-        );
-        const decoded = await decryptWithKey<{ magic: string }>(
-          key,
-          meta.verifierIvB64,
-          meta.verifierCipherB64
-        );
-        if (decoded.magic === VERIFIER_MAGIC) {
-          activeRamKey = key;
-          return true;
-        }
-      } catch {
-        // try next candidate
+    const key = await deriveAesKeyFromPassphrase(clean, base64ToBytes(meta.saltB64), meta.iterations);
+    if (await verifyKey(key, meta)) {
+      activeRamKey = key;
+      if (source === 'legacy') {
+        await idbPut<VaultMetaRecord>(STORE_META, {
+          ...meta,
+          keySource: 'passphrase',
+          hasCustomPassphrase: true,
+          updatedAt: new Date().toISOString(),
+        });
       }
+      await runMigrationsAfterUnlock();
+      return true;
     }
     return false;
   } catch {
@@ -183,25 +391,26 @@ export async function unlockVaultWithPassphrase(passphrase: string): Promise<boo
 
 export async function setVaultCustomPassphrase(
   newPassphrase: string,
-  currentSnapshot: Record<string, unknown>
+  currentSnapshot?: Record<string, unknown>
 ): Promise<void> {
-  if (newPassphrase.length < 4) {
-    throw new Error('Passphrase must be at least 4 characters.');
+  if (newPassphrase.length < 8) {
+    throw new Error('Passphrase must be at least 8 characters.');
   }
-  const salt = randomBytes(16);
-  const newKey = await deriveAesKeyFromPassphrase(newPassphrase, salt, 120_000);
-  const verifier = await encryptWithKey(newKey, { magic: VERIFIER_MAGIC });
-  await idbPut<VaultMetaRecord>(STORE_META, {
-    id: 'primary',
-    saltB64: bytesToBase64(salt),
-    iterations: 120_000,
-    verifierIvB64: verifier.ivB64,
-    verifierCipherB64: verifier.cipherB64,
-    hasCustomPassphrase: true,
-    updatedAt: new Date().toISOString(),
-  });
+  if (!activeRamKey) {
+    throw new Error('Vault is locked.');
+  }
+  const { meta: newMeta, key: newKey } = await createMetaForSecret(
+    newPassphrase,
+    'passphrase',
+    true,
+    120_000
+  );
+  await reencryptAllRecords(activeRamKey, newKey);
+  await idbPut<VaultMetaRecord>(STORE_META, newMeta);
   activeRamKey = newKey;
-  await saveVaultSnapshot(currentSnapshot);
+  if (currentSnapshot && typeof currentSnapshot === 'object') {
+    await saveVaultSnapshot(currentSnapshot);
+  }
 }
 
 export function zeroizeVaultMemory(): void {
@@ -237,4 +446,69 @@ export async function loadVaultSlice<T>(sliceId: string): Promise<T | null> {
 
 export async function saveVaultSnapshot(snapshot: Record<string, unknown>): Promise<void> {
   await Promise.all(Object.entries(snapshot).map(([k, v]) => saveVaultSlice(k, v)));
+}
+
+export async function exportVaultBackup(passphrase: string): Promise<string> {
+  if (!activeRamKey) {
+    throw new Error('Vault is locked. Unlock it before exporting a backup.');
+  }
+  const rows = await idbGetAll<EncryptedRecordRow>(STORE_RECORDS);
+  const slices: Record<string, unknown> = {};
+  for (const row of rows) {
+    if (row.id.startsWith(SNAPSHOT_PREFIX)) continue;
+    if (!/^[a-zA-Z0-9_.-]{1,80}$/.test(row.id)) continue;
+    const value = await decryptWithKey<unknown>(activeRamKey, row.ivB64, row.cipherB64);
+    slices[row.id] = value;
+  }
+  return createVaultBackup(slices, passphrase);
+}
+
+export async function importVaultBackup(
+  backupJson: string,
+  passphrase: string
+): Promise<{ importedSlices: number; snapshotPrefix: string }> {
+  if (!activeRamKey) {
+    throw new Error('Vault is locked. Unlock it before importing a backup.');
+  }
+  const backup = await parseVaultBackup(backupJson, passphrase);
+  const entries = Object.entries(backup.slices).filter(
+    ([key]) => /^[a-zA-Z0-9_.-]{1,80}$/.test(key) && !key.startsWith(SNAPSHOT_PREFIX)
+  );
+  if (entries.length === 0) {
+    throw new Error('Backup contains no valid vault slices.');
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const snapshotPrefix = `snapshot:pre-import:${stamp}:`;
+  const previous = new Map<string, unknown | null>();
+  for (const [key] of entries) {
+    const existing = await loadVaultSlice(key);
+    previous.set(key, existing);
+    if (existing !== null) {
+      await saveVaultSlice(`${snapshotPrefix}${key}`, existing);
+    }
+  }
+
+  try {
+    for (const [key, value] of entries) {
+      const ok = await saveVaultSlice(key, value);
+      if (!ok) throw new Error(`Unable to write imported slice ${key}.`);
+    }
+  } catch (err) {
+    for (const [key, value] of previous.entries()) {
+      try {
+        if (value === null) {
+          await idbDelete(STORE_RECORDS, key);
+        } else {
+          await saveVaultSlice(key, value);
+        }
+      } catch {
+        // Best-effort rollback; the original error is rethrown below.
+      }
+    }
+    throw err;
+  }
+
+  await runMigrationsAfterUnlock();
+  return { importedSlices: entries.length, snapshotPrefix };
 }

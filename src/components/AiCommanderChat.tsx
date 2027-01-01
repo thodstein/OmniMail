@@ -1185,7 +1185,7 @@ export const AiCommanderChat: React.FC<AiCommanderChatProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/40">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-40 flex justify-end bg-slate-950/40">
       <div className="flex-1" onClick={onClose} aria-hidden="true" />
       <aside
         role="dialog"

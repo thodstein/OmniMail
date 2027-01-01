@@ -27,6 +27,7 @@ import {
   isValidGithubRepo,
 } from '../logic/releaseUpdater';
 import { PrivacyGateMode, runAiTask } from '../services/aiClient';
+import { enqueueAndroidApkDownload } from '../services/nativeIntents';
 
 export type UpdateCheckStatus =
   | 'idle'
@@ -89,6 +90,60 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
   const [checksumMap, setChecksumMap] = useState<Record<string, string> | null>(null);
   const [checksumLoading, setChecksumLoading] = useState(false);
   const [checksumError, setChecksumError] = useState<string | null>(null);
+  const [apkDownloading, setApkDownloading] = useState(false);
+  const [apkProgress, setApkProgress] = useState(0);
+  const [apkQueued, setApkQueued] = useState(false);
+  const [apkError, setApkError] = useState<string | null>(null);
+
+  const handleDownloadApk = async (url: string, version: string) => {
+    const filename = `OmniMail-${version}-android.apk`;
+    setApkQueued(false);
+    if (enqueueAndroidApkDownload(url, filename)) {
+      setApkQueued(true);
+      setApkProgress(100);
+      setApkError(null);
+      return;
+    }
+    setApkDownloading(true);
+    setApkProgress(0);
+    setApkError(null);
+    try {
+      const res = await fetch(url);
+      if (!res.ok || !res.body) {
+        throw new Error(`APK download failed (HTTP ${res.status}).`);
+      }
+      const total = Number(res.headers.get('content-length')) || 0;
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          received += value.length;
+          const pct = total > 0
+            ? Math.min(99, Math.round((received / total) * 100))
+            : Math.min(95, Math.round(received / (100 * 1024)));
+          setApkProgress(pct);
+        }
+      }
+      const blob = new Blob(chunks as BlobPart[], { type: 'application/vnd.android.package-archive' });
+      setApkProgress(100);
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `OmniMail-${version}-android.apk`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+    } catch (err: unknown) {
+      setApkError(err instanceof Error ? err.message : 'APK download failed.');
+    } finally {
+      setApkDownloading(false);
+    }
+  };
 
   React.useEffect(() => {
     setRepoInput(config.repo);
@@ -196,7 +251,7 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
       <div className="w-full max-w-2xl bg-slate-900 border border-slate-700 rounded-xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden text-slate-200">
         {/* Header */}
         <div className="h-12 px-4 border-b border-slate-800 flex items-center justify-between bg-slate-950 shrink-0">
@@ -487,15 +542,56 @@ export const ReleaseUpdaterModal: React.FC<ReleaseUpdaterModalProps> = ({
               {/* Platform Download Buttons */}
               <div className="flex flex-wrap gap-2">
                 {classified.androidApk && isSafeHttpsUrl(classified.androidApk.downloadUrl) && (
-                  <a
-                    href={classified.androidApk.downloadUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
-                  >
-                    <Smartphone className="w-3.5 h-3.5" />
-                    <span>Android APK ({formatBytesCompact(classified.androidApk.sizeBytes)})</span>
-                  </a>
+                  <div className="space-y-1">
+                    <button
+                      type="button"
+                      disabled={apkDownloading}
+                      onClick={() =>
+                        void handleDownloadApk(classified.androidApk!.downloadUrl, latest.version)
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold"
+                    >
+                      {apkDownloading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Smartphone className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {apkDownloading
+                          ? `Downloading APK… ${apkProgress}%`
+                          : `Android APK (${formatBytesCompact(classified.androidApk.sizeBytes)})`}
+                      </span>
+                    </button>
+                    {apkDownloading && (
+                      <div className="w-full h-1.5 rounded bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-500 transition-all"
+                          style={{ width: `${apkProgress}%` }}
+                        />
+                      </div>
+                    )}
+                    {apkError && (
+                      <div className="text-[11px] text-red-300 flex items-center gap-1.5">
+                        <span>{apkError}</span>
+                        <a
+                          href={classified.androidApk.downloadUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline"
+                        >
+                          Direct link
+                        </a>
+                      </div>
+                    )}
+                    {apkQueued && (
+                      <div className="text-[11px] text-emerald-300">
+                        Download started in Android notifications. Open it to install the update.
+                      </div>
+                    )}
+                    <div className="text-[10px] text-slate-500">
+                      After download, open the APK from Files or notification and allow install from OmniMail.
+                    </div>
+                  </div>
                 )}
                 {classified.windowsInstaller && isSafeHttpsUrl(classified.windowsInstaller.downloadUrl) && (
                   <a

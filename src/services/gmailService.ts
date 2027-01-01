@@ -281,17 +281,23 @@ export async function sendGmailMessage(
   params: {
     fromEmail: string;
     to: string[];
+    cc?: string[];
+    bcc?: string[];
     subject: string;
     textBody: string;
+    htmlBody?: string;
     isOpenPgpArmored?: boolean;
-    attachments?: Array<{ filename: string; contentType?: string; contentBase64: string }>;
+    attachments?: Array<{ filename: string; contentType?: string; contentBase64: string; cid?: string }>;
   }
 ): Promise<{ id: string }> {
   const raw = buildGmailRawMessage({
     fromEmail: params.fromEmail,
     to: params.to,
+    cc: params.cc,
+    bcc: params.bcc,
     subject: params.subject,
     textBody: params.textBody,
+    ...(params.htmlBody && !params.isOpenPgpArmored ? { htmlBody: params.htmlBody } : {}),
     attachments: params.attachments,
   });
   const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {

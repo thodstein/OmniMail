@@ -27,7 +27,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   if (!pendingAction) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
       <div
         role="dialog"
         aria-modal="true"

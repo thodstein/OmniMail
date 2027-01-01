@@ -33,19 +33,57 @@ export interface McpDraftItem {
   subject: string;
   body: string;
   createdAt: string;
-  status: 'pending_approval';
+  status: 'pending_approval' | 'approved' | 'rejected';
+  decidedAt?: string;
 }
 
 // Ephemeral in-memory mailbox snapshot (zero disk persistence, zero leaks)
 let mailboxSnapshot: McpMailSnapshot[] = [];
 let pendingDrafts: McpDraftItem[] = [];
+interface McpSessionContext {
+  emails: McpMailSnapshot[];
+  updatedAt: number;
+}
+const sessionSnapshots = new Map<string, McpSessionContext>();
+const MAX_SESSION_CONTEXTS = 50;
+
+function getSessionId(req: { headers?: Record<string, unknown>; body?: unknown; query?: Record<string, unknown> }): string {
+  const header = req.headers?.['x-omnimail-mcp-session'];
+  if (typeof header === 'string' && header.trim()) return header.trim().slice(0, 80);
+  const body = req.body as { sessionId?: unknown } | undefined;
+  if (body && typeof body.sessionId === 'string' && body.sessionId.trim()) {
+    return body.sessionId.trim().slice(0, 80);
+  }
+  const query = req.query as { sessionId?: unknown } | undefined;
+  if (query && typeof query.sessionId === 'string' && query.sessionId.trim()) {
+    return query.sessionId.trim().slice(0, 80);
+  }
+  return '';
+}
+
+function setSessionSnapshot(sessionId: string, emails: McpMailSnapshot[]): void {
+  const now = Date.now();
+  if (sessionSnapshots.size >= MAX_SESSION_CONTEXTS && !sessionSnapshots.has(sessionId)) {
+    const oldest = [...sessionSnapshots.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)[0];
+    if (oldest) sessionSnapshots.delete(oldest[0]);
+  }
+  sessionSnapshots.set(sessionId, { emails: emails.slice(0, 200), updatedAt: now });
+}
+
+function getSnapshotForSession(sessionId: string): McpMailSnapshot[] {
+  if (sessionId) {
+    const ctx = sessionSnapshots.get(sessionId);
+    if (ctx) return ctx.emails;
+  }
+  return mailboxSnapshot;
+}
 
 const DEADLINE_RE =
   /(\b\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2})?\b|\b\d{1,2}\.\d{1,2}\.\d{4}\b|\b\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-zа-я]*\b|\b(?:до|by|deadline|срок|рейс|flight|eta|встреча|meeting)\b[^.!?\n]{0,80})/gi;
 
-async function runSearchEmails(query: string, limit = 10) {
+async function runSearchEmails(query: string, limit = 10, snapshot: McpMailSnapshot[] = mailboxSnapshot) {
   const cleanQuery = query.trim();
-  if (!cleanQuery || mailboxSnapshot.length === 0) {
+  if (!cleanQuery || snapshot.length === 0) {
     return { status: 'success', tool: 'omnimail.search_emails', query: cleanQuery, total_matches: 0, results: [] };
   }
   const db = create({
@@ -59,7 +97,7 @@ async function runSearchEmails(query: string, limit = 10) {
   });
   await insertMultiple(
     db,
-    mailboxSnapshot.map((m) => ({
+    snapshot.map((m) => ({
       id: m.id,
       subject: m.subject || '',
       fromName: m.from?.name || '',
@@ -67,7 +105,7 @@ async function runSearchEmails(query: string, limit = 10) {
       body: (m.bodyPlain || m.previewSnippet || '').slice(0, 6000),
     }))
   );
-  const byId = new Map(mailboxSnapshot.map((m) => [m.id, m]));
+  const byId = new Map(snapshot.map((m) => [m.id, m]));
   const res = await search(db, {
     term: cleanQuery,
     properties: ['subject', 'fromName', 'fromEmail', 'body'],
@@ -98,7 +136,7 @@ async function runSearchEmails(query: string, limit = 10) {
       .split(/[^\p{L}\p{N}]+/u)
       .filter((t) => t.length >= 2);
     if (tokens.length > 0) {
-      results = mailboxSnapshot
+      results = snapshot
         .map((m) => {
           const subj = (m.subject || '').toLowerCase();
           const fromStr = `${m.from?.name || ''} ${m.from?.email || ''}`.toLowerCase();
@@ -130,19 +168,19 @@ async function runSearchEmails(query: string, limit = 10) {
     status: 'success',
     tool: 'omnimail.search_emails',
     query: cleanQuery,
-    indexed_emails: mailboxSnapshot.length,
+    indexed_emails: snapshot.length,
     total_matches: results.length,
     results,
   };
 }
 
-function runSummarizeThread(targetId?: string) {
+function runSummarizeThread(targetId?: string, snapshot: McpMailSnapshot[] = mailboxSnapshot) {
   const email =
-    (targetId && mailboxSnapshot.find((m) => m.id === targetId || m.threadId === targetId)) || mailboxSnapshot[0];
+    (targetId && snapshot.find((m) => m.id === targetId || m.threadId === targetId)) || snapshot[0];
   if (!email) {
     return { status: 'empty', tool: 'omnimail.summarize_thread', message: 'No emails loaded in MCP context yet.' };
   }
-  const threadMsgs = mailboxSnapshot.filter((m) => (email.threadId ? m.threadId === email.threadId : m.id === email.id));
+  const threadMsgs = snapshot.filter((m) => (email.threadId ? m.threadId === email.threadId : m.id === email.id));
   const combined = threadMsgs
     .map((m) => m.bodyPlain || m.previewSnippet || '')
     .join('\n')
@@ -169,7 +207,7 @@ function runSummarizeThread(targetId?: string) {
   };
 }
 
-function runExtractDeadlines() {
+function runExtractDeadlines(snapshot: McpMailSnapshot[] = mailboxSnapshot) {
   const detected: Array<{
     type: string;
     excerpt: string;
@@ -178,7 +216,7 @@ function runExtractDeadlines() {
     source_message_id: string;
   }> = [];
 
-  for (const m of mailboxSnapshot) {
+  for (const m of snapshot) {
     const text = `${m.subject}\n${m.bodyPlain || m.previewSnippet || ''}`;
     const matches = text.match(DEADLINE_RE) || [];
     const seen = new Set<string>();
@@ -210,7 +248,7 @@ function runExtractDeadlines() {
   return {
     status: 'success',
     tool: 'omnimail.extract_deadlines',
-    scanned_emails: mailboxSnapshot.length,
+    scanned_emails: snapshot.length,
     total_events: detected.length,
     detected_events: detected,
   };
@@ -242,10 +280,12 @@ function runCreateDraft(to: string, subject: string, body: string) {
   };
 }
 
-export function createOmniMailMcpServer(): McpServer {
+export function createOmniMailMcpServer(
+  getSnapshot: () => McpMailSnapshot[] = () => mailboxSnapshot
+): McpServer {
   const server = new McpServer({
     name: 'omnimail-sovereign',
-    version: '2.0.0',
+    version: '2.1.0',
   });
 
   server.tool(
@@ -253,7 +293,7 @@ export function createOmniMailMcpServer(): McpServer {
     'Typo-tolerant Orama full-text search across active OmniMail emails.',
     { query: z.string().min(1), limit: z.number().int().min(1).max(30).optional() },
     async ({ query, limit }) => {
-      const result = await runSearchEmails(query, limit);
+      const result = await runSearchEmails(query, limit, getSnapshot());
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     }
   );
@@ -263,7 +303,7 @@ export function createOmniMailMcpServer(): McpServer {
     'Generate a structured brief for a thread or email by id/threadId.',
     { threadId: z.string().optional() },
     async ({ threadId }) => {
-      const result = runSummarizeThread(threadId);
+      const result = runSummarizeThread(threadId, getSnapshot());
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     }
   );
@@ -273,7 +313,7 @@ export function createOmniMailMcpServer(): McpServer {
     'Extract dates, flights, deliveries, meetings, and deadlines from loaded emails.',
     {},
     async () => {
-      const result = runExtractDeadlines();
+      const result = runExtractDeadlines(getSnapshot());
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     }
   );
@@ -288,6 +328,16 @@ export function createOmniMailMcpServer(): McpServer {
     },
     async ({ to, subject, body }) => {
       const result = runCreateDraft(to, subject, body);
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    'omnimail_list_drafts',
+    'List drafts queued by MCP agents and their human approval status.',
+    {},
+    async () => {
+      const result = { status: 'success', drafts: pendingDrafts };
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     }
   );
@@ -320,12 +370,33 @@ export const MCP_TOOL_CATALOG = [
     description: 'Queue draft with secret-leak guardrail (Human-in-the-Loop approval required).',
     requiresApproval: true,
   },
+  {
+    id: 'drafts',
+    name: 'omnimail_list_drafts',
+    description: 'List queued MCP drafts with their approval status.',
+    requiresApproval: false,
+  },
 ];
 
 export function registerMcpRoutes(app: Express): void {
+  const mcpToken = process.env.OMNIMAIL_MCP_TOKEN || '';
+  if (mcpToken) {
+    app.use(['/mcp', '/api/mcp'], (req, res, next) => {
+      const auth = req.headers.authorization || '';
+      const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      const headerToken = typeof req.headers['x-mcp-token'] === 'string' ? req.headers['x-mcp-token'] : '';
+      if (bearer === mcpToken || headerToken === mcpToken) {
+        next();
+        return;
+      }
+      res.status(401).json({ ok: false, error: 'Unauthorized: MCP token required (OMNIMAIL_MCP_TOKEN).' });
+    });
+  }
+
   // Official MCP Streamable HTTP endpoint for Claude Desktop / Cursor / external agents
   app.post('/mcp', async (req, res) => {
-    const server = createOmniMailMcpServer();
+    const sessionId = getSessionId(req);
+    const server = createOmniMailMcpServer(() => getSnapshotForSession(sessionId));
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -347,14 +418,18 @@ export function registerMcpRoutes(app: Express): void {
     }
   });
 
-  app.get('/api/mcp/tools', (_req, res) => {
+  app.get('/api/mcp/tools', (req, res) => {
+    const sessionId = getSessionId(req);
+    const snapshot = getSnapshotForSession(sessionId);
     res.json({
       ok: true,
       protocol: 'MCP 2025-03-26 (Streamable HTTP)',
       endpoint: '/mcp',
       sdk: '@modelcontextprotocol/sdk',
-      indexedEmails: mailboxSnapshot.length,
-      pendingDrafts: pendingDrafts.length,
+      indexedEmails: snapshot.length,
+      pendingDrafts: pendingDrafts.filter((d) => d.status === 'pending_approval').length,
+      activeSessions: sessionSnapshots.size,
+      authRequired: Boolean(mcpToken),
       tools: MCP_TOOL_CATALOG,
     });
   });
@@ -365,7 +440,7 @@ export function registerMcpRoutes(app: Express): void {
       res.status(400).json({ ok: false, error: 'emails array required.' });
       return;
     }
-    mailboxSnapshot = emails.slice(0, 200).map((m) => ({
+    const normalized: McpMailSnapshot[] = emails.slice(0, 200).map((m) => ({
       id: String(m.id || ''),
       threadId: m.threadId ? String(m.threadId) : undefined,
       subject: String(m.subject || '').slice(0, 300),
@@ -380,7 +455,55 @@ export function registerMcpRoutes(app: Express): void {
       attachments: Array.isArray(m.attachments) ? m.attachments.slice(0, 20) : [],
       securityRadar: m.securityRadar,
     }));
-    res.json({ ok: true, indexedEmails: mailboxSnapshot.length });
+    const sessionId = getSessionId(req);
+    if (sessionId) {
+      setSessionSnapshot(sessionId, normalized);
+    } else {
+      mailboxSnapshot = normalized;
+    }
+    res.json({ ok: true, indexedEmails: normalized.length, sessionId: sessionId || null });
+  });
+
+  app.get('/api/mcp/drafts', (_req, res) => {
+    res.json({
+      ok: true,
+      drafts: pendingDrafts,
+      pendingCount: pendingDrafts.filter((d) => d.status === 'pending_approval').length,
+    });
+  });
+
+  app.post('/api/mcp/drafts/:id/approve', (req, res) => {
+    const draft = pendingDrafts.find((d) => d.id === String(req.params.id || ''));
+    if (!draft) {
+      res.status(404).json({ ok: false, error: 'MCP draft not found.' });
+      return;
+    }
+    if (draft.status !== 'pending_approval') {
+      res.status(409).json({ ok: false, error: `Draft is already ${draft.status}.` });
+      return;
+    }
+    draft.status = 'approved';
+    draft.decidedAt = new Date().toISOString();
+    res.json({
+      ok: true,
+      draft,
+      note: 'Draft approved for human send. Open it in the MCP panel to copy into Compose with your SMTP account.',
+    });
+  });
+
+  app.post('/api/mcp/drafts/:id/reject', (req, res) => {
+    const draft = pendingDrafts.find((d) => d.id === String(req.params.id || ''));
+    if (!draft) {
+      res.status(404).json({ ok: false, error: 'MCP draft not found.' });
+      return;
+    }
+    if (draft.status !== 'pending_approval') {
+      res.status(409).json({ ok: false, error: `Draft is already ${draft.status}.` });
+      return;
+    }
+    draft.status = 'rejected';
+    draft.decidedAt = new Date().toISOString();
+    res.json({ ok: true, draft });
   });
 
   app.post('/api/mcp/call', async (req, res) => {
@@ -389,24 +512,28 @@ export function registerMcpRoutes(app: Express): void {
       args?: Record<string, unknown>;
       emails?: McpMailSnapshot[];
     };
+    const sessionId = getSessionId(req);
 
     if (Array.isArray(emails) && emails.length > 0) {
-      mailboxSnapshot = emails.slice(0, 200);
+      const next = emails.slice(0, 200);
+      if (sessionId) setSessionSnapshot(sessionId, next);
+      else mailboxSnapshot = next;
     }
+    const snapshot = getSnapshotForSession(sessionId);
 
     try {
       if (tool === 'search' || tool === 'omnimail_search_emails') {
-        const result = await runSearchEmails(String(args?.query || ''), Number(args?.limit || 10));
+        const result = await runSearchEmails(String(args?.query || ''), Number(args?.limit || 10), snapshot);
         res.json({ ok: true, result });
         return;
       }
       if (tool === 'summarize' || tool === 'omnimail_summarize_thread') {
-        const result = runSummarizeThread(args?.threadId ? String(args.threadId) : undefined);
+        const result = runSummarizeThread(args?.threadId ? String(args.threadId) : undefined, snapshot);
         res.json({ ok: true, result });
         return;
       }
       if (tool === 'deadlines' || tool === 'omnimail_extract_deadlines') {
-        const result = runExtractDeadlines();
+        const result = runExtractDeadlines(snapshot);
         res.json({ ok: true, result });
         return;
       }
@@ -417,6 +544,10 @@ export function registerMcpRoutes(app: Express): void {
           String(args?.body || '')
         );
         res.json({ ok: true, result });
+        return;
+      }
+      if (tool === 'drafts' || tool === 'list_drafts' || tool === 'omnimail_list_drafts') {
+        res.json({ ok: true, result: { status: 'success', drafts: pendingDrafts } });
         return;
       }
       res.status(400).json({ ok: false, error: `Unknown MCP tool: ${String(tool)}` });

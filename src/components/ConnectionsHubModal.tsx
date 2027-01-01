@@ -1,5 +1,5 @@
 import { apiFetch, apiUrl } from '../services/apiClient';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Mail,
@@ -67,6 +67,8 @@ export interface ConnectionsHubModalProps {
   vaultCustomPassphraseEnabled: boolean;
   vaultEmailCount: number;
   onSetVaultPassphrase: (passphrase: string) => Promise<void>;
+  onExportVaultBackup: (passphrase: string) => Promise<string>;
+  onImportVaultBackup: (backupJson: string, passphrase: string) => Promise<{ importedSlices: number }>;
   /** Provider id from the first-run quick setup; applied once when opened. */
   initialPresetId?: string | null;
 }
@@ -98,6 +100,8 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
   vaultCustomPassphraseEnabled,
   vaultEmailCount,
   onSetVaultPassphrase,
+  onExportVaultBackup,
+  onImportVaultBackup,
   initialPresetId = null,
 }) => {
   const [tab, setTab] = useState<'gmail' | 'imap' | 'jmap' | 'ai' | 'vault'>(initialTab);
@@ -125,6 +129,10 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
   const [confirmVaultPass, setConfirmVaultPass] = useState('');
   const [vaultMsg, setVaultMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [vaultSaving, setVaultSaving] = useState(false);
+  const [backupPass, setBackupPass] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMsg, setBackupMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const backupFileRef = useRef<HTMLInputElement>(null);
 
   // On-device WebGPU LLM (@mlc-ai/web-llm)
   const [selectedWebLlmId, setSelectedWebLlmId] = useState(WEB_LLM_MODELS[0].id);
@@ -173,10 +181,61 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
     }
   };
 
+  const handleExportVault = async () => {
+    if (backupPass.length < 8) {
+      setBackupMsg({ ok: false, text: 'Backup passphrase must be at least 8 characters.' });
+      return;
+    }
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const json = await onExportVaultBackup(backupPass);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `omnimail-backup-${new Date().toISOString().slice(0, 10)}.omnimail-backup`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setBackupMsg({ ok: true, text: 'Encrypted profile backup exported.' });
+    } catch (err: unknown) {
+      setBackupMsg({ ok: false, text: err instanceof Error ? err.message : 'Backup export failed.' });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleImportVault = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (backupPass.length < 8) {
+      setBackupMsg({ ok: false, text: 'Enter the backup passphrase (min 8 chars) first.' });
+      if (backupFileRef.current) backupFileRef.current.value = '';
+      return;
+    }
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const json = await file.text();
+      const result = await onImportVaultBackup(json, backupPass);
+      setBackupMsg({
+        ok: true,
+        text: `Imported ${result.importedSlices} encrypted slice(s). Pre-import snapshot saved.`,
+      });
+    } catch (err: unknown) {
+      setBackupMsg({ ok: false, text: err instanceof Error ? err.message : 'Backup import failed.' });
+    } finally {
+      setBackupBusy(false);
+      if (backupFileRef.current) backupFileRef.current.value = '';
+    }
+  };
+
   const handleSaveVaultPassphrase = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newVaultPass.length < 6) {
-      setVaultMsg({ ok: false, text: 'Master passphrase must be at least 6 characters.' });
+    if (newVaultPass.length < 8) {
+      setVaultMsg({ ok: false, text: 'Master passphrase must be at least 8 characters.' });
       return;
     }
     if (newVaultPass !== confirmVaultPass) {
@@ -198,7 +257,7 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
       <div className="w-full max-w-3xl bg-slate-900 border border-slate-700 rounded-xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden text-slate-200">
         {/* Header */}
         <div className="h-12 px-4 border-b border-slate-800 flex items-center justify-between bg-slate-950 shrink-0">
@@ -806,7 +865,7 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
                     type="password"
                     value={newVaultPass}
                     onChange={(e) => setNewVaultPass(e.target.value)}
-                    placeholder="New master passphrase (min 6 chars)"
+                    placeholder="New master passphrase (min 8 chars)"
                     className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-mono text-slate-100 outline-none focus:border-indigo-500"
                   />
                   <input
@@ -827,6 +886,62 @@ export const ConnectionsHubModal: React.FC<ConnectionsHubModalProps> = ({
                   </button>
                 </div>
               </form>
+
+              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-indigo-400" />
+                  <span className="font-semibold text-slate-200">Encrypted Profile Backup (.omnimail-backup)</span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Export all vault slices in a single AES-GCM encrypted file to restore on another device. Import keeps a
+                  pre-import snapshot of every replaced slice.
+                </p>
+                {backupMsg && (
+                  <div
+                    className={`p-2 rounded border text-[11px] flex items-center gap-1.5 ${
+                      backupMsg.ok
+                        ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-200'
+                        : 'bg-red-950/40 border-red-700/50 text-red-200'
+                    }`}
+                  >
+                    {backupMsg.ok ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
+                    <span>{backupMsg.text}</span>
+                  </div>
+                )}
+                <input
+                  type="password"
+                  value={backupPass}
+                  onChange={(e) => setBackupPass(e.target.value)}
+                  placeholder="Backup passphrase (min 8 chars)"
+                  aria-label="Backup passphrase"
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-mono text-slate-100 outline-none focus:border-indigo-500"
+                />
+                <div className="flex flex-wrap items-center gap-2 justify-end">
+                  <input
+                    ref={backupFileRef}
+                    type="file"
+                    accept=".omnimail-backup,application/json"
+                    onChange={handleImportVault}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={backupBusy}
+                    onClick={() => backupFileRef.current?.click()}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 text-xs font-semibold"
+                  >
+                    Import Backup
+                  </button>
+                  <button
+                    type="button"
+                    disabled={backupBusy}
+                    onClick={handleExportVault}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold"
+                  >
+                    {backupBusy ? 'Processing...' : 'Export Backup'}
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </div>

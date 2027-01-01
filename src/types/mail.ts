@@ -47,7 +47,9 @@ export type EmailFolder =
   | 'archive'
   | 'spam'
   | 'trash'
-  | 'screener';
+  | 'screener'
+  // Custom IMAP mailbox paths (e.g. "Work/Projects") are valid folder ids too.
+  | (string & {});
 
 export type EmailCategory = 'all' | 'primary' | 'transactions' | 'social' | 'newsletters' | 'personal' | 'alerts';
 
@@ -240,4 +242,6 @@ export interface ScheduledEmailItem {
   bodyHtml: string;
   sendAt: string;
   status: 'scheduled' | 'sent' | 'cancelled';
+  /** True when the server-side encrypted outbox owns the timer (survives app close). */
+  serverManaged?: boolean;
 }

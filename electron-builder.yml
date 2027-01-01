@@ -15,9 +15,10 @@ extraMetadata:
   main: electron/main.cjs
 win:
   icon: electron/icon.ico
-  # No code-signing certificate is configured in CI; skip signing but keep
-  # resedit resource editing (app icon, product name, version metadata).
-  signExecutable: false
+  # Keep resource editing (icon, product name, version metadata). CI provides
+  # CSC_LINK/CSC_KEY_PASSWORD from repository secrets to sign with Authenticode;
+  # without a certificate electron-builder skips signing and emits unsigned exes.
+  signAndEditExecutable: true
   target:
     - target: nsis
       arch:

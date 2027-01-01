@@ -1,5 +1,5 @@
-import React from 'react';
-import { Mail, ShieldCheck, KeyRound, Sparkles, HardDriveDownload, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { Mail, ShieldCheck, KeyRound, Sparkles, HardDriveDownload, X, ArrowLeft, ExternalLink } from 'lucide-react';
 
 export type OnboardingProvider = 'yandex' | 'mailru' | 'gmail' | 'imap';
 
@@ -52,8 +52,126 @@ const PROVIDERS: ProviderCard[] = [
   },
 ];
 
+const PASSWORD_GUIDE: Record<OnboardingProvider, { title: string; steps: string[]; link?: string }> = {
+  yandex: {
+    title: 'Пароль приложения Яндекс Почты',
+    steps: [
+      'Откройте id.yandex.ru → «Безопасность» → «Пароли приложений».',
+      'Создайте пароль для «Почты» (IMAP/SMTP) и скопируйте его.',
+      'В настройках Яндекс Почты включите доступ по IMAP: Почта → Все настройки → IMAP.',
+    ],
+    link: 'https://id.yandex.ru/security/app-passwords',
+  },
+  mailru: {
+    title: 'Пароль приложения Mail.ru',
+    steps: [
+      'Откройте account.mail.ru → «Безопасность» → «Пароли для внешних приложений».',
+      'Создайте пароль для почтового клиента и скопируйте его.',
+      'Проверьте, что в настройках почты включён IMAP.',
+    ],
+    link: 'https://account.mail.ru/user/2-step-auth/passwords',
+  },
+  gmail: {
+    title: 'Gmail: OAuth или пароль приложения',
+    steps: [
+      'Нажмите «Войти через Google» на следующем шаге — доступ выдаётся без хранения пароля.',
+      'Либо включите 2FA в Google Аккаунте и создайте пароль приложения для «Почты».',
+      'В Gmail включите IMAP: Настройки → Пересылка и POP/IMAP.',
+    ],
+    link: 'https://myaccount.google.com/apppasswords',
+  },
+  imap: {
+    title: 'Данные IMAP/SMTP вашего провайдера',
+    steps: [
+      'Уточните у провайдера адреса IMAP/SMTP и порты (обычно 993/465 или 587).',
+      'Если включена двухфакторная аутентификация, создайте пароль приложения.',
+      'Пароль сохраняется только в зашифрованном локальном хранилище.',
+    ],
+  },
+};
+
 export const OnboardingModal: React.FC<OnboardingModalProps> = ({ open, onConnect, onDemo, onBlank }) => {
+  const [selectedProvider, setSelectedProvider] = useState<OnboardingProvider | null>(null);
   if (!open) return null;
+
+  if (selectedProvider) {
+    const guide = PASSWORD_GUIDE[selectedProvider];
+    const selectedCard = PROVIDERS.find((p) => p.id === selectedProvider);
+    return (
+      <div
+        className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Пароль приложения"
+      >
+        <div className="relative w-full max-w-xl max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-700/80 bg-gradient-to-b from-slate-900 to-slate-950 shadow-2xl">
+          <button
+            type="button"
+            onClick={onBlank}
+            aria-label="Закрыть"
+            className="absolute right-3 top-3 z-10 rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+          >
+            <X className="h-4 w-4" />
+          </button>
+          <div className="p-6 sm:p-8 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-500/20 border border-indigo-500/40">
+                <KeyRound className="h-5 w-5 text-indigo-300" />
+              </div>
+              <div>
+                <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500">Шаг 2 из 3</div>
+                <h2 className="text-lg font-bold text-white">{guide.title}</h2>
+                {selectedCard && <p className="text-xs text-slate-400">{selectedCard.title} · {selectedCard.subtitle}</p>}
+              </div>
+            </div>
+            <ol className="space-y-2.5">
+              {guide.steps.map((step, index) => (
+                <li key={index} className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-[12.5px] leading-relaxed text-slate-200">
+                  <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-[10px] font-bold text-white">
+                    {index + 1}
+                  </span>
+                  <span>{step}</span>
+                </li>
+              ))}
+            </ol>
+            <div className="rounded-xl border border-emerald-700/40 bg-emerald-950/30 p-3 text-[11.5px] text-emerald-200">
+              Шаг 3: после входа OmniMail сразу начнёт синхронизацию папок и покажет прогресс загрузки писем.
+            </div>
+            {guide.link && (
+              <a
+                href={guide.link}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs text-indigo-300 hover:text-indigo-200"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Открыть страницу паролей приложений
+              </a>
+            )}
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setSelectedProvider(null)}
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-800/70 px-4 py-2.5 text-sm font-semibold text-slate-100 hover:bg-slate-800"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                Назад
+              </button>
+              <button
+                type="button"
+                onClick={() => onConnect(selectedProvider)}
+                className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-900/40"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                Подключить почту
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm"
@@ -77,8 +195,9 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ open, onConnec
               <Mail className="h-6 w-6 text-white" />
             </div>
             <div>
+              <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500">Шаг 1 из 3</div>
               <h1 className="text-xl sm:text-2xl font-bold text-white">Добро пожаловать в OmniMail</h1>
-              <p className="text-sm text-slate-400">Начните с подключения настоящей почты — это займёт меньше минуты.</p>
+              <p className="text-sm text-slate-400">Выберите почтовый сервис — подключение займёт меньше минуты.</p>
             </div>
           </div>
 
@@ -97,7 +216,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ open, onConnec
               <button
                 key={p.id}
                 type="button"
-                onClick={() => onConnect(p.id)}
+                onClick={() => setSelectedProvider(p.id)}
                 className={`group text-left rounded-xl border bg-gradient-to-br p-4 transition-all duration-150 ${p.accent}`}
               >
                 <div className="flex items-center justify-between">

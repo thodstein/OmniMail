@@ -3,16 +3,22 @@
   "description": "OmniMail Sovereign — Privacy-first encrypted email, document intelligence, and AI Commander.",
   "author": "OmniMail Contributors <noreply@github.com>",
   "private": true,
-  "version": "2.6.0",
+  "version": "2.7.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=cjs --outfile=dist-server/server.cjs --external:vite --external:fsevents --external:openpgp --external:esbuild --external:lightningcss",
+    "build:server": "esbuild server.ts --bundle --platform=node --format=cjs --outfile=dist-server/server.cjs --external:vite --external:fsevents --external:openpgp --external:esbuild --external:lightningcss --external:@aws-sdk/client-s3",
     "start": "node dist-server/server.cjs",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test \"src/**/*.test.ts\"",
+    "test:server": "tsx --test src/server/server.integration.ts"
+  },
+  "overrides": {
+    "unzipper": "^0.12.5",
+    "semver": "^7.8.6"
   },
   "dependencies": {
     "@capacitor/app": "9.0.3",

@@ -4,11 +4,38 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+const PRODUCTION_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "img-src 'self' data: blob: https:",
+  "connect-src 'self' https: http://127.0.0.1:* http://localhost:* ws: wss:",
+  "worker-src 'self' blob:",
+  "frame-src 'self' https:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      // Inject a strict CSP meta tag into production HTML only. Vite's dev
+      // server relies on an inline React Refresh preamble, so dev stays relaxed.
+      {
+        name: 'omnimail-production-csp',
+        apply: 'build',
+        transformIndexHtml(html: string): string {
+          if (html.includes('Content-Security-Policy')) return html;
+          return html.replace(
+            '<meta charset="UTF-8" />',
+            `<meta charset="UTF-8" />\n    <meta http-equiv="Content-Security-Policy" content="${PRODUCTION_CSP}" />`
+          );
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

@@ -20,7 +20,7 @@ export const LegalPrintModal: React.FC<LegalPrintModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
       <div className="w-full max-w-3xl bg-white text-slate-900 rounded-xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden">
         {/* Modal Controls (Not Printed) */}
         <div className="h-12 px-4 border-b border-slate-200 flex items-center justify-between bg-slate-100 print:hidden">
@@ -68,16 +68,33 @@ export const LegalPrintModal: React.FC<LegalPrintModalProps> = ({
             </div>
 
             {/* Cryptographic Badges */}
-            <div className="p-2.5 rounded bg-slate-50 border border-slate-200 flex items-center justify-between font-mono text-[10px]">
+            <div className="p-2.5 rounded bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
               <div>
                 <strong>DKIM:</strong> {email.securityRadar.dkim.toUpperCase()} (Signature Valid) ·{' '}
                 <strong>SPF:</strong> {email.securityRadar.spf.toUpperCase()} ·{' '}
-                <strong>DMARC:</strong> {email.securityRadar.dmarc.toUpperCase()}
+                <strong>DMARC:</strong> {email.securityRadar.dmarc.toUpperCase()} ·{' '}
+                <strong>ARC:</strong> {email.securityRadar.arc.toUpperCase()}
               </div>
               <div>
                 {email.securityRadar.isEncrypted ? `E2EE: ${email.securityRadar.encryptionType}` : 'In-Transit TLS 1.3'}
               </div>
             </div>
+            {(() => {
+              const authHeaders = Object.entries(email.rawHeaders || {}).filter(([key]) =>
+                /^(arc-authentication-results|arc-seal|arc-message-signature|authentication-results|received-spf|dkim-signature)$/i.test(key)
+              );
+              if (authHeaders.length === 0) return null;
+              return (
+                <div className="p-2.5 rounded bg-slate-50 border border-slate-200 font-mono text-[9px] text-slate-600 space-y-1 break-all">
+                  <div className="font-bold text-slate-700 uppercase">Authentication-Results / ARC Chain</div>
+                  {authHeaders.map(([key, value]) => (
+                    <div key={key}>
+                      <strong>{key}:</strong> {String(value).replace(/\s+/g, ' ').slice(0, 400)}
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Email Headers Table */}

@@ -1,18 +1,23 @@
 /**
- * Inject mailto: intent-filters into the generated Capacitor AndroidManifest.
+ * Patch the generated Capacitor Android project after `npx cap sync android`:
  *
- * The intent-filter blocks are copied from the FairEmail manifest
- * (M66B/FairEmail, app/src/main/AndroidManifest.xml) — a donor named in the
- * project's master spec. Capacitor's template only registers the launcher
- * intent, so without this patch Android never offers OmniMail for mailto: links.
+ *  1. AndroidManifest.xml permissions required for foreground sync, notification
+ *     actions, boot restore and in-app APK updates.
+ *  2. Intent filters for mailto: (VIEW + SENDTO), Share Target (ACTION_SEND /
+ *     ACTION_SEND_MULTIPLE) and .eml opening (VIEW message/rfc822). The mailto
+ *     filters follow the M66B/FairEmail manifest (donor named in the plan).
+ *  3. MainActivity.java JavaScript bridge exposing shared text/attachments and
+ *     .eml files to the web app (window.OmniMailAndroid.consumeIntent()).
  *
- * Idempotent: re-running leaves the manifest unchanged.
- * Usage: node scripts/patch-android-manifest.mjs (from the repo root, after `npx cap add android`)
+ * Idempotent: re-running leaves files unchanged.
+ * Usage: node scripts/patch-android-manifest.mjs (from repo root, after `npx cap add android`)
  */
 import fs from 'node:fs';
 import path from 'node:path';
 
-const manifestPath = path.resolve(process.cwd(), 'android/app/src/main/AndroidManifest.xml');
+const root = process.cwd();
+const manifestPath = path.resolve(root, 'android/app/src/main/AndroidManifest.xml');
+const capacitorConfigPath = path.resolve(root, 'capacitor.config.json');
 
 if (!fs.existsSync(manifestPath)) {
   console.error(`[android-intents] AndroidManifest.xml not found at ${manifestPath}`);
@@ -21,9 +26,54 @@ if (!fs.existsSync(manifestPath)) {
 
 let xml = fs.readFileSync(manifestPath, 'utf8');
 
-if (xml.includes('android.intent.action.SENDTO') && xml.includes('android:scheme="mailto"')) {
-  console.log('[android-intents] mailto intent-filters already present — nothing to do.');
-  process.exit(0);
+const REQUIRED_PERMISSIONS = [
+  'android.permission.INTERNET',
+  'android.permission.ACCESS_NETWORK_STATE',
+  'android.permission.POST_NOTIFICATIONS',
+  'android.permission.RECEIVE_BOOT_COMPLETED',
+  'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
+  'android.permission.REQUEST_INSTALL_PACKAGES',
+  'android.permission.WAKE_LOCK',
+  'android.permission.VIBRATE',
+];
+
+const manifestOpen = '<manifest';
+const manifestOpenEnd = xml.indexOf('>', xml.indexOf(manifestOpen));
+if (manifestOpenEnd === -1) {
+  console.error('[android-intents] <manifest> element not found');
+  process.exit(1);
+}
+
+const missingPermissions = REQUIRED_PERMISSIONS.filter(
+  (permission) => !xml.includes(`android:name="${permission}"`)
+);
+if (missingPermissions.length > 0) {
+  const permissionLines = missingPermissions
+    .map((permission) => `    <uses-permission android:name="${permission}" />`)
+    .join('\n');
+  xml = `${xml.slice(0, manifestOpenEnd + 1)}\n${permissionLines}${xml.slice(manifestOpenEnd + 1)}`;
+  console.log(`[android-intents] added permissions: ${missingPermissions.join(', ')}`);
+}
+
+const applicationIndex = xml.indexOf('<application');
+if (applicationIndex === -1) {
+  console.error('[android-intents] <application> element not found');
+  process.exit(1);
+}
+const applicationOpenEnd = xml.indexOf('>', applicationIndex);
+let applicationTag = xml.slice(applicationIndex, applicationOpenEnd + 1);
+let applicationTagChanged = false;
+if (!applicationTag.includes('android:usesCleartextTraffic=')) {
+  applicationTag = applicationTag.replace(/\s*>$/, '\n        android:usesCleartextTraffic="false" >');
+  applicationTagChanged = true;
+}
+if (!applicationTag.includes('android:enableOnBackInvokedCallback=')) {
+  applicationTag = applicationTag.replace(/\s*>$/, '\n        android:enableOnBackInvokedCallback="true" >');
+  applicationTagChanged = true;
+}
+if (applicationTagChanged) {
+  xml = xml.slice(0, applicationIndex) + applicationTag + xml.slice(applicationOpenEnd + 1);
 }
 
 const mainActivityMarker = 'android:name=".MainActivity"';
@@ -32,7 +82,6 @@ if (markerIndex === -1) {
   console.error('[android-intents] MainActivity declaration not found in AndroidManifest.xml');
   process.exit(1);
 }
-
 const activityStart = xml.lastIndexOf('<activity', markerIndex);
 const activityOpenEnd = xml.indexOf('>', markerIndex);
 const activityClose = xml.indexOf('</activity>', markerIndex);
@@ -42,28 +91,323 @@ if (activityStart === -1 || activityOpenEnd === -1 || activityClose === -1) {
 }
 
 let openTag = xml.slice(activityStart, activityOpenEnd + 1);
+let openTagChanged = false;
 if (!openTag.includes('android:launchMode=')) {
   openTag = openTag.replace(/\s*>$/, '\n            android:launchMode="singleTask" >');
+  openTagChanged = true;
+}
+if (!openTag.includes('android:exported=')) {
+  openTag = openTag.replace(/\s*>$/, '\n            android:exported="true" >');
+  openTagChanged = true;
+}
+if (openTagChanged) {
   xml = xml.slice(0, activityStart) + openTag + xml.slice(activityOpenEnd + 1);
-  // activity positions shifted by the inserted attribute; recompute closing index
 }
 const closeIndex = xml.indexOf('</activity>', xml.indexOf(mainActivityMarker));
 
-// Copied from M66B/FairEmail AndroidManifest.xml (VIEW + SENDTO mailto handlers).
-const intentFilters = `
+const intentFilters = [
+  {
+    key: 'android.intent.action.SENDTO',
+    block: `
+            <intent-filter>
+                <action android:name="android.intent.action.SENDTO" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="mailto" />
+            </intent-filter>`,
+  },
+  {
+    key: 'android:scheme="mailto"',
+    block: `
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="mailto" />
-            </intent-filter>
+            </intent-filter>`,
+  },
+  {
+    key: 'android.intent.action.SEND_MULTIPLE',
+    block: `
             <intent-filter>
-                <action android:name="android.intent.action.SENDTO" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="mailto" />
-            </intent-filter>
+                <data android:mimeType="message/rfc822" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>`,
+  },
+  {
+    key: 'android.intent.action.SEND"',
+    block: `
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="message/rfc822" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>`,
+  },
+  {
+    key: 'android:mimeType="message/rfc822"',
+    block: `
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" android:mimeType="message/rfc822" />
+            </intent-filter>`,
+  },
+];
+
+const activityBody = xml.slice(markerIndex, closeIndex);
+let added = 0;
+let filtersToInsert = '';
+for (const filter of intentFilters) {
+  if (!activityBody.includes(filter.key)) {
+    filtersToInsert += filter.block;
+    added++;
+  }
+}
+if (filtersToInsert) {
+  xml = xml.slice(0, closeIndex) + filtersToInsert + '\n' + xml.slice(closeIndex);
+}
+fs.writeFileSync(manifestPath, xml, 'utf8');
+console.log(
+  added > 0
+    ? `[android-intents] injected ${added} intent filter(s) into MainActivity.`
+    : '[android-intents] intent filters already present — manifest unchanged.'
+);
+
+// --- MainActivity.java bridge ------------------------------------------------
+let appId = 'app.omnimail.sovereign';
+try {
+  if (fs.existsSync(capacitorConfigPath)) {
+    const cfg = JSON.parse(fs.readFileSync(capacitorConfigPath, 'utf8'));
+    if (typeof cfg.appId === 'string' && /^[a-zA-Z0-9_.]+$/.test(cfg.appId)) {
+      appId = cfg.appId;
+    }
+  }
+} catch {
+  // fall back to the default appId
+}
+const mainActivityPath = path.resolve(
+  root,
+  'android/app/src/main/java',
+  ...appId.split('.'),
+  'MainActivity.java'
+);
+
+const mainActivitySource = `package ${appId};
+
+import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.OpenableColumns;
+import android.util.Base64;
+import android.webkit.JavascriptInterface;
+import com.getcapacitor.BridgeActivity;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * OmniMail MainActivity: forwards mailto:, Share Target and .eml intents to the
+ * web layer through the OmniMailAndroid JavaScript bridge. Generated by
+ * scripts/patch-android-manifest.mjs — safe to regenerate on every cap sync.
+ */
+public class MainActivity extends BridgeActivity {
+  private static final int MAX_INTENT_FILE_BYTES = 10 * 1024 * 1024;
+  private String pendingIntentJson = "{}";
+
+  @Override
+  public void onCreate(Bundle savedInstanceState) {
+    super.onCreate(savedInstanceState);
+    if (getBridge() != null && getBridge().getWebView() != null) {
+      getBridge().getWebView().addJavascriptInterface(new OmniMailIntentBridge(), "OmniMailAndroid");
+    }
+    captureIntent(getIntent());
+  }
+
+  @Override
+  public void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    captureIntent(intent);
+    if (getBridge() != null && getBridge().getWebView() != null) {
+      getBridge().getWebView().post(new Runnable() {
+        @Override
+        public void run() {
+          getBridge().getWebView().evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('omnimail-native-intent'))", null);
+        }
+      });
+    }
+  }
+
+  private synchronized void captureIntent(Intent intent) {
+    if (intent == null) return;
+    try {
+      String action = intent.getAction();
+      if (action == null) return;
+      JSONObject out = new JSONObject();
+      out.put("action", action);
+      Uri data = intent.getData();
+      if (data != null) out.put("url", data.toString());
+      String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+      if (text != null) out.put("text", text);
+      String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+      if (subject != null) out.put("subject", subject);
+      String mimeType = intent.getType();
+      if (mimeType != null) out.put("mimeType", mimeType);
+
+      List<Uri> streamUris = new ArrayList<>();
+      Object streamExtra = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+      if (streamExtra instanceof Uri) {
+        streamUris.add((Uri) streamExtra);
+      }
+      ClipData clip = intent.getClipData();
+      if (clip != null) {
+        for (int i = 0; i < clip.getItemCount(); i++) {
+          Uri uri = clip.getItemAt(i).getUri();
+          if (uri != null && !streamUris.contains(uri)) streamUris.add(uri);
+        }
+      }
+
+      if (Intent.ACTION_VIEW.equals(action) && data != null && "message/rfc822".equals(mimeType)) {
+        JSONObject eml = readAttachment(data, mimeType);
+        if (eml != null) out.put("eml", eml);
+      } else if (!streamUris.isEmpty()) {
+        JSONArray attachments = new JSONArray();
+        for (Uri uri : streamUris) {
+          JSONObject attachment = readAttachment(uri, mimeType);
+          if (attachment != null) attachments.put(attachment);
+        }
+        if (attachments.length() > 0) out.put("attachments", attachments);
+      }
+      pendingIntentJson = out.toString();
+    } catch (Exception ignored) {
+      // Malformed or inaccessible intent — leave the app usable.
+    }
+  }
+
+  private JSONObject readAttachment(Uri uri, String fallbackType) {
+    InputStream in = null;
+    try {
+      in = getContentResolver().openInputStream(uri);
+      if (in == null) return null;
+      ByteArrayOutputStream bos = new ByteArrayOutputStream();
+      byte[] buffer = new byte[8192];
+      int total = 0;
+      int read;
+      while ((read = in.read(buffer)) != -1) {
+        total += read;
+        if (total > MAX_INTENT_FILE_BYTES) {
+          JSONObject tooLarge = new JSONObject();
+          tooLarge.put("name", resolveDisplayName(uri));
+          tooLarge.put("type", resolveMimeType(uri, fallbackType));
+          tooLarge.put("size", total);
+          tooLarge.put("tooLarge", true);
+          return tooLarge;
+        }
+        bos.write(buffer, 0, read);
+      }
+      JSONObject result = new JSONObject();
+      result.put("name", resolveDisplayName(uri));
+      result.put("type", resolveMimeType(uri, fallbackType));
+      result.put("size", total);
+      result.put("base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
+      return result;
+    } catch (Exception ignored) {
+      return null;
+    } finally {
+      if (in != null) {
+        try {
+          in.close();
+        } catch (Exception ignored) {
+        }
+      }
+    }
+  }
+
+  private String resolveMimeType(Uri uri, String fallback) {
+    try {
+      String type = getContentResolver().getType(uri);
+      if (type != null && !type.isEmpty()) return type;
+    } catch (Exception ignored) {
+    }
+    return fallback != null && !fallback.isEmpty() ? fallback : "application/octet-stream";
+  }
+
+  private String resolveDisplayName(Uri uri) {
+    String name = uri.getLastPathSegment();
+    Cursor cursor = null;
+    try {
+      cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+      if (cursor != null && cursor.moveToFirst()) {
+        int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+        if (idx >= 0) {
+          String display = cursor.getString(idx);
+          if (display != null && !display.isEmpty()) name = display;
+        }
+      }
+    } catch (Exception ignored) {
+    } finally {
+      if (cursor != null) {
+        try {
+          cursor.close();
+        } catch (Exception ignored) {
+        }
+      }
+    }
+    return name != null && !name.isEmpty() ? name : "attachment";
+  }
+
+  public class OmniMailIntentBridge {
+    @JavascriptInterface
+    public String consumeIntent() {
+      synchronized (MainActivity.this) {
+        String result = pendingIntentJson;
+        pendingIntentJson = "{}";
+        return result;
+      }
+    }
+
+    @JavascriptInterface
+    public void enqueueApkDownload(String url, String filename) {
+      try {
+        if (url == null || !url.startsWith("https://")) return;
+        String safeName = filename == null || filename.isEmpty() ? "OmniMail-update.apk" : filename.replaceAll("[^A-Za-z0-9._-]", "_");
+        DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+        request.setTitle(safeName);
+        request.setDescription("OmniMail update");
+        request.setMimeType("application/vnd.android.package-archive");
+        request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+        request.setDestinationInExternalFilesDir(getApplicationContext(), Environment.DIRECTORY_DOWNLOADS, safeName);
+        DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+        if (manager != null) manager.enqueue(request);
+      } catch (Exception ignored) {
+      }
+    }
+  }
+}
 `;
 
-xml = xml.slice(0, closeIndex) + intentFilters + xml.slice(closeIndex);
-fs.writeFileSync(manifestPath, xml, 'utf8');
-console.log('[android-intents] mailto intent-filters injected into MainActivity.');
+if (!fs.existsSync(path.dirname(mainActivityPath))) {
+  console.error(`[android-intents] MainActivity directory missing: ${path.dirname(mainActivityPath)}`);
+  process.exit(1);
+}
+const existingMain = fs.existsSync(mainActivityPath) ? fs.readFileSync(mainActivityPath, 'utf8') : '';
+if (existingMain !== mainActivitySource) {
+  fs.writeFileSync(mainActivityPath, mainActivitySource, 'utf8');
+  console.log(`[android-intents] wrote intent bridge to ${mainActivityPath}`);
+} else {
+  console.log('[android-intents] MainActivity intent bridge already up to date.');
+}

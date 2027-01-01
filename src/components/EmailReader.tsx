@@ -1,5 +1,5 @@
 import { apiFetch, apiUrl } from '../services/apiClient';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Reply,
   Forward,
@@ -123,6 +123,7 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
   const [activeTab, setActiveTab] = useState<'rendered' | 'plain' | 'headers' | 'radar'>('rendered');
   const [copiedOtp, setCopiedOtp] = useState(false);
   const [otpCountdown, setOtpCountdown] = useState(30);
+  const copiedOtpValueRef = useRef('');
   const [newStickyNote, setNewStickyNote] = useState('');
   const [isAddingNote, setIsAddingNote] = useState(false);
   const [unsubscribed, setUnsubscribed] = useState(false);
@@ -187,7 +188,8 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
     if (aiPanelSignal > 0) setShowAiPanel((prev) => !prev);
   }, [aiPanelSignal]);
 
-  // 2FA OTP auto-erase countdown
+  // 2FA OTP auto-erase countdown: hides the badge and wipes the clipboard
+  // entry after 30 s, but only when it still contains the copied code.
   useEffect(() => {
     if (copiedOtp && otpCountdown > 0) {
       const timer = setInterval(() => {
@@ -195,6 +197,19 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
           if (prev <= 1) {
             clearInterval(timer);
             setCopiedOtp(false);
+            const copiedCode = copiedOtpValueRef.current;
+            copiedOtpValueRef.current = '';
+            if (copiedCode && typeof navigator.clipboard?.readText === 'function') {
+              void navigator.clipboard
+                .readText()
+                .then((current) => {
+                  if (current === copiedCode) return navigator.clipboard.writeText('');
+                  return undefined;
+                })
+                .catch(() => {
+                  // Clipboard read/write may require a user gesture; badge is still cleared.
+                });
+            }
             return 30;
           }
           return prev - 1;
@@ -234,7 +249,10 @@ export const EmailReader: React.FC<EmailReaderProps> = ({
       : 'bg-red-950 text-red-300 border-red-600/60';
 
   const handleCopyOtp = (code: string) => {
-    navigator.clipboard.writeText(code);
+    copiedOtpValueRef.current = code;
+    void navigator.clipboard.writeText(code).catch(() => {
+      // Clipboard permissions denied — badge still shows the countdown.
+    });
     setCopiedOtp(true);
     setOtpCountdown(30);
   };

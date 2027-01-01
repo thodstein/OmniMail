@@ -5,10 +5,59 @@
   :root {
     --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', monospace;
+
+    /* OmniMail design tokens (dark-first, WCAG AA reviewed pairs) */
+    --om-bg: #0b0f17;
+    --om-surface: #0f172a;
+    --om-surface-2: #1e293b;
+    --om-surface-3: #334155;
+    --om-border: rgba(148, 163, 184, 0.18);
+    --om-border-strong: rgba(148, 163, 184, 0.36);
+    --om-text: #e2e8f0;
+    --om-text-muted: #94a3b8;
+    --om-text-subtle: #64748b;
+    --om-accent: #818cf8;
+    --om-accent-strong: #4f46e5;
+    --om-accent-contrast: #ffffff;
+    --om-success: #10b981;
+    --om-warning: #f59e0b;
+    --om-danger: #ef4444;
+    --om-radius-sm: 6px;
+    --om-radius-md: 10px;
+    --om-radius-lg: 14px;
+    --om-shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.45);
+    --om-focus-ring: #a5b4fc;
+    color-scheme: dark;
   }
 
   body {
     font-family: var(--font-sans);
+    background-color: var(--om-bg);
+    color: var(--om-text);
+    overflow-x: hidden;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--om-focus-ring) !important;
+    outline-offset: 2px;
+  }
+
+  input,
+  select,
+  textarea,
+  button {
+    min-height: 28px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 
   /* Custom thin scrollbar for high-density email lists */

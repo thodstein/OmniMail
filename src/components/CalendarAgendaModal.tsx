@@ -119,6 +119,41 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
     e.target.value = '';
   };
 
+  const pushCalDavWrite = async (action: 'upsert' | 'delete', event: CalendarEventItem) => {
+    if (!calDavUrl.trim() || !calDavUser.trim() || !calDavPass) return;
+    try {
+      const startDate = event.startIso ? new Date(event.startIso) : new Date();
+      const endDate = new Date(startDate.getTime() + (event.durationMinutes || 60) * 60_000);
+      const res = await apiFetch('/api/caldav/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          collectionUrl: calDavUrl.trim(),
+          username: calDavUser.trim(),
+          password: calDavPass,
+          action,
+          ...(action === 'upsert'
+            ? {
+                event: {
+                  uid: event.id,
+                  summary: event.title,
+                  start: startDate.toISOString(),
+                  end: endDate.toISOString(),
+                  description: event.notes || event.source || '',
+                  location: event.location || '',
+                },
+              }
+            : { uid: event.id }),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) throw new Error(json.error || `CalDAV ${action} failed.`);
+      onNotify(`CalDAV ${action === 'upsert' ? 'saved' : 'deleted'} "${event.title}".`);
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'CalDAV write failed.');
+    }
+  };
+
   const handleCreateManual = () => {
     if (!newTitle.trim()) return;
     const startIso = newDate ? new Date(newDate).toISOString() : undefined;
@@ -139,6 +174,7 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
     setNewLocation('');
     setShowAddForm(false);
     onNotify(`Added "${item.title}" to Agenda.`);
+    void pushCalDavWrite('upsert', item);
   };
 
   const rsvpBtnClass = (active: boolean, tone: 'accept' | 'maybe' | 'decline') => {
@@ -149,7 +185,7 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
       <div className="w-full max-w-2xl bg-slate-900 border border-slate-700 rounded-xl shadow-2xl flex flex-col max-h-[85vh] overflow-hidden text-slate-200">
         {/* Header */}
         <div className="h-12 px-4 border-b border-slate-800 flex items-center justify-between gap-2 bg-slate-950">
@@ -240,12 +276,29 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
                   className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-emerald-500"
                 />
               </div>
+              <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 disabled={calDavBusy || !calDavUrl.trim()}
                 onClick={async () => {
                   setCalDavBusy(true);
                   try {
+                    const discoverRes = await apiFetch('/api/dav/discover', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ url: calDavUrl.trim(), username: calDavUser.trim(), password: calDavPass }),
+                    });
+                    const discoverJson = await discoverRes.json().catch(() => ({}));
+                    if (discoverRes.ok && discoverJson.ok && Array.isArray(discoverJson.calendars) && discoverJson.calendars.length > 0) {
+                      const firstCalendar = discoverJson.calendars[0] as { url?: string; displayName?: string };
+                      if (firstCalendar.url) {
+                        setCalDavUrl(firstCalendar.url);
+                        onNotify(
+                          `Discovered ${discoverJson.calendars.length} calendar(s); using "${firstCalendar.displayName || firstCalendar.url}".`
+                        );
+                        return;
+                      }
+                    }
                     const res = await apiFetch('/api/caldav/sync', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
@@ -264,8 +317,14 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
                 }}
                 className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
               >
-                {calDavBusy ? 'Syncing...' : 'Sync CalDAV Events'}
+                {calDavBusy ? 'Syncing...' : 'Discover & Sync CalDAV'}
               </button>
+              {calDavUrl.trim() && calDavUser.trim() && calDavPass && (
+                <span className="self-center text-[11px] text-emerald-300">
+                  Two-way write active: new/deleted events sync to this CalDAV collection.
+                </span>
+              )}
+              </div>
             </div>
           )}
 
@@ -357,7 +416,10 @@ export const CalendarAgendaModal: React.FC<CalendarAgendaModalProps> = ({
                         {ev.type}
                       </span>
                       <button
-                        onClick={() => onDeleteEvent(ev.id)}
+                        onClick={() => {
+                          onDeleteEvent(ev.id);
+                          void pushCalDavWrite('delete', ev);
+                        }}
                         className="p-1 rounded text-slate-500 hover:text-red-400 hover:bg-slate-900"
                         title="Delete event"
                       >

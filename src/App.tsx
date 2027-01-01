@@ -34,9 +34,6 @@ import { EmailList } from './components/EmailList';
 import { EmailReader } from './components/EmailReader';
 import { ComposeModal } from './components/ComposeModal';
 import { ScreenerView } from './components/ScreenerView';
-import { AskMailRagView } from './components/AskMailRagView';
-import { StorageAnalyzerView } from './components/StorageAnalyzerView';
-import { AttachmentGalleryView } from './components/AttachmentGalleryView';
 import { SecurityKeyringModal } from './components/SecurityKeyringModal';
 import { PanicLockOverlay } from './components/PanicLockOverlay';
 import { LegalPrintModal } from './components/LegalPrintModal';
@@ -46,26 +43,24 @@ import { SieveRulesModal } from './components/SieveRulesModal';
 import { P2pSyncModal } from './components/P2pSyncModal';
 import { CalendarAgendaModal } from './components/CalendarAgendaModal';
 import { WatchdogDiagnosticsModal } from './components/WatchdogDiagnosticsModal';
-import { WebGmailSandboxView } from './components/WebGmailSandboxView';
 import { McpServerModal } from './components/McpServerModal';
 import { TaskBoardView } from './components/TaskBoardView';
 import { AliasShieldModal } from './components/AliasShieldModal';
 import { SnippetsAndSignaturesModal } from './components/SnippetsAndSignaturesModal';
-import { InboxAnalyticsView } from './components/InboxAnalyticsView';
 import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { FollowUpsAndScheduledView } from './components/FollowUpsAndScheduledView';
 import { DailyBriefingView, BatchTriageItem } from './components/DailyBriefingView';
 import { SenderFeedView } from './components/SenderFeedView';
-import { ConnectionsHubModal } from './components/ConnectionsHubModal';
 import { AlertsHubModal } from './components/AlertsHubModal';
 import { ConfirmActionModal, PendingLiveAction } from './components/ConfirmActionModal';
 import { DEFAULT_SIEVE_RULES, applySieveRules, SieveRule } from './logic/sieveRules';
 import { parseSearchQuery, matchesSearchQuery } from './logic/searchParser';
 import { buildEmlContent, buildMboxContent, triggerTextDownload } from './logic/emlExporter';
 import { parseEmlWithPostalMime, parseMboxToMessagesAsync } from './logic/emlImporter';
+import { extractInlineImages } from './logic/inlineImages';
 import { CalendarEventItem, CalendarRsvpStatus } from './logic/icsParser';
 import { PrivacyGateMode } from './services/aiClient';
-import { AiCommanderChat, CommanderChatMessage } from './components/AiCommanderChat';
+import type { CommanderChatMessage } from './components/AiCommanderChat';
 import { MailCommandAction, resolveTargetEmails } from './logic/aiCommander';
 import { DEFAULT_HYBRID_AI_SETTINGS, HybridAiSettings } from './logic/aiRouterConfig';
 import { DEFAULT_ALERT_CONFIG, AlertRuleConfig, evaluateEmailAlert } from './logic/alertRules';
@@ -77,6 +72,8 @@ import {
   zeroizeVaultMemory,
   saveVaultSlice,
   loadVaultSlice,
+  exportVaultBackup,
+  importVaultBackup,
 } from './services/vaultDb';
 import {
   GmailProfile,
@@ -95,8 +92,19 @@ import {
   parseVcfToContacts,
   dispatchDesktopNotification,
 } from './services/pushAndVcard';
-import { initNativeIntents } from './services/nativeIntents';
-import { ReleaseUpdaterModal, ReleaseCheckResult } from './components/ReleaseUpdaterModal';
+import { initNativeIntents, parseMailtoUrl, type MailtoIntent } from './services/nativeIntents';
+import {
+  mapImapFolderToEmailFolder,
+  resolveFolderPathForSync,
+  type ImapMailboxInfo,
+} from './logic/imapFolders';
+import {
+  buildImapDeltaRequest,
+  parseFolderSyncStates,
+  updateFolderSyncState,
+  type FolderSyncStates,
+} from './logic/imapSyncState';
+import type { ReleaseCheckResult } from './components/ReleaseUpdaterModal';
 import {
   CURRENT_APP_VERSION,
   DEFAULT_UPDATER_CONFIG,
@@ -106,6 +114,32 @@ import {
 } from './logic/releaseUpdater';
 import { RotateCcw, CheckCircle, ArrowLeft, Server, Upload, Download } from 'lucide-react';
 import { OnboardingModal, OnboardingProvider } from './components/OnboardingModal';
+
+// Heavy views/modals are split into on-demand chunks to keep the initial bundle lean.
+const AskMailRagView = React.lazy(() =>
+  import('./components/AskMailRagView').then((m) => ({ default: m.AskMailRagView }))
+);
+const StorageAnalyzerView = React.lazy(() =>
+  import('./components/StorageAnalyzerView').then((m) => ({ default: m.StorageAnalyzerView }))
+);
+const AttachmentGalleryView = React.lazy(() =>
+  import('./components/AttachmentGalleryView').then((m) => ({ default: m.AttachmentGalleryView }))
+);
+const InboxAnalyticsView = React.lazy(() =>
+  import('./components/InboxAnalyticsView').then((m) => ({ default: m.InboxAnalyticsView }))
+);
+const WebGmailSandboxView = React.lazy(() =>
+  import('./components/WebGmailSandboxView').then((m) => ({ default: m.WebGmailSandboxView }))
+);
+const ConnectionsHubModal = React.lazy(() =>
+  import('./components/ConnectionsHubModal').then((m) => ({ default: m.ConnectionsHubModal }))
+);
+const AiCommanderChat = React.lazy(() =>
+  import('./components/AiCommanderChat').then((m) => ({ default: m.AiCommanderChat }))
+);
+const ReleaseUpdaterModal = React.lazy(() =>
+  import('./components/ReleaseUpdaterModal').then((m) => ({ default: m.ReleaseUpdaterModal }))
+);
 
 const ONBOARDING_SEEN_KEY = 'omnimail_onboarding_v2_seen';
 const SEED_PURGE_KEY = 'omnimail_seed_purge_v2';
@@ -343,6 +377,8 @@ export default function App() {
   const imapIdleAbortRef = React.useRef<AbortController | null>(null);
   const [imapIdleActive, setImapIdleActive] = useState(false);
   const [imapIdleStatus, setImapIdleStatus] = useState<string | null>(null);
+  const [imapFolders, setImapFolders] = useState<ImapMailboxInfo[]>([]);
+  const [selectedImapFolderPath, setSelectedImapFolderPath] = useState('INBOX');
 
   const [showCardDav, setShowCardDav] = useState(false);
   const [cardDavUrl, setCardDavUrl] = useState('');
@@ -406,6 +442,10 @@ export default function App() {
   const [composeToPrefill, setComposeToPrefill] = useState<string[] | null>(null);
   const [composeSubjectPrefill, setComposeSubjectPrefill] = useState<string | null>(null);
   const [composeBodyPrefill, setComposeBodyPrefill] = useState<string | null>(null);
+  const [composeAttachmentsPrefill, setComposeAttachmentsPrefill] = useState<
+    Array<{ name: string; size: number; type: string; contentBase64?: string }> | null
+  >(null);
+  const importMailFileRef = React.useRef<((file: File) => Promise<void>) | null>(null);
   const [isAiCommanderOpen, setIsAiCommanderOpen] = useState(false);
   const [commanderMessages, setCommanderMessages] = useState<CommanderChatMessage[]>([]);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
@@ -664,17 +704,44 @@ export default function App() {
     };
   }, [hydrateVaultFromIndexedDb]);
 
-  // Native Android mailto: intents (from FairEmail-derived manifest filters)
-  // open Compose with the recipient/subject/body prefilled.
+  // Native Android intents: mailto: deep links, Share Target payloads and .eml.
+  const applyNativeIntent = React.useCallback((intent: MailtoIntent) => {
+    if (intent.eml?.contentBase64) {
+      try {
+        const binary = atob(intent.eml.contentBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const file = new File([bytes], intent.eml.name || 'message.eml', {
+          type: intent.eml.type || 'message/rfc822',
+        });
+        void importMailFileRef.current?.(file);
+        return;
+      } catch {
+        // Malformed base64 payload — fall through to Compose prefill.
+      }
+    }
+    setComposeInitialReply(null);
+    setComposeToPrefill(intent.to.length > 0 ? intent.to : null);
+    setComposeSubjectPrefill(intent.subject || null);
+    setComposeBodyPrefill(intent.body || '');
+    setComposeAttachmentsPrefill(
+      intent.attachments && intent.attachments.length > 0
+        ? intent.attachments.map((a) => ({
+            name: a.name,
+            size: a.size,
+            type: a.type,
+            ...(a.contentBase64 ? { contentBase64: a.contentBase64 } : {}),
+          }))
+        : null
+    );
+    setIsComposeOpen(true);
+  }, []);
+
   useEffect(() => {
     let disposed = false;
     let cleanup: (() => void) | undefined;
     void initNativeIntents((intent) => {
-      setComposeInitialReply(null);
-      setComposeToPrefill(intent.to.length > 0 ? intent.to : null);
-      setComposeSubjectPrefill(intent.subject || null);
-      setComposeBodyPrefill(intent.body || '');
-      setIsComposeOpen(true);
+      applyNativeIntent(intent);
     })
       .then((off) => {
         if (disposed) off();
@@ -687,7 +754,40 @@ export default function App() {
       disposed = true;
       cleanup?.();
     };
-  }, []);
+  }, [applyNativeIntent]);
+
+  // Windows desktop bridge: Ctrl+K hotkey, jump-list compose and mailto: links.
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.omnimailUpdater : undefined;
+    if (!bridge) return;
+    const cleanups: Array<() => void> = [];
+    if (bridge.onOpenCommandPalette) {
+      cleanups.push(bridge.onOpenCommandPalette(() => setIsCommandPaletteOpen(true)));
+    }
+    if (bridge.onOpenCompose) {
+      cleanups.push(
+        bridge.onOpenCompose(() => {
+          setComposeInitialReply(null);
+          setComposeToPrefill(null);
+          setComposeSubjectPrefill(null);
+          setComposeBodyPrefill(null);
+          setComposeAttachmentsPrefill(null);
+          setIsComposeOpen(true);
+        })
+      );
+    }
+    if (bridge.onOpenMailto) {
+      cleanups.push(
+        bridge.onOpenMailto((url) => {
+          const intent = parseMailtoUrl(url);
+          if (intent) applyNativeIntent(intent);
+        })
+      );
+    }
+    return () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }, [applyNativeIntent]);
 
   // Debounced AES-GCM encryption of active vault slices into IndexedDB
   useEffect(() => {
@@ -736,6 +836,18 @@ export default function App() {
       setEmails(updater);
     }
   };
+
+  const totalUnreadCount = useMemo(
+    () => displayedEmails.reduce((sum, msg) => sum + (msg.isRead ? 0 : 1), 0),
+    [displayedEmails]
+  );
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.omnimailUpdater : undefined;
+    if (!bridge?.setUnreadBadge) return;
+    void bridge.setUnreadBadge(totalUnreadCount).catch(() => {
+      // Badge updates are best-effort (unsupported platforms).
+    });
+  }, [totalUnreadCount]);
 
   const liveConnectedCount =
     (gmailConnected ? 1 : 0) +
@@ -934,14 +1046,68 @@ export default function App() {
     }
   };
 
-  const handleSyncImap = async (cfg: ImapSmtpConnectionConfig, password: string) => {
+  const loadImapDeltaStates = (accountId: string): FolderSyncStates => {
+    try {
+      return parseFolderSyncStates(window.localStorage.getItem(`omnimail_imap_delta_${accountId}`));
+    } catch {
+      return {};
+    }
+  };
+
+  const saveImapDeltaStates = (accountId: string, states: FolderSyncStates): void => {
+    try {
+      window.localStorage.setItem(`omnimail_imap_delta_${accountId}`, JSON.stringify(states));
+    } catch {
+      // Local storage unavailable — delta sync simply falls back to the last window.
+    }
+  };
+
+  const fetchImapFolders = async (
+    cfg: ImapSmtpConnectionConfig,
+    password: string,
+    proxyUrl?: string
+  ): Promise<ImapMailboxInfo[]> => {
+    const res = await apiFetch('/api/mail/imap/folders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: cfg.imapHost,
+        port: cfg.imapPort,
+        tls: cfg.imapTls,
+        username: cfg.username,
+        password,
+        ...(proxyUrl ? { proxy: proxyUrl } : {}),
+      }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.ok || !Array.isArray(json.folders)) {
+      throw new Error(json.error || `IMAP folder listing failed (${res.status})`);
+    }
+    return (json.folders as Array<{ path: string; name?: string; specialUse?: string | null; delimiter?: string }>)
+      .filter((f) => typeof f?.path === 'string' && f.path.length > 0)
+      .map((f) => ({
+        path: f.path,
+        name: f.name || f.path,
+        specialUse: f.specialUse ?? null,
+        delimiter: f.delimiter || '/',
+      }));
+  };
+
+  const handleSyncImap = async (
+    cfg: ImapSmtpConnectionConfig,
+    password: string,
+    options?: { folder?: string; forceFolders?: boolean }
+  ) => {
     setImapConfig(cfg);
     imapPasswordRef.current = password;
     setImapBusy(true);
     setImapStatus(null);
     const targetAccountId = imapAccountId(cfg);
     const proxyUrl = resolveProxyUrl(accounts.find((a) => a.id === targetAccountId));
+    const targetBox = String(options?.folder || selectedImapFolderPath || 'INBOX').trim() || 'INBOX';
     try {
+      const deltaStates = loadImapDeltaStates(targetAccountId);
+      const deltaRequest = buildImapDeltaRequest(deltaStates, targetBox);
       const res = await apiFetch('/api/mail/imap/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -952,6 +1118,8 @@ export default function App() {
           username: cfg.username,
           password,
           limit: 15,
+          folder: targetBox,
+          ...deltaRequest,
           ...(proxyUrl ? { proxy: proxyUrl } : {}),
         }),
       });
@@ -959,6 +1127,17 @@ export default function App() {
       if (!res.ok || !json.ok) {
         throw new Error(json.error || `IMAP sync failed (${res.status})`);
       }
+      let foldersForSync = imapFolders;
+      if (imapFolders.length === 0 || options?.forceFolders) {
+        try {
+          foldersForSync = await fetchImapFolders(cfg, password, proxyUrl);
+          setImapFolders(foldersForSync);
+        } catch {
+          foldersForSync = imapFolders;
+        }
+      }
+      const folderInfo = foldersForSync.find((f) => f.path === targetBox);
+      const mappedFolder = mapImapFolderToEmailFolder(targetBox, folderInfo?.name, folderInfo?.specialUse);
       const items = Array.isArray(json.messages)
         ? (json.messages as Array<{ uid: number; flags: string[]; rawBase64: string }>)
         : [];
@@ -977,23 +1156,55 @@ export default function App() {
           const bytes = new Uint8Array(binary.length);
           for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
           const msg = await parseEmlWithPostalMime(bytes, accId, idx);
-          msg.id = `imap_${cfg.username}_${item.uid}`;
+          msg.id = `imap_${cfg.username}_${targetBox}_${item.uid}`;
           msg.externalProvider = 'imap';
           msg.externalId = String(item.uid);
+          msg.folder = mappedFolder;
           msg.isRead = item.flags.includes('\\Seen');
           msg.isStarred = item.flags.includes('\\Flagged');
           return msg;
         })
       );
+      const uidValidity = Number(json.uidValidity) || 0;
+      const nextStates = updateFolderSyncState(deltaStates, {
+        folder: targetBox,
+        uidValidity,
+        fetchedUids: items.map((item) => Number(item.uid) || 0),
+        previousLastUid: deltaRequest.sinceUid,
+      });
+      saveImapDeltaStates(targetAccountId, nextStates);
       mergeLiveMessages(parsedMsgs);
-      setImapStatus(`Connected · synced ${parsedMsgs.length} IMAP message(s) from ${cfg.imapHost}.`);
-      showStatusToast(`Synced ${parsedMsgs.length} IMAP message(s).`);
+      setSelectedImapFolderPath(targetBox);
+      setSelectedFolder(mappedFolder);
+      const deltaLabel = json.delta ? 'delta' : 'window';
+      const truncatedNote = json.truncated ? ' · 20 MB response cap reached' : '';
+      setImapStatus(
+        `Connected · synced ${parsedMsgs.length} IMAP message(s) (${deltaLabel}) from ${cfg.imapHost}/${targetBox}${truncatedNote}.`
+      );
+      showStatusToast(`Synced ${parsedMsgs.length} IMAP message(s) from ${targetBox}${truncatedNote}.`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'IMAP sync failed.';
       setImapStatus(`Failed: ${msg}`);
       showStatusToast(msg);
     } finally {
       setImapBusy(false);
+    }
+  };
+
+  const handleSelectImapFolder = (folder: ImapMailboxInfo) => {
+    setActiveView('folder');
+    setSelectedImapFolderPath(folder.path);
+    setSelectedFolder(mapImapFolderToEmailFolder(folder.path, folder.name, folder.specialUse));
+    setMobileViewingReader(false);
+    const account =
+      accounts.find((a) => a.imapConfig && a.id === activeAccountId) ||
+      accounts.find((a) => a.imapConfig && a.id === imapAccountId(imapConfig)) ||
+      accounts.find((a) => a.imapConfig);
+    const cfg = account?.imapConfig || imapConfig;
+    const pass = (account && mailSecretsRef.current[account.id]) || imapPasswordRef.current;
+    if (cfg?.imapHost && cfg.username && pass) {
+      setWorkspaceMode('live');
+      void handleSyncImap(cfg, pass, { folder: folder.path });
     }
   };
 
@@ -1022,67 +1233,93 @@ export default function App() {
     setImapIdleStatus(`Opening RFC 2177 IMAP IDLE stream to ${cfg.imapHost}...`);
 
     void (async () => {
-      try {
-        const res = await apiFetch('/api/mail/imap/idle', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            host: cfg.imapHost,
-            port: cfg.imapPort,
-            secure: cfg.imapTls,
-            user: cfg.username,
-            pass: effectivePass,
-            mailbox: 'INBOX',
-            ...(idleProxyUrl ? { proxy: idleProxyUrl } : {}),
-          }),
-          signal: controller.signal,
-        });
+      let attempt = 0;
+      while (!controller.signal.aborted) {
+        try {
+          setImapIdleStatus(
+            attempt === 0
+              ? `Opening RFC 2177 IMAP IDLE stream to ${cfg.imapHost}...`
+              : `Reconnecting IMAP IDLE (attempt ${attempt})...`
+          );
+          const res = await apiFetch('/api/mail/imap/idle', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              host: cfg.imapHost,
+              port: cfg.imapPort,
+              secure: cfg.imapTls,
+              user: cfg.username,
+              pass: effectivePass,
+              mailbox: 'INBOX',
+              ...(idleProxyUrl ? { proxy: idleProxyUrl } : {}),
+            }),
+            signal: controller.signal,
+          });
 
-        if (!res.ok || !res.body) {
-          const errJson = await res.json().catch(() => ({}));
-          throw new Error(errJson.error || `IMAP IDLE HTTP ${res.status}`);
-        }
+          if (!res.ok || !res.body) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.error || `IMAP IDLE HTTP ${res.status}`);
+          }
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let gotConnected = false;
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
-          buffer = frames.pop() || '';
-          for (const frame of frames) {
-            const eventMatch = frame.match(/^event:\s*(.+)$/m);
-            const dataMatch = frame.match(/^data:\s*(.+)$/m);
-            if (!eventMatch || !dataMatch) continue;
-            const evName = eventMatch[1].trim();
-            const payload = JSON.parse(dataMatch[1]) as Record<string, unknown>;
-            if (evName === 'connected') {
-              setImapIdleStatus(
-                `IDLE Live Push connected (${String(payload.mailbox || 'INBOX')} · ${Number(payload.exists || 0)} msgs)`
-              );
-              showStatusToast(`IMAP IDLE Push active on ${cfg.imapHost}.`);
-            } else if (evName === 'exists') {
-              const added = Number(payload.newMessages || 1);
-              setImapIdleStatus(`Push event: +${added} new message(s) at ${new Date().toLocaleTimeString()}`);
-              showStatusToast(`IMAP IDLE Push: ${added} new email(s) arrived — syncing...`);
-              void handleSyncImap(cfg, effectivePass);
-            } else if (evName === 'error') {
-              setImapIdleStatus(`IDLE Error: ${String(payload.message || 'stream failed')}`);
-            } else if (evName === 'rotate') {
-              setImapIdleStatus('IDLE session rotated cleanly (5 min cap). Click Start IDLE Push to resume.');
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const frames = buffer.split('\n\n');
+            buffer = frames.pop() || '';
+            for (const frame of frames) {
+              const eventMatch = frame.match(/^event:\s*(.+)$/m);
+              const dataMatch = frame.match(/^data:\s*(.+)$/m);
+              if (!eventMatch || !dataMatch) continue;
+              const evName = eventMatch[1].trim();
+              const payload = JSON.parse(dataMatch[1]) as Record<string, unknown>;
+              if (evName === 'connected') {
+                gotConnected = true;
+                attempt = 0;
+                setImapIdleStatus(
+                  `IDLE Live Push connected (${String(payload.mailbox || 'INBOX')} · ${Number(payload.exists || 0)} msgs)`
+                );
+                showStatusToast(`IMAP IDLE Push active on ${cfg.imapHost}.`);
+              } else if (evName === 'exists') {
+                const added = Number(payload.newMessages || 1);
+                setImapIdleStatus(`Push event: +${added} new message(s) at ${new Date().toLocaleTimeString()}`);
+                showStatusToast(`IMAP IDLE Push: ${added} new email(s) arrived — syncing...`);
+                void handleSyncImap(cfg, effectivePass);
+              } else if (evName === 'error') {
+                setImapIdleStatus(`IDLE Error: ${String(payload.message || 'stream failed')} — retrying...`);
+              } else if (evName === 'rotate') {
+                setImapIdleStatus('IDLE session rotated (5 min cap) — reconnecting automatically...');
+              }
             }
           }
+          if (!gotConnected) {
+            attempt += 1;
+          }
+        } catch (err: unknown) {
+          if ((err as { name?: string })?.name === 'AbortError' || controller.signal.aborted) {
+            break;
+          }
+          attempt += 1;
+          setImapIdleStatus(`IDLE reconnecting: ${err instanceof Error ? err.message : 'connection error'}`);
         }
-      } catch (err: unknown) {
-        if ((err as { name?: string })?.name !== 'AbortError') {
-          setImapIdleStatus(`IDLE Failed: ${err instanceof Error ? err.message : 'connection error'}`);
-        }
-      } finally {
-        setImapIdleActive(false);
+        if (controller.signal.aborted) break;
+        const backoffMs = Math.min(30_000, 1500 * Math.max(1, attempt));
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, backoffMs);
+          controller.signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        });
+      }
+      if (imapIdleAbortRef.current === controller) {
         imapIdleAbortRef.current = null;
+        setImapIdleActive(false);
       }
     })();
   };
@@ -1390,12 +1627,29 @@ export default function App() {
 
   const handleCancelSend = (outboxId: string) => {
     const item = outboxQueue.find((o) => o.id === outboxId);
+    if (!item) {
+      void (async () => {
+        try {
+          const res = await apiFetch(`/api/mail/outbox/${encodeURIComponent(outboxId)}`, {
+            method: 'DELETE',
+          });
+          if (!res.ok) {
+            const json = await res.json().catch(() => ({}));
+            throw new Error(json.error || `Undo failed (${res.status})`);
+          }
+          setUndoToast(null);
+          showStatusToast('Send cancelled — message was not delivered.');
+        } catch (err: unknown) {
+          setUndoToast(null);
+          showStatusToast(err instanceof Error ? err.message : 'Undo window already closed.');
+        }
+      })();
+      return;
+    }
     setOutboxQueue((prev) => prev.filter((o) => o.id !== outboxId));
     setUndoToast(null);
-    if (item) {
-      showStatusToast('Send cancelled. Restored draft.');
-      setIsComposeOpen(true);
-    }
+    showStatusToast('Send cancelled. Restored draft.');
+    setIsComposeOpen(true);
   };
 
   // Filtered emails using unified/single account mode + searchParser operators
@@ -1594,7 +1848,7 @@ export default function App() {
           tls: target.cfg.imapTls,
           username: target.cfg.username,
           password: target.password,
-          folder: 'INBOX',
+          folder: resolveFolderPathForSync(msg.folder, imapFolders) || 'INBOX',
           uid: target.uid,
           ...(target.proxy ? { proxy: target.proxy } : {}),
           ...extra,
@@ -1786,6 +2040,34 @@ export default function App() {
     } catch {
       showStatusToast(`Could not parse ${file.name}.`);
     }
+  };
+  importMailFileRef.current = handleImportMailFile;
+
+  const handleExportVaultBackup = async (passphrase: string): Promise<string> => {
+    await Promise.all([
+      saveVaultSlice('emails', emails),
+      saveVaultSlice('contacts', contacts),
+      saveVaultSlice('pgpKeys', pgpKeys),
+      saveVaultSlice('sieveRules', sieveRules),
+      saveVaultSlice('tasks', tasks),
+      saveVaultSlice('labels', labels),
+      saveVaultSlice('snippets', snippets),
+      saveVaultSlice('aliases', aliases),
+      saveVaultSlice('accounts', accounts),
+      saveVaultSlice('mailSecrets', { ...mailSecretsRef.current }),
+      saveVaultSlice('drafts', emails.filter((m) => m.folder === 'drafts')),
+      saveVaultSlice('settings', { privacyMode, density, sortBy, workspaceMode }),
+    ]);
+    return exportVaultBackup(passphrase);
+  };
+
+  const handleImportVaultBackup = async (
+    backupJson: string,
+    passphrase: string
+  ): Promise<{ importedSlices: number }> => {
+    const result = await importVaultBackup(backupJson, passphrase);
+    await hydrateVaultFromIndexedDb();
+    return { importedSlices: result.importedSlices };
   };
 
   const handleQuickReply = (email: EmailMessage, text: string) => {
@@ -2347,19 +2629,31 @@ export default function App() {
         ],
         confirmLabel: 'Send via Gmail',
         onConfirm: async () => {
+          const inline = message.encryptE2ee
+            ? { html: message.bodyHtml, images: [] }
+            : await extractInlineImages(message.bodyHtml);
           await sendGmailMessage(token, {
             fromEmail,
             to: message.to,
             subject: message.subject,
             textBody: plainBody,
+            htmlBody: message.encryptE2ee ? undefined : inline.html,
             isOpenPgpArmored: message.encryptE2ee,
-            attachments: message.attachments
-              .filter((a) => Boolean(a.contentBase64))
-              .map((a) => ({
-                filename: a.name,
-                contentType: a.type || 'application/octet-stream',
-                contentBase64: a.contentBase64 as string,
+            attachments: [
+              ...message.attachments
+                .filter((a) => Boolean(a.contentBase64))
+                .map((a) => ({
+                  filename: a.name,
+                  contentType: a.type || 'application/octet-stream',
+                  contentBase64: a.contentBase64 as string,
+                })),
+              ...inline.images.map((img) => ({
+                filename: img.filename,
+                contentType: img.contentType,
+                contentBase64: img.contentBase64,
+                cid: img.cid,
               })),
+            ],
           });
           showStatusToast(`Delivered live Gmail message to ${message.to.join(', ')}.`);
         },
@@ -2380,35 +2674,66 @@ export default function App() {
         ],
         confirmLabel: 'Send via SMTP',
         onConfirm: async () => {
-          const res = await apiFetch('/api/mail/smtp/send', {
+          const inline = message.encryptE2ee
+            ? { html: message.bodyHtml, images: [] }
+            : await extractInlineImages(message.bodyHtml);
+          const appendToSent =
+            smtpCfg.imapHost && smtpCfg.username && smtpPassword
+              ? {
+                  host: smtpCfg.imapHost,
+                  port: smtpCfg.imapPort,
+                  tls: smtpCfg.imapTls,
+                  username: smtpCfg.username,
+                  password: smtpPassword,
+                  ...(smtpProxyUrl ? { proxy: smtpProxyUrl } : {}),
+                }
+              : undefined;
+          const res = await apiFetch('/api/mail/outbox', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              host: smtpCfg.smtpHost,
-              port: smtpCfg.smtpPort,
-              secure: smtpCfg.smtpSecure,
-              username: smtpCfg.username,
-              password: smtpPassword,
-              from: smtpCfg.username,
-              to: message.to,
-              subject: message.subject,
-              text: plainBody,
-              html: message.encryptE2ee ? undefined : message.bodyHtml,
-              attachments: message.attachments
-                .filter((a) => Boolean(a.contentBase64))
-                .map((a) => ({
-                  filename: a.name,
-                  contentType: a.type || 'application/octet-stream',
-                  contentBase64: a.contentBase64 as string,
-                })),
-              ...(smtpProxyUrl ? { proxy: smtpProxyUrl } : {}),
+              accountId: message.accountId,
+              connection: {
+                host: smtpCfg.smtpHost,
+                port: smtpCfg.smtpPort,
+                secure: smtpCfg.smtpSecure,
+                username: smtpCfg.username,
+                password: smtpPassword,
+                ...(smtpProxyUrl ? { proxy: smtpProxyUrl } : {}),
+              },
+              message: {
+                from: smtpCfg.username,
+                to: message.to,
+                subject: message.subject,
+                text: plainBody,
+                ...(message.encryptE2ee ? {} : { html: inline.html }),
+                attachments: [
+                  ...message.attachments
+                    .filter((a) => Boolean(a.contentBase64))
+                    .map((a) => ({
+                      filename: a.name,
+                      contentType: a.type || 'application/octet-stream',
+                      contentBase64: a.contentBase64 as string,
+                    })),
+                  ...inline.images.map((img) => ({
+                    filename: img.filename,
+                    contentType: img.contentType,
+                    contentBase64: img.contentBase64,
+                    cid: img.cid,
+                  })),
+                ],
+              },
+              ...(appendToSent ? { saveToSent: appendToSent } : {}),
+              undoSeconds: 10,
             }),
           });
           const json = await res.json().catch(() => ({}));
-          if (!res.ok || !json.ok) {
-            throw new Error(json.error || `SMTP delivery failed (${res.status})`);
+          if (!res.ok || !json.ok || !json.item) {
+            throw new Error(json.error || `SMTP queue failed (${res.status})`);
           }
-          showStatusToast(`Delivered live SMTP message to ${message.to.join(', ')}.`);
+          const queuedId = String(json.item.id || '');
+          setUndoToast({ id: queuedId, subject: message.subject, secondsLeft: 10 });
+          showStatusToast(`Send queued for ${message.to.join(', ')} — 10 seconds to undo.`);
         },
       });
       return;
@@ -2432,6 +2757,92 @@ export default function App() {
     setUndoToast({ id: outboxId, subject: message.subject, secondsLeft: 10 });
   };
 
+  const enqueueServerScheduledSend = async (input: {
+    accountId: string;
+    to: string[];
+    subject: string;
+    bodyHtml: string;
+    sendAt: string;
+    bodyPlainOverride?: string;
+  }): Promise<ScheduledEmailItem | null> => {
+    const scheduledAccount =
+      accounts.find((a) => a.id === input.accountId && a.imapConfig) ||
+      accounts.find((a) => a.id === imapAccountId(imapConfig) && a.imapConfig);
+    const cfg = scheduledAccount?.imapConfig ?? imapConfig;
+    const password =
+      mailSecretsRef.current[input.accountId] || imapPasswordRef.current;
+    if (!cfg?.smtpHost || !cfg.username || !password) return null;
+    const proxyUrl = resolveProxyUrl(scheduledAccount);
+    const plain =
+      input.bodyPlainOverride ??
+      input.bodyHtml
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const inline = await extractInlineImages(input.bodyHtml);
+    const saveToSent =
+      cfg.imapHost && cfg.username
+        ? {
+            host: cfg.imapHost,
+            port: cfg.imapPort,
+            tls: cfg.imapTls,
+            username: cfg.username,
+            password,
+            ...(proxyUrl ? { proxy: proxyUrl } : {}),
+          }
+        : undefined;
+    const res = await apiFetch('/api/mail/outbox', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: input.accountId,
+        connection: {
+          host: cfg.smtpHost,
+          port: cfg.smtpPort,
+          secure: cfg.smtpSecure,
+          username: cfg.username,
+          password,
+          ...(proxyUrl ? { proxy: proxyUrl } : {}),
+        },
+        message: {
+          from: cfg.username,
+          to: input.to,
+          subject: input.subject || '(No Subject)',
+          text: plain,
+          html: inline.html,
+          ...(inline.images.length > 0
+            ? {
+                attachments: inline.images.map((img) => ({
+                  filename: img.filename,
+                  contentType: img.contentType,
+                  contentBase64: img.contentBase64,
+                  cid: img.cid,
+                })),
+              }
+            : {}),
+        },
+        ...(saveToSent ? { saveToSent } : {}),
+        sendAt: input.sendAt,
+      }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.ok || !json.item) {
+      throw new Error(json.error || `Server scheduling failed (${res.status})`);
+    }
+    const item = json.item as { id: string; sendAt: number };
+    return {
+      id: item.id,
+      accountId: input.accountId,
+      to: input.to,
+      subject: input.subject,
+      bodyHtml: input.bodyHtml,
+      sendAt: new Date(item.sendAt).toISOString(),
+      status: 'scheduled',
+      serverManaged: true,
+    };
+  };
+
   const handleScheduleSend = (message: {
     accountId: string;
     to: string[];
@@ -2439,15 +2850,31 @@ export default function App() {
     bodyHtml: string;
     sendAt: string;
   }) => {
-    setScheduledEmails((prev) => [
-      {
-        id: `sched_${Date.now()}`,
-        ...message,
-        status: 'scheduled',
-      },
-      ...prev,
-    ]);
-    showStatusToast(`Email scheduled for ${new Date(message.sendAt).toLocaleString()}.`);
+    void (async () => {
+      try {
+        const serverItem = await enqueueServerScheduledSend(message);
+        if (serverItem) {
+          setScheduledEmails((prev) => [serverItem, ...prev]);
+          showStatusToast(
+            `Email scheduled server-side for ${new Date(serverItem.sendAt).toLocaleString()} (survives app close).`
+          );
+          return;
+        }
+      } catch (err: unknown) {
+        showStatusToast(
+          `Server scheduling unavailable — saved locally (${err instanceof Error ? err.message : 'offline'}).`
+        );
+      }
+      setScheduledEmails((prev) => [
+        {
+          id: `sched_${Date.now()}`,
+          ...message,
+          status: 'scheduled',
+        },
+        ...prev,
+      ]);
+      showStatusToast(`Email scheduled for ${new Date(message.sendAt).toLocaleString()}.`);
+    })();
   };
 
   const handleImportVcfFile = async (file: File) => {
@@ -2533,6 +2960,18 @@ export default function App() {
             setSelectedFolder(folder);
             setActiveView('folder');
             setMobileViewingReader(false);
+            const standardPath = resolveFolderPathForSync(folder, imapFolders);
+            if (standardPath) {
+              setSelectedImapFolderPath(standardPath);
+              const imapAccount =
+                accounts.find((a) => a.imapConfig && a.id === activeAccountId) ||
+                accounts.find((a) => a.imapConfig);
+              const cfg = imapAccount?.imapConfig;
+              const pass = imapAccount ? mailSecretsRef.current[imapAccount.id] : imapPasswordRef.current;
+              if (workspaceMode === 'live' && cfg?.imapHost && cfg.username && pass) {
+                void handleSyncImap(cfg, pass, { folder: standardPath });
+              }
+            }
           }}
           activeView={activeView}
           onSelectView={(view) => {
@@ -2572,6 +3011,9 @@ export default function App() {
           onExportAllMbox={() => handleExportMbox()}
           isMobileOpen={isMobileSidebarOpen}
           onCloseMobile={() => setIsMobileSidebarOpen(false)}
+          imapFolders={imapFolders}
+          selectedImapFolderPath={selectedImapFolderPath}
+          onSelectImapFolder={handleSelectImapFolder}
         />
         )}
 
@@ -2799,6 +3241,7 @@ export default function App() {
         )}
 
         {activeView === 'ai_commander' && (
+          <React.Suspense fallback={null}>
           <AiCommanderChat
             variant="full"
             emails={displayedEmails}
@@ -2818,9 +3261,11 @@ export default function App() {
             }}
             onNotify={showStatusToast}
           />
+          </React.Suspense>
         )}
 
         {activeView === 'ask_rag' && (
+          <React.Suspense fallback={null}>
           <AskMailRagView
             emails={displayedEmails}
             privacyMode={privacyMode}
@@ -2831,6 +3276,7 @@ export default function App() {
               setMobileViewingReader(true);
             }}
           />
+          </React.Suspense>
         )}
 
         {activeView === 'tasks' && (
@@ -2852,6 +3298,7 @@ export default function App() {
         )}
 
         {activeView === 'analytics' && (
+          <React.Suspense fallback={null}>
           <InboxAnalyticsView
             emails={displayedEmails}
             accounts={accounts}
@@ -2862,6 +3309,7 @@ export default function App() {
               setSearchQuery(`from:${senderEmail}`);
             }}
           />
+          </React.Suspense>
         )}
 
         {activeView === 'follow_ups' && (
@@ -2874,24 +3322,82 @@ export default function App() {
               showStatusToast('Follow-up marked resolved.');
             }}
             onCancelScheduled={(id) => {
-              setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'cancelled' } : s)));
-              showStatusToast('Scheduled send cancelled.');
+              const target = scheduledEmails.find((s) => s.id === id);
+              void (async () => {
+                if (target?.serverManaged) {
+                  try {
+                    const res = await apiFetch(`/api/mail/outbox/${encodeURIComponent(id)}`, {
+                      method: 'DELETE',
+                    });
+                    if (!res.ok) {
+                      const json = await res.json().catch(() => ({}));
+                      throw new Error(json.error || `Cancel failed (${res.status})`);
+                    }
+                  } catch (err: unknown) {
+                    showStatusToast(err instanceof Error ? err.message : 'Server schedule cancel failed.');
+                    return;
+                  }
+                }
+                setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'cancelled' } : s)));
+                showStatusToast('Scheduled send cancelled.');
+              })();
             }}
             onSendScheduledNow={(id) => {
               const target = scheduledEmails.find((s) => s.id === id);
-              if (target) {
-                handleQueueSend({
-                  accountId: target.accountId,
-                  to: target.to,
-                  subject: target.subject,
-                  bodyHtml: target.bodyHtml,
-                  attachments: [],
-                  encryptE2ee: false,
-                });
-                setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'sent' } : s)));
+              if (!target) return;
+              if (target.serverManaged) {
+                void (async () => {
+                  try {
+                    const res = await apiFetch(`/api/mail/outbox/${encodeURIComponent(id)}/send-now`, {
+                      method: 'POST',
+                    });
+                    const json = await res.json().catch(() => ({}));
+                    if (!res.ok || !json.ok) throw new Error(json.error || `Send-now failed (${res.status})`);
+                    setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'sent' } : s)));
+                    showStatusToast('Scheduled email released to SMTP immediately.');
+                  } catch (err: unknown) {
+                    showStatusToast(err instanceof Error ? err.message : 'Send-now failed.');
+                  }
+                })();
+                return;
               }
+              handleQueueSend({
+                accountId: target.accountId,
+                to: target.to,
+                subject: target.subject,
+                bodyHtml: target.bodyHtml,
+                attachments: [],
+                encryptE2ee: false,
+              });
+              setScheduledEmails((prev) => prev.map((s) => (s.id === id ? { ...s, status: 'sent' } : s)));
             }}
             onRescheduleEmail={(id, nextIso) => {
+              const target = scheduledEmails.find((s) => s.id === id);
+              if (target?.serverManaged) {
+                void (async () => {
+                  try {
+                    await apiFetch(`/api/mail/outbox/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                    const replacement = await enqueueServerScheduledSend({
+                      accountId: target.accountId,
+                      to: target.to,
+                      subject: target.subject,
+                      bodyHtml: target.bodyHtml,
+                      sendAt: nextIso,
+                    });
+                    if (!replacement) throw new Error('SMTP credentials are not loaded.');
+                    setScheduledEmails((prev) => [
+                      replacement,
+                      ...prev.map((s) => (s.id === id ? { ...s, status: 'cancelled' as const } : s)),
+                    ]);
+                    showStatusToast(`Rescheduled server-side to ${new Date(nextIso).toLocaleString()}.`);
+                    return;
+                  } catch (err: unknown) {
+                    showStatusToast(err instanceof Error ? err.message : 'Reschedule failed.');
+                    return;
+                  }
+                })();
+                return;
+              }
               setScheduledEmails((prev) =>
                 prev.map((s) => (s.id === id ? { ...s, sendAt: nextIso } : s))
               );
@@ -2918,6 +3424,7 @@ export default function App() {
         )}
 
         {activeView === 'storage_analyzer' && (
+          <React.Suspense fallback={null}>
           <StorageAnalyzerView
             emails={displayedEmails}
             accounts={accounts}
@@ -2932,9 +3439,11 @@ export default function App() {
               showStatusToast('Newsletters moved to Trash.');
             }}
           />
+          </React.Suspense>
         )}
 
         {activeView === 'attachments' && (
+          <React.Suspense fallback={null}>
           <AttachmentGalleryView
             emails={displayedEmails}
             privacyMode={privacyMode}
@@ -2962,6 +3471,7 @@ export default function App() {
               showStatusToast(`Добавлено ${tasks.length} задач на Канбан-доску.`);
             }}
           />
+          </React.Suspense>
         )}
 
         {activeView === 'contacts' && (
@@ -3085,6 +3595,7 @@ export default function App() {
         )}
 
         {activeView === 'web_sandbox' && (
+          <React.Suspense fallback={null}>
           <WebGmailSandboxView
             emails={displayedEmails}
             gmailConnected={gmailConnected}
@@ -3108,6 +3619,7 @@ export default function App() {
               setIsComposeOpen(true);
             }}
           />
+          </React.Suspense>
         )}
       </div>
 
@@ -3151,6 +3663,7 @@ export default function App() {
           setComposeToPrefill(null);
           setComposeSubjectPrefill(null);
           setComposeBodyPrefill(null);
+          setComposeAttachmentsPrefill(null);
         }}
         accounts={accounts}
         activeAccount={activeAccount}
@@ -3159,11 +3672,63 @@ export default function App() {
         initialToPrefill={composeToPrefill}
         initialSubjectPrefill={composeSubjectPrefill}
         initialBodyPrefill={composeBodyPrefill}
+        initialAttachments={composeAttachmentsPrefill}
         snippets={snippets}
         signatures={signatures}
         privacyMode={privacyMode}
         onSend={handleQueueSend}
         onScheduleSend={handleScheduleSend}
+        onAutoSaveDraft={(draft) => {
+          const draftMsg: EmailMessage = {
+            id: draft.draftId,
+            threadId: `th_${draft.draftId}`,
+            accountId: draft.accountId,
+            folder: 'drafts',
+            category: 'primary',
+            isRead: true,
+            isStarred: false,
+            from: { name: activeAccount.name, email: activeAccount.email },
+            to: draft.to.map((e) => ({ name: e, email: e })),
+            subject: draft.subject,
+            date: new Date().toISOString(),
+            previewSnippet: draft.bodyPlain.slice(0, 120),
+            bodyHtml: `<div style="font-family: sans-serif; line-height: 1.6;">${draft.bodyPlain
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/\n/g, '<br/>')}</div>`,
+            bodyPlain: draft.bodyPlain,
+            rawHeaders: {
+              From: `"${activeAccount.name}" <${activeAccount.email}>`,
+              To: draft.to.join(', '),
+              Subject: draft.subject,
+            },
+            attachments: [],
+            securityRadar: {
+              dkim: 'none',
+              spf: 'none',
+              dmarc: 'none',
+              arc: 'none',
+              trackingPixelsBlocked: 0,
+              trackersStripped: [],
+              hasHomoglyphSpoof: false,
+              fromReplyToMismatch: false,
+              isEncrypted: false,
+            },
+            sizeBytes: draft.bodyPlain.length + 256,
+          };
+          setEmails((prev) => {
+            const idx = prev.findIndex((m) => m.id === draft.draftId);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = draftMsg;
+              return next;
+            }
+            return [draftMsg, ...prev];
+          });
+        }}
+        onDiscardDraft={(draftId) => {
+          setEmails((prev) => prev.filter((m) => m.id !== draftId));
+        }}
         onSaveDraft={(draft) => {
           const draftMsg: EmailMessage = {
             id: `draft_${Date.now()}`,
@@ -3383,6 +3948,8 @@ export default function App() {
         onOpenUpdates={() => setIsUpdatesOpen(true)}
         onOpenBackup={() => setIsP2pSyncOpen(true)}
       />
+      {isUpdatesOpen && (
+      <React.Suspense fallback={null}>
       <ReleaseUpdaterModal
         isOpen={isUpdatesOpen}
         onClose={() => setIsUpdatesOpen(false)}
@@ -3401,12 +3968,16 @@ export default function App() {
           window.omnimailUpdater?.quitAndInstall();
         }}
       />
+      </React.Suspense>
+      )}
       <OnboardingModal
         open={showOnboarding}
         onConnect={handleOnboardingConnect}
         onDemo={handleOnboardingDemo}
         onBlank={handleOnboardingBlank}
       />
+      {isConnectionsOpen && (
+      <React.Suspense fallback={null}>
       <ConnectionsHubModal
         isOpen={isConnectionsOpen}
         initialTab={connectionsInitialTab}
@@ -3455,7 +4026,11 @@ export default function App() {
           vaultReadyRef.current = true;
           showStatusToast('Master vault passphrase enabled & IndexedDB re-encrypted.');
         }}
+        onExportVaultBackup={handleExportVaultBackup}
+        onImportVaultBackup={handleImportVaultBackup}
       />
+      </React.Suspense>
+      )}
       <AlertsHubModal
         isOpen={isAlertsOpen}
         onClose={() => setIsAlertsOpen(false)}
@@ -3480,9 +4055,11 @@ export default function App() {
           }
         }}
       />
+      {isAiCommanderOpen && activeView !== 'ai_commander' && (
+      <React.Suspense fallback={null}>
       <AiCommanderChat
         variant="drawer"
-        isOpen={isAiCommanderOpen && activeView !== 'ai_commander'}
+        isOpen={isAiCommanderOpen}
         onClose={() => setIsAiCommanderOpen(false)}
         emails={displayedEmails}
         selectedEmail={selectedEmail}
@@ -3501,6 +4078,8 @@ export default function App() {
         }}
         onNotify={showStatusToast}
       />
+      </React.Suspense>
+      )}
 
       <McpServerModal isOpen={isMcpOpen} onClose={() => setIsMcpOpen(false)} emails={displayedEmails} />
 
@@ -3515,8 +4094,20 @@ export default function App() {
           return ok;
         }}
         onUnlock={() => {
-          setIsPanicLocked(false);
-          showStatusToast('Master session restored.');
+          void (async () => {
+            if (!vaultCustomPassphraseEnabled) {
+              const unlocked = await initOrAutoUnlockDefaultVault();
+              if (!unlocked) {
+                showStatusToast('Unable to derive the device vault key.');
+                return;
+              }
+            }
+            if (!vaultReadyRef.current) {
+              await hydrateVaultFromIndexedDb();
+            }
+            setIsPanicLocked(false);
+            showStatusToast('Master session restored.');
+          })();
         }}
       />
     </div>

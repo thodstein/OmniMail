@@ -43,6 +43,7 @@ interface ComposeModalProps {
   initialToPrefill?: string[] | null;
   initialSubjectPrefill?: string | null;
   initialBodyPrefill?: string | null;
+  initialAttachments?: Array<{ name: string; size: number; type: string; contentBase64?: string }> | null;
   snippets: QuickSnippet[];
   signatures: Record<string, string>;
   privacyMode: PrivacyGateMode;
@@ -68,6 +69,14 @@ interface ComposeModalProps {
     subject: string;
     bodyPlain: string;
   }) => void;
+  onAutoSaveDraft?: (draft: {
+    draftId: string;
+    accountId: string;
+    to: string[];
+    subject: string;
+    bodyPlain: string;
+  }) => void;
+  onDiscardDraft?: (draftId: string) => void;
 }
 
 export const ComposeModal: React.FC<ComposeModalProps> = ({
@@ -80,12 +89,15 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   initialToPrefill,
   initialSubjectPrefill,
   initialBodyPrefill,
+  initialAttachments = null,
   snippets,
   signatures,
   privacyMode,
   onSend,
   onScheduleSend,
   onSaveDraft,
+  onAutoSaveDraft,
+  onDiscardDraft,
 }) => {
   const [selectedAccountId, setSelectedAccountId] = useState(activeAccount.id);
   const [toInput, setToInput] = useState('');
@@ -130,6 +142,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const draftSessionIdRef = useRef<string>(`draft_compose_${Date.now()}`);
 
   useEffect(() => {
     if (!isOpen && recognitionRef.current) {
@@ -165,6 +178,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         `${lead}\n\n--- On ${new Date(initialReplyTo.date).toLocaleDateString()}, ${initialReplyTo.from.name} wrote:\n> ${initialReplyTo.bodyPlain.slice(0, 220)}...`
       );
     } else {
+      let restored = false;
       try {
         const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
         if (raw) {
@@ -173,15 +187,18 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
           setSubject(saved.subject || '');
           setBodyText(saved.bodyText || sig);
           setDraftSavedTime('Restored draft');
-          return;
+          setAttachments([]);
+          restored = true;
         }
       } catch {
         // ignore storage error
       }
-      setToInput('');
-      setSubject('');
-      setBodyText(sig);
-      setAttachments([]);
+      if (!restored) {
+        setToInput('');
+        setSubject('');
+        setBodyText(sig);
+        setAttachments([]);
+      }
     }
 
     if (!initialReplyTo && (initialToPrefill?.length || initialSubjectPrefill || initialBodyPrefill)) {
@@ -195,11 +212,24 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
         setBodyText(`${initialBodyPrefill}${sig}`);
       }
     }
-  }, [initialReplyTo, initialToPrefill, initialSubjectPrefill, initialBodyPrefill, isOpen, activeAccount.id]);
 
-  // Real localStorage draft auto-save every 5s
+    if (initialAttachments && initialAttachments.length > 0) {
+      setAttachments(initialAttachments);
+    }
+  }, [
+    initialReplyTo,
+    initialToPrefill,
+    initialSubjectPrefill,
+    initialBodyPrefill,
+    initialAttachments,
+    isOpen,
+    activeAccount.id,
+  ]);
+
+  // Draft auto-save every 5s: localStorage mirror + encrypted vault draft.
   useEffect(() => {
     if (!isOpen) return;
+    draftSessionIdRef.current = `draft_compose_${Date.now()}`;
     const interval = setInterval(() => {
       if (toInput || subject || bodyText) {
         try {
@@ -211,12 +241,19 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
           );
         } catch {
-          // ignore
+          // localStorage unavailable: vault autosave below still runs.
         }
+        onAutoSaveDraft?.({
+          draftId: draftSessionIdRef.current,
+          accountId: selectedAccountId,
+          to: toInput.split(',').map((s) => s.trim()).filter(Boolean),
+          subject: subject || '(No Subject)',
+          bodyPlain: bodyText,
+        });
       }
     }, 5000);
     return () => clearInterval(interval);
-  }, [isOpen, toInput, subject, bodyText, selectedAccountId]);
+  }, [isOpen, toInput, subject, bodyText, selectedAccountId, onAutoSaveDraft]);
 
   if (!isOpen) return null;
 
@@ -562,6 +599,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
     }
 
     localStorage.removeItem(DRAFT_STORAGE_KEY);
+    onDiscardDraft?.(draftSessionIdRef.current);
     const escapedHtml = finalPlain
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
@@ -596,6 +634,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
       return;
     }
     localStorage.removeItem(DRAFT_STORAGE_KEY);
+    onDiscardDraft?.(draftSessionIdRef.current);
     onScheduleSend({
       accountId: currentAccount.id,
       to: toInput.split(',').map((s) => s.trim()).filter(Boolean),
@@ -607,7 +646,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm select-none">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm select-none">
       <div className="w-full max-w-2xl bg-slate-900 border border-slate-700 rounded-xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden text-slate-200">
         {/* Header */}
         <div className="h-12 px-4 border-b border-slate-800 flex items-center justify-between bg-slate-950/80">
@@ -1061,6 +1100,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                     bodyPlain: bodyText,
                   });
                   localStorage.removeItem(DRAFT_STORAGE_KEY);
+                  onDiscardDraft?.(draftSessionIdRef.current);
                   onClose();
                 }}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
@@ -1073,6 +1113,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
             <button
               onClick={() => {
                 localStorage.removeItem(DRAFT_STORAGE_KEY);
+                onDiscardDraft?.(draftSessionIdRef.current);
                 onClose();
               }}
               className="px-3 py-1.5 rounded text-xs text-slate-400 hover:text-slate-200 transition-colors"

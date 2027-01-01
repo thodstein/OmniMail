@@ -14,13 +14,24 @@ import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import { authenticate as mailAuthenticate } from 'mailauth';
 import {
-  fetchWithSafeRedirects,
   sanitizeProxyUrl,
   validateCustomAiEndpointUrl,
   validateExternalMailHost,
 } from '../logic/networkSafety';
 import { parseIcsContent } from '../logic/icsParser';
 import { parseVCardContent } from '../logic/vcardParser';
+import {
+  DAV_PROPFIND_COLLECTIONS,
+  DAV_PROPFIND_HOME,
+  DAV_PROPFIND_PRINCIPAL,
+  buildCollectionItemUrl,
+  buildVCard,
+  buildVEventIcs,
+  parseDavMultistatus,
+  resolveDavUrl,
+  validateDavUid,
+} from '../logic/davHelpers';
+import { createSafeFetch } from './safeFetch';
 
 type PublicHostAssertion = (host: string, allowLoopback?: boolean) => Promise<void>;
 
@@ -34,9 +45,21 @@ interface SignalMessage {
 
 interface P2pRoom {
   code: string;
+  token: string;
   createdAt: number;
   expiresAt: number;
   messages: SignalMessage[];
+}
+
+function safeTokenEquals(expected: string, provided: unknown): boolean {
+  if (typeof provided !== 'string' || provided.length === 0 || provided.length !== expected.length) {
+    return false;
+  }
+  try {
+    return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(provided, 'utf8'));
+  } catch {
+    return false;
+  }
 }
 
 const p2pRooms = new Map<string, P2pRoom>();
@@ -118,6 +141,80 @@ function parseBimiRecord(txt: string | undefined): {
 }
 
 export function registerMailProRoutes(app: Express, assertHostResolvesPublic: PublicHostAssertion): void {
+  const safeFetch = createSafeFetch({
+    validateUrl: (url) => {
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        return { valid: false, reason: 'Only HTTP(S) URLs are allowed.' };
+      }
+      const check = validateCustomAiEndpointUrl(url.toString(), false);
+      return { valid: check.valid, reason: check.reason };
+    },
+    maxRedirects: 3,
+    timeoutMs: 12000,
+    maxBytes: 8 * 1024 * 1024,
+  });
+
+  const basicAuthHeader = (username: string, password: string): string =>
+    `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+
+  const davRequest = async (options: {
+    url: string;
+    method: string;
+    body?: string;
+    depth?: string;
+    username?: string;
+    password?: string;
+    signal: AbortSignal;
+  }): Promise<Response> => {
+    const headers: Record<string, string> = {};
+    if (options.depth !== undefined) headers.Depth = options.depth;
+    if (options.body) headers['Content-Type'] = 'application/xml; charset=utf-8';
+    if (options.username && options.password) {
+      headers.Authorization = basicAuthHeader(options.username, options.password);
+    }
+    return safeFetch(options.url, {
+      method: options.method,
+      headers,
+      ...(options.body ? { body: options.body } : {}),
+      signal: options.signal,
+    });
+  };
+
+  const assertDavUrl = (rawUrl: string): string => {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) throw Object.assign(new Error('DAV URL is required.'), { httpStatus: 400 });
+    let parsed: URL;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      throw Object.assign(new Error('Invalid DAV URL.'), { httpStatus: 400 });
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw Object.assign(new Error('DAV URL must use HTTP(S).'), { httpStatus: 400 });
+    }
+    if (parsed.username || parsed.password) {
+      throw Object.assign(new Error('DAV URL must not embed credentials.'), { httpStatus: 400 });
+    }
+    const check = validateCustomAiEndpointUrl(parsed.toString(), false);
+    if (!check.valid) {
+      throw Object.assign(new Error(check.reason || 'DAV URL must use HTTPS on a public host.'), {
+        httpStatus: 400,
+      });
+    }
+    return parsed.toString();
+  };
+
+  const assertWithinCollection = (collectionUrl: string, itemUrl: string): void => {
+    const collection = new URL(collectionUrl);
+    const item = new URL(itemUrl);
+    const basePath = collection.pathname.endsWith('/') ? collection.pathname : `${collection.pathname}/`;
+    if (item.origin !== collection.origin || !item.pathname.startsWith(basePath)) {
+      throw Object.assign(new Error('DAV item URL must stay within the configured collection.'), {
+        httpStatus: 400,
+      });
+    }
+  };
+
   // 1. Real Cryptographic DKIM / SPF / DMARC / ARC / BIMI verification via mailauth + live DNS
   app.post('/api/mail/auth-verify', async (req, res) => {
     const { rawEml, rawHeaders, senderEmail, senderIp } = req.body as {
@@ -374,16 +471,12 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
   </C:filter>
 </C:calendar-query>`;
 
-      const calRes = await fetchWithSafeRedirects(
-        cleanUrl,
-        {
-          method: 'REPORT',
-          headers,
-          body: reportBody,
-          signal: controller.signal,
-        },
-        (candidate) => validateCustomAiEndpointUrl(candidate, false).valid
-      );
+      const calRes = await safeFetch(cleanUrl, {
+        method: 'REPORT',
+        headers,
+        body: reportBody,
+        signal: controller.signal,
+      });
 
       if (!calRes.ok) {
         res.status(502).json({ ok: false, error: `CalDAV server responded HTTP ${calRes.status}.` });
@@ -412,22 +505,34 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
   // 4. Ephemeral WebRTC P2P Signaling Relay (zero persistent storage; SDP/ICE only)
   app.post('/api/p2p/signal/create', (_req, res) => {
     cleanupExpiredRooms();
+    if (p2pRooms.size >= 500) {
+      res.status(429).json({ ok: false, error: 'Too many active pairing rooms — try again shortly.' });
+      return;
+    }
     let code = generateRoomCode();
     while (p2pRooms.has(code)) code = generateRoomCode();
+    const token = crypto.randomBytes(24).toString('base64url');
     const now = Date.now();
     p2pRooms.set(code, {
       code,
+      token,
       createdAt: now,
       expiresAt: now + ROOM_TTL_MS,
       messages: [],
     });
-    res.json({ ok: true, code, expiresAt: new Date(now + ROOM_TTL_MS).toISOString() });
+    res.json({
+      ok: true,
+      code,
+      token,
+      expiresAt: new Date(now + ROOM_TTL_MS).toISOString(),
+    });
   });
 
   app.post('/api/p2p/signal/post', (req, res) => {
     cleanupExpiredRooms();
-    const { code, senderRole, type, payload } = req.body as {
+    const { code, token, senderRole, type, payload } = req.body as {
       code?: string;
+      token?: string;
       senderRole?: 'host' | 'guest';
       type?: 'offer' | 'answer' | 'ice';
       payload?: unknown;
@@ -437,6 +542,10 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
     const room = p2pRooms.get(roomCode);
     if (!room) {
       res.status(404).json({ ok: false, error: 'Pairing room not found or expired.' });
+      return;
+    }
+    if (!safeTokenEquals(room.token, token)) {
+      res.status(401).json({ ok: false, error: 'Invalid or missing pairing room token.' });
       return;
     }
     if (senderRole !== 'host' && senderRole !== 'guest') {
@@ -476,6 +585,10 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
     const room = p2pRooms.get(roomCode);
     if (!room) {
       res.status(404).json({ ok: false, error: 'Pairing room not found or expired.' });
+      return;
+    }
+    if (!safeTokenEquals(room.token, req.query.token)) {
+      res.status(401).json({ ok: false, error: 'Invalid or missing pairing room token.' });
       return;
     }
     const messages = room.messages.filter((m) => m.senderRole !== role && m.createdAt > since);
@@ -519,16 +632,12 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
   </D:prop>
 </C:addressbook-query>`;
 
-      const cardRes = await fetchWithSafeRedirects(
-        cleanUrl,
-        {
-          method: 'REPORT',
-          headers,
-          body: reportBody,
-          signal: controller.signal,
-        },
-        (candidate) => validateCustomAiEndpointUrl(candidate, false).valid
-      );
+      const cardRes = await safeFetch(cleanUrl, {
+        method: 'REPORT',
+        headers,
+        body: reportBody,
+        signal: controller.signal,
+      });
 
       if (!cardRes.ok) {
         res.status(502).json({ ok: false, error: `CardDAV server responded HTTP ${cardRes.status}.` });
@@ -576,14 +685,13 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
       }
       await assertHostResolvesPublic(parsed.hostname, false);
 
-      const unsubRes = await fetch(cleanUrl, {
+      const unsubRes = await safeFetch(cleanUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
           'User-Agent': 'OmniMail-RFC8058/1.0',
         },
         body: 'List-Unsubscribe=One-Click',
-        redirect: 'manual',
         signal: controller.signal,
       });
 
@@ -651,7 +759,7 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
           'Content-Type': 'application/json',
         };
         if (action === 'list') {
-          const r = await fetch(`${base}/api/v2/aliases?page_id=0`, { headers, signal: controller.signal });
+          const r = await safeFetch(`${base}/api/v2/aliases?page_id=0`, { headers, signal: controller.signal });
           const data = (await r.json().catch(() => ({}))) as { aliases?: Array<Record<string, unknown>>; error?: string };
           if (!r.ok) {
             res.status(r.status).json({ ok: false, error: data.error || `SimpleLogin HTTP ${r.status}` });
@@ -669,7 +777,7 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
           return;
         }
         if (action === 'create') {
-          const r = await fetch(`${base}/api/alias/random/new`, {
+          const r = await safeFetch(`${base}/api/alias/random/new`, {
             method: 'POST',
             headers,
             body: JSON.stringify({ note: String(note || 'OmniMail Shield').slice(0, 120) }),
@@ -700,7 +808,7 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
             res.status(400).json({ ok: false, error: 'aliasId is required for toggle.' });
             return;
           }
-          const r = await fetch(`${base}/api/aliases/${cleanId}/toggle`, {
+          const r = await safeFetch(`${base}/api/aliases/${cleanId}/toggle`, {
             method: 'POST',
             headers,
             signal: controller.signal,
@@ -722,7 +830,7 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
           'X-Requested-With': 'XMLHttpRequest',
         };
         if (action === 'list') {
-          const r = await fetch(`${base}/api/v1/aliases`, { headers, signal: controller.signal });
+          const r = await safeFetch(`${base}/api/v1/aliases`, { headers, signal: controller.signal });
           const body = (await r.json().catch(() => ({}))) as { data?: Array<Record<string, unknown>>; message?: string };
           if (!r.ok) {
             res.status(r.status).json({ ok: false, error: body.message || `Addy.io HTTP ${r.status}` });
@@ -740,7 +848,7 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
           return;
         }
         if (action === 'create') {
-          const r = await fetch(`${base}/api/v1/aliases`, {
+          const r = await safeFetch(`${base}/api/v1/aliases`, {
             method: 'POST',
             headers,
             body: JSON.stringify({
@@ -777,7 +885,7 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
           const endpoint = enabled
             ? `${base}/api/v1/active-aliases`
             : `${base}/api/v1/active-aliases/${cleanId}`;
-          const r = await fetch(endpoint, {
+          const r = await safeFetch(endpoint, {
             method: enabled ? 'POST' : 'DELETE',
             headers,
             body: enabled ? JSON.stringify({ id: String(aliasId) }) : undefined,
@@ -795,6 +903,319 @@ export function registerMailProRoutes(app: Express, assertHostResolvesPublic: Pu
       res.status(502).json({
         ok: false,
         error: err instanceof Error ? err.message : `${provider} API request failed.`,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // 8. CalDAV/CardDAV discovery (principal -> homes -> collections)
+  app.post('/api/dav/discover', async (req, res) => {
+    const { url, username, password } = req.body as {
+      url?: string;
+      username?: string;
+      password?: string;
+    };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const startUrl = assertDavUrl(String(url || ''));
+      const credentials = {
+        username: username ? String(username) : undefined,
+        password: password ? String(password) : undefined,
+      };
+      const principalRes = await davRequest({
+        url: startUrl,
+        method: 'PROPFIND',
+        body: DAV_PROPFIND_PRINCIPAL,
+        depth: '0',
+        ...credentials,
+        signal: controller.signal,
+      });
+      if (!principalRes.ok) {
+        throw Object.assign(new Error(`DAV discovery failed (HTTP ${principalRes.status}).`), {
+          httpStatus: 502,
+        });
+      }
+      const principalItems = parseDavMultistatus(await principalRes.text());
+      const principalHref = principalItems.map((i) => i.currentUserPrincipalHref).find(Boolean);
+      const principalUrl = principalHref ? resolveDavUrl(startUrl, principalHref) : startUrl;
+      let homeItems = principalItems;
+      if (principalHref) {
+        const homeRes = await davRequest({
+          url: principalUrl,
+          method: 'PROPFIND',
+          body: DAV_PROPFIND_HOME,
+          depth: '0',
+          ...credentials,
+          signal: controller.signal,
+        });
+        if (homeRes.ok) {
+          homeItems = parseDavMultistatus(await homeRes.text());
+        }
+      }
+      const calendarHomeHref =
+        homeItems.map((i) => i.calendarHomeSetHref).find(Boolean) ||
+        principalItems.map((i) => i.calendarHomeSetHref).find(Boolean);
+      const addressBookHomeHref =
+        homeItems.map((i) => i.addressBookHomeSetHref).find(Boolean) ||
+        principalItems.map((i) => i.addressBookHomeSetHref).find(Boolean);
+      const calendars: Array<{ url: string; displayName: string; components: string[] }> = [];
+      const addressBooks: Array<{ url: string; displayName: string }> = [];
+
+      const collectCollections = async (
+        homeHref: string | undefined,
+        filter: 'calendar' | 'addressbook'
+      ): Promise<void> => {
+        if (!homeHref) return;
+        const homeUrl = resolveDavUrl(principalUrl, homeHref);
+        const collectionsRes = await davRequest({
+          url: homeUrl,
+          method: 'PROPFIND',
+          body: DAV_PROPFIND_COLLECTIONS,
+          depth: '1',
+          ...credentials,
+          signal: controller.signal,
+        });
+        if (!collectionsRes.ok) return;
+        const items = parseDavMultistatus(await collectionsRes.text());
+        for (const item of items) {
+          let itemUrl: string;
+          try {
+            itemUrl = resolveDavUrl(homeUrl, item.href);
+            assertDavUrl(itemUrl);
+          } catch {
+            continue;
+          }
+          if (filter === 'calendar' && item.isCalendar) {
+            calendars.push({
+              url: itemUrl,
+              displayName: item.displayName || 'Calendar',
+              components: item.supportedComponents,
+            });
+          }
+          if (filter === 'addressbook' && item.isAddressBook) {
+            addressBooks.push({ url: itemUrl, displayName: item.displayName || 'Contacts' });
+          }
+        }
+      };
+
+      await collectCollections(calendarHomeHref, 'calendar');
+      await collectCollections(addressBookHomeHref, 'addressbook');
+      res.json({ ok: true, principalUrl, calendars, addressBooks });
+    } catch (err: unknown) {
+      const status = (err as { httpStatus?: number } | null)?.httpStatus || 502;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'DAV discovery failed.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // 9. CalDAV event write/delete (PUT/DELETE .ics item inside a collection)
+  app.post('/api/caldav/events', async (req, res) => {
+    const { collectionUrl, username, password, action, event, uid, href } = req.body as {
+      collectionUrl?: string;
+      username?: string;
+      password?: string;
+      action?: 'upsert' | 'delete';
+      event?: {
+        uid?: string;
+        summary?: string;
+        start?: string;
+        end?: string;
+        description?: string;
+        location?: string;
+        allDay?: boolean;
+      };
+      uid?: string;
+      href?: string;
+    };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const collection = assertDavUrl(String(collectionUrl || ''));
+      if (action !== 'upsert' && action !== 'delete') {
+        throw Object.assign(new Error('action must be upsert or delete.'), { httpStatus: 400 });
+      }
+      let itemUid = typeof uid === 'string' && uid.trim() ? uid.trim() : undefined;
+      let itemUrl = '';
+      let method = 'PUT';
+      let body: string | undefined;
+      if (action === 'upsert') {
+        if (!event || typeof event !== 'object') {
+          throw Object.assign(new Error('event payload is required for upsert.'), { httpStatus: 400 });
+        }
+        try {
+          const built = buildVEventIcs({
+            uid: event.uid || itemUid,
+            summary: String(event.summary || ''),
+            start: String(event.start || ''),
+            end: String(event.end || ''),
+            ...(event.description ? { description: String(event.description) } : {}),
+            ...(event.location ? { location: String(event.location) } : {}),
+            ...(event.allDay ? { allDay: true } : {}),
+          });
+          itemUid = built.uid;
+          itemUrl = buildCollectionItemUrl(collection, itemUid, 'ics');
+          method = 'PUT';
+          body = built.ics;
+        } catch (buildErr: unknown) {
+          throw Object.assign(
+            new Error(buildErr instanceof Error ? buildErr.message : 'Invalid calendar event.'),
+            { httpStatus: 400 }
+          );
+        }
+      } else {
+        if (href) {
+          itemUrl = resolveDavUrl(collection, String(href));
+          assertWithinCollection(collection, itemUrl);
+        } else {
+          if (!itemUid || !validateDavUid(itemUid)) {
+            throw Object.assign(new Error('A valid uid or href is required for delete.'), {
+              httpStatus: 400,
+            });
+          }
+          itemUrl = buildCollectionItemUrl(collection, itemUid, 'ics');
+        }
+        method = 'DELETE';
+      }
+      const headers: Record<string, string> = {};
+      if (body) headers['Content-Type'] = 'text/calendar; charset=utf-8';
+      if (username && password) headers.Authorization = basicAuthHeader(String(username), String(password));
+      const response = await safeFetch(itemUrl, {
+        method,
+        headers,
+        ...(body ? { body } : {}),
+        signal: controller.signal,
+      });
+      if (action === 'delete' && response.status === 404) {
+        res.json({ ok: true, action, url: itemUrl, uid: itemUid || null, status: 404, deleted: false });
+        return;
+      }
+      if (!response.ok) {
+        throw Object.assign(new Error(`CalDAV ${method} failed (HTTP ${response.status}).`), {
+          httpStatus: 502,
+        });
+      }
+      res.json({
+        ok: true,
+        action,
+        url: itemUrl,
+        uid: itemUid || null,
+        status: response.status,
+        deleted: action === 'delete',
+      });
+    } catch (err: unknown) {
+      const status = (err as { httpStatus?: number } | null)?.httpStatus || 502;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'CalDAV write failed.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // 10. CardDAV contact write/delete (PUT/DELETE .vcf item inside a collection)
+  app.post('/api/carddav/contacts', async (req, res) => {
+    const { collectionUrl, username, password, action, contact, uid, href } = req.body as {
+      collectionUrl?: string;
+      username?: string;
+      password?: string;
+      action?: 'upsert' | 'delete';
+      contact?: {
+        uid?: string;
+        fullName?: string;
+        email?: string;
+        phone?: string;
+        organization?: string;
+        note?: string;
+      };
+      uid?: string;
+      href?: string;
+    };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const collection = assertDavUrl(String(collectionUrl || ''));
+      if (action !== 'upsert' && action !== 'delete') {
+        throw Object.assign(new Error('action must be upsert or delete.'), { httpStatus: 400 });
+      }
+      let itemUid = typeof uid === 'string' && uid.trim() ? uid.trim() : undefined;
+      let itemUrl = '';
+      let method = 'PUT';
+      let body: string | undefined;
+      if (action === 'upsert') {
+        if (!contact || typeof contact !== 'object') {
+          throw Object.assign(new Error('contact payload is required for upsert.'), { httpStatus: 400 });
+        }
+        try {
+          const built = buildVCard({
+            uid: contact.uid || itemUid,
+            fullName: String(contact.fullName || ''),
+            ...(contact.email ? { email: String(contact.email) } : {}),
+            ...(contact.phone ? { phone: String(contact.phone) } : {}),
+            ...(contact.organization ? { organization: String(contact.organization) } : {}),
+            ...(contact.note ? { note: String(contact.note) } : {}),
+          });
+          itemUid = built.uid;
+          itemUrl = buildCollectionItemUrl(collection, itemUid, 'vcf');
+          method = 'PUT';
+          body = built.vcard;
+        } catch (buildErr: unknown) {
+          throw Object.assign(
+            new Error(buildErr instanceof Error ? buildErr.message : 'Invalid contact.'),
+            { httpStatus: 400 }
+          );
+        }
+      } else {
+        if (href) {
+          itemUrl = resolveDavUrl(collection, String(href));
+          assertWithinCollection(collection, itemUrl);
+        } else {
+          if (!itemUid || !validateDavUid(itemUid)) {
+            throw Object.assign(new Error('A valid uid or href is required for delete.'), {
+              httpStatus: 400,
+            });
+          }
+          itemUrl = buildCollectionItemUrl(collection, itemUid, 'vcf');
+        }
+        method = 'DELETE';
+      }
+      const headers: Record<string, string> = {};
+      if (body) headers['Content-Type'] = 'text/vcard; charset=utf-8';
+      if (username && password) headers.Authorization = basicAuthHeader(String(username), String(password));
+      const response = await safeFetch(itemUrl, {
+        method,
+        headers,
+        ...(body ? { body } : {}),
+        signal: controller.signal,
+      });
+      if (action === 'delete' && response.status === 404) {
+        res.json({ ok: true, action, url: itemUrl, uid: itemUid || null, status: 404, deleted: false });
+        return;
+      }
+      if (!response.ok) {
+        throw Object.assign(new Error(`CardDAV ${method} failed (HTTP ${response.status}).`), {
+          httpStatus: 502,
+        });
+      }
+      res.json({
+        ok: true,
+        action,
+        url: itemUrl,
+        uid: itemUid || null,
+        status: response.status,
+        deleted: action === 'delete',
+      });
+    } catch (err: unknown) {
+      const status = (err as { httpStatus?: number } | null)?.httpStatus || 502;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'CardDAV write failed.',
       });
     } finally {
       clearTimeout(timer);

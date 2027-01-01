@@ -57,6 +57,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
 
   // Real WebRTC DataChannel peer-to-peer sync state
   const [roomCode, setRoomCode] = useState('');
+  const [roomToken, setRoomToken] = useState('');
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [rtcStatus, setRtcStatus] = useState<RtcStatus>('idle');
@@ -155,7 +156,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
     };
   };
 
-  const startSignalPolling = (code: string, role: 'host' | 'guest') => {
+  const startSignalPolling = (code: string, role: 'host' | 'guest', token: string) => {
     lastPollTsRef.current = 0;
     if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
     pollTimerRef.current = window.setInterval(async () => {
@@ -163,7 +164,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
       if (!pc) return;
       try {
         const res = await fetch(
-          `/api/p2p/signal/poll?code=${encodeURIComponent(code)}&role=${role}&since=${lastPollTsRef.current}`
+          `/api/p2p/signal/poll?code=${encodeURIComponent(code)}&role=${role}&since=${lastPollTsRef.current}&token=${encodeURIComponent(token)}`
         );
         if (!res.ok) return;
         const json = (await res.json()) as {
@@ -179,7 +180,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
             await apiFetch('/api/p2p/signal/post', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ code, senderRole: 'guest', type: 'answer', payload: answer }),
+              body: JSON.stringify({ code, token, senderRole: 'guest', type: 'answer', payload: answer }),
             });
           } else if (msg.type === 'answer' && role === 'host') {
             if (!pc.currentRemoteDescription) {
@@ -202,13 +203,16 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
     setQrDataUrl(null);
     try {
       const res = await apiFetch('/api/p2p/signal/create', { method: 'POST' });
-      const data = (await res.json()) as { ok?: boolean; code?: string; error?: string };
-      if (!res.ok || !data.ok || !data.code) {
+      const data = (await res.json()) as { ok?: boolean; code?: string; token?: string; error?: string };
+      if (!res.ok || !data.ok || !data.code || !data.token) {
         throw new Error(data.error || 'Could not create signaling room.');
       }
       const code = data.code;
+      const token = data.token;
       setRoomCode(code);
-      const qr = await QRCode.toDataURL(`omnimail://p2p/${code}`, {
+      setRoomToken(token);
+      const inviteLink = `omnimail://p2p/${code}?token=${encodeURIComponent(token)}`;
+      const qr = await QRCode.toDataURL(inviteLink, {
         width: 148,
         margin: 1,
         color: { dark: '#e2e8f0', light: '#0f172a' },
@@ -222,7 +226,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
           void apiFetch('/api/p2p/signal/post', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code, senderRole: 'host', type: 'ice', payload: e.candidate.toJSON() }),
+            body: JSON.stringify({ code, token, senderRole: 'host', type: 'ice', payload: e.candidate.toJSON() }),
           });
         }
       };
@@ -235,12 +239,12 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
       await apiFetch('/api/p2p/signal/post', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, senderRole: 'host', type: 'offer', payload: offer }),
+        body: JSON.stringify({ code, token, senderRole: 'host', type: 'offer', payload: offer }),
       });
 
       setRtcStatus('waiting_peer');
-      setRtcLog(`Room ${code} active. Enter this code on your second device.`);
-      startSignalPolling(code, 'host');
+      setRtcLog(`Room ${code} active. Copy the signed invite link or QR to the second device.`);
+      startSignalPolling(code, 'host', token);
     } catch (err: unknown) {
       setRtcStatus('error');
       setRtcLog(err instanceof Error ? err.message : 'Failed to start WebRTC host.');
@@ -248,9 +252,25 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
   };
 
   const handleJoinPairingRoom = async () => {
-    const code = joinCodeInput.trim().toUpperCase();
-    if (code.length < 4) {
-      setRtcLog('Enter the 6-character pairing code shown on the host device.');
+    const raw = joinCodeInput.trim();
+    let code = '';
+    let token = '';
+    if (/^omnimail:\/\/p2p\//i.test(raw)) {
+      try {
+        const parsed = new URL(raw);
+        code = decodeURIComponent(parsed.pathname.split('/').filter(Boolean)[0] || '').toUpperCase();
+        token = parsed.searchParams.get('token') || '';
+      } catch {
+        code = '';
+        token = '';
+      }
+    } else if (raw.includes(':')) {
+      const [codePart, ...tokenParts] = raw.split(':');
+      code = codePart.trim().toUpperCase();
+      token = tokenParts.join(':').trim();
+    }
+    if (code.length < 4 || !token) {
+      setRtcLog('Paste the full signed invite link (omnimail://p2p/CODE?token=...) or CODE:TOKEN from the host device.');
       return;
     }
     cleanupRtc();
@@ -264,7 +284,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
           void apiFetch('/api/p2p/signal/post', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code, senderRole: 'guest', type: 'ice', payload: e.candidate.toJSON() }),
+            body: JSON.stringify({ code, token, senderRole: 'guest', type: 'ice', payload: e.candidate.toJSON() }),
           });
         }
       };
@@ -272,7 +292,8 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
         wireDataChannel(event.channel);
       };
       setRoomCode(code);
-      startSignalPolling(code, 'guest');
+      setRoomToken(token);
+      startSignalPolling(code, 'guest', token);
     } catch (err: unknown) {
       setRtcStatus('error');
       setRtcLog(err instanceof Error ? err.message : 'Failed to join WebRTC room.');
@@ -352,7 +373,7 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm select-none">
       <div className="w-full max-w-xl bg-slate-900 border border-slate-700 rounded-xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden text-slate-200">
         {/* Header */}
         <div className="h-12 px-4 border-b border-slate-800 flex items-center justify-between bg-slate-950">
@@ -474,9 +495,13 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
                       <span className="font-mono text-base font-bold tracking-widest text-emerald-300">{roomCode}</span>
                       <button
                         type="button"
-                        aria-label="Copy pairing code"
+                        aria-label="Copy signed invite link"
+                        title="Copy signed invite link"
                         onClick={() => {
-                          void navigator.clipboard.writeText(roomCode);
+                          const link = roomToken
+                            ? `omnimail://p2p/${roomCode}?token=${encodeURIComponent(roomToken)}`
+                            : roomCode;
+                          void navigator.clipboard.writeText(link);
                           setCopiedCode(true);
                           setTimeout(() => setCopiedCode(false), 1800);
                         }}
@@ -485,7 +510,10 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
                         {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                       </button>
                     </div>
-                    {qrDataUrl && <img src={qrDataUrl} alt={`QR pairing code ${roomCode}`} className="w-32 h-32 rounded border border-slate-700" />}
+                    <div className="text-[10px] font-mono text-slate-500 break-all text-center">
+                      omnimail://p2p/{roomCode}?token=…
+                    </div>
+                    {qrDataUrl && <img src={qrDataUrl} alt={`QR signed invite link for room ${roomCode}`} className="w-32 h-32 rounded border border-slate-700" />}
                   </div>
                 )}
               </div>
@@ -495,9 +523,10 @@ export const P2pSyncModal: React.FC<P2pSyncModalProps> = ({
                   <input
                     type="text"
                     value={joinCodeInput}
-                    onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase().slice(0, 8))}
-                    placeholder="Peer code (e.g. A7K9P2)"
-                    className="flex-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-2 font-mono text-xs text-slate-100 uppercase outline-none focus:border-emerald-500"
+                    onChange={(e) => setJoinCodeInput(e.target.value.slice(0, 512))}
+                    placeholder="Invite link or CODE:TOKEN"
+                    aria-label="Signed pairing invite link or code and token"
+                    className="flex-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-2 font-mono text-xs text-slate-100 outline-none focus:border-emerald-500"
                   />
                   <button
                     type="button"

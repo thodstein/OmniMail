@@ -28,7 +28,10 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Unit tests
-        run: npx --yes tsx --test src/logic/omnimail.test.ts
+        run: npx --yes tsx --test "src/**/*.test.ts"
+
+      - name: Security audit (production dependencies)
+        run: npm audit --omit=dev --audit-level=high
 
       - name: Type-check
         run: npm run lint
@@ -38,3 +41,6 @@ jobs:
 
       - name: Build embedded server bundle
         run: npm run build:server
+
+      - name: Server integration tests (auth, rate limit, outbox SMTP worker, P2P, MCP)
+        run: npm run test:server

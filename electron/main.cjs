@@ -1,8 +1,21 @@
-const { app, BrowserWindow, shell, ipcMain, Tray, Menu, Notification, nativeImage } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  shell,
+  ipcMain,
+  Tray,
+  Menu,
+  Notification,
+  nativeImage,
+  safeStorage,
+  globalShortcut,
+  session,
+} = require('electron');
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
 const http = require('http');
+const crypto = require('crypto');
 const { fork } = require('child_process');
 
 let autoUpdater = null;
@@ -16,6 +29,214 @@ let mainWindow = null;
 let appTray = null;
 let embeddedServerProcess = null;
 let embeddedServerUrl = null;
+let desktopSettings = { autoLaunch: false };
+const pendingRendererEvents = [];
+
+function desktopSettingsPath() {
+  return path.join(app.getPath('userData'), 'desktop-settings.json');
+}
+
+function loadDesktopSettings() {
+  try {
+    const raw = fs.readFileSync(desktopSettingsPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.autoLaunch === 'boolean') {
+      desktopSettings.autoLaunch = parsed.autoLaunch;
+    }
+  } catch {
+    // No settings file yet — defaults apply.
+  }
+}
+
+function saveDesktopSettings() {
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    fs.writeFileSync(desktopSettingsPath(), JSON.stringify(desktopSettings, null, 2), 'utf8');
+  } catch {
+    // Settings persistence is best-effort; memory state still applies.
+  }
+}
+
+function applyAutoLaunch(enabled) {
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: Boolean(enabled),
+      path: process.execPath,
+      args: ['--hidden'],
+    });
+  } catch {
+    // Auto-launch unsupported on this platform/session.
+  }
+}
+
+function dispatchRendererEvent(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.send(channel, payload);
+    return;
+  }
+  pendingRendererEvents.push({ channel, payload });
+}
+
+function flushRendererEvents() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  while (pendingRendererEvents.length > 0) {
+    const next = pendingRendererEvents.shift();
+    mainWindow.webContents.send(next.channel, next.payload);
+  }
+}
+
+function installCspHeaders() {
+  try {
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      const headers = { ...(details.responseHeaders || {}) };
+      const hasCsp = Object.keys(headers).some((key) => key.toLowerCase() === 'content-security-policy');
+      if (!hasCsp) {
+        headers['Content-Security-Policy'] = [
+          [
+            "default-src 'self'",
+            "script-src 'self' 'wasm-unsafe-eval'",
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+            "font-src 'self' data: https://fonts.gstatic.com",
+            "img-src 'self' data: blob: https:",
+            "connect-src 'self' https: http://127.0.0.1:* http://localhost:* ws: wss:",
+            "worker-src 'self' blob:",
+            "frame-src 'self' https:",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "form-action 'self'",
+          ].join('; '),
+        ];
+      }
+      callback({ responseHeaders: headers });
+    });
+  } catch {
+    // Header injection unavailable in this environment.
+  }
+}
+
+function keystoreFilePath() {
+  return path.join(app.getPath('userData'), 'vault-keystore.bin');
+}
+
+function setupKeystoreHandlers() {
+  ipcMain.handle('keystore:available', () => {
+    try {
+      return Boolean(safeStorage.isEncryptionAvailable());
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('keystore:get-or-create', () => {
+    try {
+      if (!safeStorage.isEncryptionAvailable()) {
+        return { available: false, secret: null };
+      }
+      const file = keystoreFilePath();
+      if (fs.existsSync(file)) {
+        const encrypted = fs.readFileSync(file);
+        if (encrypted.length > 0) {
+          const secret = safeStorage.decryptString(encrypted);
+          if (typeof secret === 'string' && secret.length >= 32) {
+            return { available: true, secret };
+          }
+        }
+      }
+      const secret = crypto.randomBytes(32).toString('base64');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, safeStorage.encryptString(secret), { mode: 0o600 });
+      return { available: true, secret };
+    } catch (err) {
+      return {
+        available: false,
+        secret: null,
+        error: err && err.message ? String(err.message) : 'OS keystore unavailable.',
+      };
+    }
+  });
+}
+
+function setupBadgeHandler() {
+  ipcMain.handle('badge:set', (_event, rawCount) => {
+    const count = Math.max(0, Math.floor(Number(rawCount) || 0));
+    try {
+      app.setBadgeCount(count);
+    } catch {
+      // Badge count unsupported on this platform.
+    }
+    if (process.platform === 'win32' && mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        if (count > 0) {
+          const source = loadAppIcon('tray.png');
+          const icon = source.isEmpty() ? loadAppIcon('icon.png') : source;
+          if (!icon.isEmpty()) {
+            mainWindow.setOverlayIcon(icon.resize({ width: 16, height: 16 }), `${count} unread`);
+          }
+        } else {
+          mainWindow.setOverlayIcon(null, '');
+        }
+      } catch {
+        // Overlay icon unsupported on this platform.
+      }
+    }
+    if (appTray) {
+      try {
+        appTray.setToolTip(count > 0 ? `OmniMail — ${count} unread` : `OmniMail Sovereign v${app.getVersion()}`);
+      } catch {
+        // Tray tooltip update failed.
+      }
+    }
+    return { ok: true };
+  });
+}
+
+function setupJumpList() {
+  if (process.platform !== 'win32') return;
+  try {
+    const iconPath = path.join(__dirname, 'icon.ico');
+    app.setUserTasks([
+      {
+        program: process.execPath,
+        arguments: '--compose',
+        iconPath,
+        iconIndex: 0,
+        title: 'Новое письмо',
+        description: 'Открыть OmniMail с новым письмом',
+      },
+      {
+        program: process.execPath,
+        arguments: '',
+        iconPath,
+        iconIndex: 0,
+        title: 'Открыть OmniMail',
+        description: 'Перейти к входящим сообщениям',
+      },
+    ]);
+  } catch {
+    // Jump lists are Windows-only and may be disabled by policy.
+  }
+}
+
+function registerGlobalShortcuts() {
+  try {
+    globalShortcut.register('CommandOrControl+K', () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      dispatchRendererEvent('app:open-command-palette');
+    });
+  } catch {
+    // Global shortcut registration may fail when another app owns the combo.
+  }
+}
+
+function handleLaunchArguments(argv) {
+  const args = Array.isArray(argv) ? argv : [];
+  if (args.includes('--compose')) {
+    dispatchRendererEvent('app:open-compose');
+  }
+}
 
 function isSafeExternalUrl(raw) {
   try {
@@ -171,12 +392,14 @@ function setupAutoUpdater() {
 
 async function createWindow() {
   const windowIcon = loadAppIcon('icon.png');
+  const startHidden = process.argv.includes('--hidden');
 
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 680,
+    show: !startHidden,
     backgroundColor: '#0b0f17',
     icon: windowIcon.isEmpty() ? undefined : windowIcon,
     title: 'OmniMail — Sovereign Secure Mail Client',
@@ -196,6 +419,16 @@ async function createWindow() {
     }
     return { action: 'deny' };
   });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    flushRendererEvents();
+  });
+
+  if (startHidden) {
+    mainWindow.once('ready-to-show', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+    });
+  }
 
   const remoteUrl = process.env.OMNIMAIL_DESKTOP_URL;
   if (remoteUrl && isSafeExternalUrl(remoteUrl)) {
@@ -238,12 +471,13 @@ function setupTrayAndNotifications() {
   try {
     const trayIcon = loadAppIcon('tray.png');
     appTray = new Tray(trayIcon.isEmpty() ? loadAppIcon('icon.png') : trayIcon);
-    appTray.setToolTip('OmniMail Sovereign v2.6.0');
+    appTray.setToolTip(`OmniMail Sovereign v${app.getVersion()}`);
     const contextMenu = Menu.buildFromTemplate([
       {
         label: 'Show OmniMail',
         click: () => {
           if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
             mainWindow.show();
             mainWindow.focus();
           }
@@ -255,6 +489,16 @@ function setupTrayAndNotifications() {
           if (autoUpdater && app.isPackaged) {
             autoUpdater.checkForUpdates().catch(() => {});
           }
+        },
+      },
+      {
+        label: 'Start with Windows',
+        type: 'checkbox',
+        checked: Boolean(desktopSettings.autoLaunch),
+        click: (menuItem) => {
+          desktopSettings.autoLaunch = Boolean(menuItem.checked);
+          saveDesktopSettings();
+          applyAutoLaunch(desktopSettings.autoLaunch);
         },
       },
       { type: 'separator' },
@@ -276,12 +520,17 @@ const gotSingleLock = app.requestSingleInstanceLock();
 if (!gotSingleLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, commandLine) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
     }
+    handleLaunchArguments(commandLine);
+    const mailtoArg = Array.isArray(commandLine)
+      ? commandLine.find((arg) => typeof arg === 'string' && arg.toLowerCase().startsWith('mailto:'))
+      : null;
+    if (mailtoArg) dispatchRendererEvent('app:open-mailto', mailtoArg);
   });
 }
 
@@ -289,16 +538,34 @@ app.setAsDefaultProtocolClient('mailto');
 
 app.on('open-url', (event, url) => {
   event.preventDefault();
-  if (url && url.startsWith('mailto:') && mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.show();
-    mainWindow.focus();
+  if (url && url.startsWith('mailto:')) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    dispatchRendererEvent('app:open-mailto', url);
   }
 });
 
 app.whenReady().then(async () => {
+  try {
+    app.setAppUserModelId('app.omnimail.sovereign');
+  } catch {
+    // AppUserModelId only affects Windows notification grouping.
+  }
+  loadDesktopSettings();
+  applyAutoLaunch(desktopSettings.autoLaunch);
+  installCspHeaders();
+  setupKeystoreHandlers();
+  setupBadgeHandler();
   await createWindow();
   setupAutoUpdater();
   setupTrayAndNotifications();
+  setupJumpList();
+  registerGlobalShortcuts();
+  handleLaunchArguments(process.argv);
+  const mailtoArg = process.argv.find((arg) => typeof arg === 'string' && arg.toLowerCase().startsWith('mailto:'));
+  if (mailtoArg) dispatchRendererEvent('app:open-mailto', mailtoArg);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) void createWindow();
   });
@@ -306,6 +573,14 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   stopEmbeddedBackend();
+});
+
+app.on('will-quit', () => {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // ignore
+  }
 });
 
 app.on('window-all-closed', () => {

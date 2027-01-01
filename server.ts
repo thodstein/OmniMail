@@ -1,5 +1,6 @@
 import express from 'express';
 import path from 'path';
+import os from 'node:os';
 import dns from 'node:dns/promises';
 import { createHash } from 'node:crypto';
 import dotenv from 'dotenv';
@@ -8,7 +9,6 @@ import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
 import * as SocksModule from 'socks';
 import {
-  fetchWithSafeRedirects,
   isIpv4PrivateOrReserved,
   isLoopbackHostname,
   sanitizeProxyUrl,
@@ -27,6 +27,10 @@ import { registerMcpRoutes } from './src/server/mcpRoutes';
 import { registerMailProRoutes } from './src/server/mailProRoutes';
 import { ImapConnectionPool, type ImapLease } from './src/server/imapPool';
 import { createRateLimiter } from './src/logic/rateLimit';
+import { OutboxQueue, type OutboxConnection, type OutboxMessage, type OutboxPayload } from './src/server/outboxQueue';
+import { buildRawMime } from './src/logic/rawMime';
+import { resolveSmtpTransportOptions } from './src/logic/smtpConfig';
+import { createSafeFetch } from './src/server/safeFetch';
 
 dotenv.config();
 
@@ -809,6 +813,36 @@ function buildPrompt(task: AiTaskType, payload: Record<string, unknown>): { syst
 
 async function startServer() {
   const app = express();
+  const useViteDevServer =
+    process.env.NODE_ENV !== 'production' && process.env.npm_lifecycle_event === 'dev';
+
+  // Hardened response headers for the served web app (production / desktop).
+  if (!useViteDevServer) {
+    app.use((req, res, next) => {
+      res.setHeader(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self' 'wasm-unsafe-eval'",
+          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+          "font-src 'self' data: https://fonts.gstatic.com",
+          "img-src 'self' data: blob: https:",
+          "connect-src 'self' https: http://127.0.0.1:* http://localhost:* ws: wss:",
+          "worker-src 'self' blob:",
+          "frame-src 'self' https:",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+        ].join('; ')
+      );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+      next();
+    });
+  }
+
   app.use(express.json({ limit: '25mb' }));
 
   // Warm IMAP pool for request/response routes (IDLE keeps its dedicated stream).
@@ -862,9 +896,13 @@ async function startServer() {
     });
   }
 
-  // Gentle per-IP rate limit for network-facing endpoints (120 req/min).
-  const apiRateLimiter = createRateLimiter({ limit: 120, windowMs: 60_000 });
-  app.use(['/api/mail', '/api/ai', '/api/alerts', '/api/aliases', '/api/mcp'], (req, res, next) => {
+  // Gentle per-IP rate limit for network-facing endpoints (120 req/min, env-tunable).
+  const configuredRateLimit = Number(process.env.OMNIMAIL_RATE_LIMIT);
+  const apiRateLimiter = createRateLimiter({
+    limit: Number.isFinite(configuredRateLimit) && configuredRateLimit > 0 ? configuredRateLimit : 120,
+    windowMs: 60_000,
+  });
+  app.use(['/api/mail', '/api/ai', '/api/alerts', '/api/aliases', '/api/mcp', '/api/p2p', '/api/caldav', '/api/carddav', '/api/dav'], (req, res, next) => {
     const decision = apiRateLimiter.check(req.ip || req.socket.remoteAddress || 'unknown');
     if (!decision.allowed) {
       res.setHeader('Retry-After', String(decision.retryAfterSec));
@@ -874,7 +912,7 @@ async function startServer() {
     next();
   });
 
-  const APP_VERSION = '2.6.0';
+  const APP_VERSION = '2.7.0';
   const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 
   let geminiCooldownUntilMs = 0;
@@ -915,6 +953,344 @@ async function startServer() {
       }
     }
   };
+
+  // DNS-pinned, redirect-validated fetch for user-supplied HTTPS endpoints.
+  const safeExternalFetch = createSafeFetch({
+    validateUrl: (url) => {
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        return { valid: false, reason: 'Only HTTP(S) URLs are allowed.' };
+      }
+      const check = validateCustomAiEndpointUrl(url.toString(), false);
+      return { valid: check.valid, reason: check.reason };
+    },
+    maxRedirects: 3,
+    timeoutMs: 15000,
+    maxBytes: 8 * 1024 * 1024,
+  });
+
+  // ---- Shared SMTP delivery + IMAP APPEND (Sent copy) pipeline ----
+  type SentCopyConfig = NonNullable<OutboxPayload['saveToSent']>;
+
+  const allowLocalMailForTests =
+    process.env.NODE_ENV === 'test' && process.env.OMNIMAIL_TEST_ALLOW_LOCAL_MAIL === '1';
+
+  const appendRawToImap = async (
+    config: SentCopyConfig,
+    rawMessage: string | Buffer,
+    flags: string[] = ['\\Seen']
+  ): Promise<string> => {
+    const validated = validateImapRequestInput({
+      host: config.host,
+      port: config.port,
+      username: config.username,
+      password: config.password,
+    });
+    if (!validated.ok) {
+      throw Object.assign(new Error(validated.error), { httpStatus: validated.status });
+    }
+    if (!(allowLocalMailForTests && isLoopbackHostname(validated.host))) {
+      await assertHostResolvesPublic(validated.host, false);
+    }
+    const lease = await acquireImapClient({
+      host: validated.host,
+      port: validated.port,
+      tls: config.tls !== false,
+      username: String(config.username),
+      password: String(config.password),
+      proxy: sanitizeProxyUrl(config.proxy),
+    });
+    let failed = false;
+    try {
+      const client = lease.client;
+      const mailboxes = await client.list();
+      const targetFolder = resolveTargetFolder(
+        mailboxes.map((m) => ({
+          path: m.path,
+          name: m.name,
+          specialUse: m.specialUse || null,
+          delimiter: m.delimiter,
+        })),
+        config.folder || 'sent'
+      );
+      await client.append(targetFolder, rawMessage, flags);
+      return targetFolder;
+    } catch (err) {
+      failed = true;
+      throw err;
+    } finally {
+      lease.release(failed);
+    }
+  };
+
+  const validateSmtpInput = (
+    connection: OutboxConnection,
+    message: OutboxMessage
+  ): { host: string; port: number; secure: boolean; requireTLS: boolean } => {
+    const transport = resolveSmtpTransportOptions(connection.host, connection.port, connection.secure);
+    if (!(allowLocalMailForTests && isLoopbackHostname(transport.host))) {
+      const hostCheck = validateExternalMailHost(transport.host, transport.port);
+      if (!hostCheck.valid) {
+        throw Object.assign(new Error(hostCheck.reason || 'Invalid SMTP host.'), { httpStatus: 400 });
+      }
+    }
+    if (!connection.username || !connection.password) {
+      throw Object.assign(new Error('Missing SMTP credentials.'), { httpStatus: 400 });
+    }
+    if (!Array.isArray(message.to) || message.to.length === 0) {
+      throw Object.assign(new Error('Missing SMTP recipients.'), { httpStatus: 400 });
+    }
+    if (Array.isArray(message.attachments) && message.attachments.length > 50) {
+      throw Object.assign(new Error('Too many attachments (max 50).'), { httpStatus: 400 });
+    }
+    return transport;
+  };
+
+  const sendSmtpAndMaybeAppend = async (
+    connection: OutboxConnection,
+    message: OutboxMessage,
+    appendToSent?: SentCopyConfig
+  ): Promise<{
+    messageId: string;
+    sentCopyAppended: boolean;
+    sentCopyError?: string;
+    sentCopyFolder?: string;
+  }> => {
+    const transport = validateSmtpInput(connection, message);
+    if (!(allowLocalMailForTests && isLoopbackHostname(transport.host))) {
+      await assertHostResolvesPublic(transport.host, false);
+    }
+    const proxyUrl = sanitizeProxyUrl(connection.proxy);
+    const transporter = nodemailer.createTransport({
+      host: transport.host,
+      port: transport.port,
+      secure: transport.secure,
+      requireTLS: transport.requireTLS,
+      auth: { user: String(connection.username), pass: String(connection.password) },
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 12000,
+      ...(proxyUrl ? { proxy: proxyUrl } : {}),
+    });
+    if (proxyUrl && /^socks/i.test(proxyUrl)) {
+      // Nodemailer needs the socks module registered for SOCKS proxies.
+      (transporter as unknown as { set?: (key: string, value: unknown) => void }).set?.(
+        'proxy_socks_module',
+        SocksModule
+      );
+    }
+
+    const validAttachments = Array.isArray(message.attachments)
+      ? message.attachments.filter((a) => a && typeof a.contentBase64 === 'string' && a.contentBase64.length > 0)
+      : [];
+    const mailAttachments = validAttachments.map((a) => ({
+      filename: String(a.filename || 'attachment').slice(0, 255),
+      contentType: a.contentType || 'application/octet-stream',
+      content: Buffer.from(String(a.contentBase64), 'base64'),
+      ...(a.cid ? { cid: String(a.cid).replace(/^<|>$/g, '') } : {}),
+    }));
+
+    const info = await transporter.sendMail({
+      from: message.from || connection.username,
+      to: message.to.join(', '),
+      ...(message.cc && message.cc.length > 0 ? { cc: message.cc.join(', ') } : {}),
+      ...(message.bcc && message.bcc.length > 0 ? { bcc: message.bcc.join(', ') } : {}),
+      subject: String(message.subject || '(No Subject)'),
+      text: String(message.text || ''),
+      ...(message.html ? { html: String(message.html) } : {}),
+      ...(mailAttachments.length > 0 ? { attachments: mailAttachments } : {}),
+    });
+
+    let sentCopyAppended = false;
+    let sentCopyError: string | undefined;
+    let sentCopyFolder: string | undefined;
+    if (appendToSent && appendToSent.host && appendToSent.username && appendToSent.password) {
+      try {
+        const raw = buildRawMime({
+          from: message.from || connection.username,
+          to: message.to,
+          cc: message.cc,
+          bcc: message.bcc,
+          subject: String(message.subject || '(No Subject)'),
+          text: String(message.text || ''),
+          ...(message.html ? { html: String(message.html) } : {}),
+          attachments: validAttachments.map((a) => ({
+            filename: String(a.filename || 'attachment'),
+            contentType: a.contentType || 'application/octet-stream',
+            contentBase64: String(a.contentBase64),
+            ...(a.cid ? { cid: String(a.cid).replace(/^<|>$/g, ''), inline: true } : {}),
+          })),
+          ...(info.messageId ? { messageId: String(info.messageId) } : {}),
+        });
+        sentCopyFolder = await appendRawToImap(appendToSent, raw, ['\\Seen']);
+        sentCopyAppended = true;
+      } catch (err: unknown) {
+        sentCopyError = err instanceof Error ? err.message : 'Failed to save a copy to Sent.';
+      }
+    }
+
+    return {
+      messageId: String(info.messageId || ''),
+      sentCopyAppended,
+      ...(sentCopyError ? { sentCopyError } : {}),
+      ...(sentCopyFolder ? { sentCopyFolder } : {}),
+    };
+  };
+
+  // ---- Encrypted persistent outbox (scheduled send + Undo Send hold) ----
+  const outboxFilePath =
+    process.env.OMNIMAIL_OUTBOX_FILE ||
+    path.join(process.env.OMNIMAIL_DATA_DIR || path.join(os.homedir(), '.omnimail'), 'outbox.json');
+  const outboxTickMs = Number(process.env.OMNIMAIL_OUTBOX_TICK_MS);
+  const outboxQueue = new OutboxQueue({
+    filePath: outboxFilePath,
+    tickMs: Number.isFinite(outboxTickMs) && outboxTickMs >= 50 ? outboxTickMs : 5000,
+    send: async (payload) => {
+      const result = await sendSmtpAndMaybeAppend(payload.connection, payload.message, payload.saveToSent);
+      return { messageId: result.messageId };
+    },
+  });
+  try {
+    await outboxQueue.init();
+  } catch (err: unknown) {
+    console.error(
+      'OmniMail outbox initialization failed:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+  outboxQueue.start();
+
+  app.get('/api/mail/outbox', async (_req, res) => {
+    try {
+      res.json({ ok: true, items: await outboxQueue.list() });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to read outbox.' });
+    }
+  });
+
+  app.post('/api/mail/outbox', async (req, res) => {
+    const body = (req.body || {}) as {
+      accountId?: string;
+      connection?: Partial<OutboxConnection>;
+      message?: Partial<OutboxMessage>;
+      saveToSent?: Partial<SentCopyConfig>;
+      sendAt?: number | string;
+      undoSeconds?: number;
+      holdSeconds?: number;
+    };
+    try {
+      const connection: OutboxConnection = {
+        host: String(body.connection?.host || ''),
+        port: Number(body.connection?.port || 465),
+        secure: body.connection?.secure,
+        username: String(body.connection?.username || ''),
+        password: String(body.connection?.password || ''),
+        ...(body.connection?.proxy ? { proxy: String(body.connection.proxy) } : {}),
+      };
+      const message: OutboxMessage = {
+        from: body.message?.from ? String(body.message.from) : undefined,
+        to: Array.isArray(body.message?.to) ? body.message!.to.map((v) => String(v)) : [],
+        ...(Array.isArray(body.message?.cc) ? { cc: body.message!.cc!.map((v) => String(v)) } : {}),
+        ...(Array.isArray(body.message?.bcc) ? { bcc: body.message!.bcc!.map((v) => String(v)) } : {}),
+        subject: String(body.message?.subject || '(No Subject)'),
+        text: body.message?.text ? String(body.message.text) : '',
+        ...(body.message?.html ? { html: String(body.message.html) } : {}),
+        ...(Array.isArray(body.message?.attachments)
+          ? {
+              attachments: body.message!.attachments!.map((a) => ({
+                filename: a && a.filename ? String(a.filename).slice(0, 255) : 'attachment',
+                contentType: a && a.contentType ? String(a.contentType) : 'application/octet-stream',
+                contentBase64: a && a.contentBase64 ? String(a.contentBase64) : '',
+                ...(a && a.cid ? { cid: String(a.cid) } : {}),
+              })),
+            }
+          : {}),
+      };
+      validateSmtpInput(connection, message);
+
+      let saveToSent: SentCopyConfig | undefined;
+      if (body.saveToSent && body.saveToSent.host && body.saveToSent.username && body.saveToSent.password) {
+        saveToSent = {
+          host: String(body.saveToSent.host),
+          port: Number(body.saveToSent.port || 993),
+          tls: body.saveToSent.tls !== false,
+          username: String(body.saveToSent.username),
+          password: String(body.saveToSent.password),
+          ...(body.saveToSent.proxy ? { proxy: String(body.saveToSent.proxy) } : {}),
+          ...(body.saveToSent.folder ? { folder: String(body.saveToSent.folder) } : {}),
+        };
+      }
+      const payload: OutboxPayload = {
+        connection,
+        message,
+        ...(saveToSent ? { saveToSent } : {}),
+      };
+
+      let sendAt: number | undefined;
+      if (typeof body.sendAt === 'number' && Number.isFinite(body.sendAt)) {
+        sendAt = body.sendAt;
+      } else if (typeof body.sendAt === 'string' && body.sendAt.trim()) {
+        const parsed = Date.parse(body.sendAt);
+        if (Number.isNaN(parsed)) {
+          throw Object.assign(new Error('Invalid sendAt timestamp.'), { httpStatus: 400 });
+        }
+        sendAt = parsed;
+      }
+      const undoSeconds = Number(body.undoSeconds ?? 0);
+      const holdSeconds = Number(body.holdSeconds ?? 0);
+      const holdMs = Math.max(0, (Number.isFinite(holdSeconds) ? holdSeconds : 0) * 1000);
+      const undoMs = Math.max(0, (Number.isFinite(undoSeconds) ? undoSeconds : 0) * 1000);
+      const effectiveHoldMs = holdMs || undoMs;
+      const item = await outboxQueue.enqueue({
+        accountId: body.accountId ? String(body.accountId) : undefined,
+        payload,
+        ...(sendAt ? { sendAt } : {}),
+        ...(!sendAt && effectiveHoldMs > 0 ? { holdMs: effectiveHoldMs } : {}),
+      });
+      res.json({ ok: true, item });
+    } catch (err: unknown) {
+      const status = (err as { httpStatus?: number } | null)?.httpStatus || 400;
+      res.status(status).json({ ok: false, error: err instanceof Error ? err.message : 'Outbox enqueue failed.' });
+    }
+  });
+
+  app.delete('/api/mail/outbox/:id', async (req, res) => {
+    try {
+      const cancelled = await outboxQueue.cancel(String(req.params.id || ''));
+      if (!cancelled) {
+        res.status(404).json({ ok: false, error: 'Outbox item not found or no longer cancellable.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Outbox cancel failed.' });
+    }
+  });
+
+  app.post('/api/mail/outbox/:id/send-now', async (req, res) => {
+    try {
+      const released = await outboxQueue.sendNow(String(req.params.id || ''));
+      if (!released) {
+        res.status(404).json({ ok: false, error: 'Outbox item not found or not pending.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Outbox send-now failed.' });
+    }
+  });
+
+  app.post('/api/mail/outbox/:id/retry', async (req, res) => {
+    try {
+      const retried = await outboxQueue.retry(String(req.params.id || ''));
+      if (!retried) {
+        res.status(404).json({ ok: false, error: 'Outbox item not found or not retryable.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Outbox retry failed.' });
+    }
+  });
 
   const escapeTelegramHtml = (raw: string): string =>
     raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -1795,7 +2171,7 @@ async function startServer() {
 
   // Real IMAP Sync via ImapFlow
   app.post('/api/mail/imap/sync', async (req, res) => {
-    const { host, port, tls, username, password, limit, proxy, folder } = req.body as {
+    const { host, port, tls, username, password, limit, proxy, folder, sinceUid, knownUidValidity } = req.body as {
       host?: string;
       port?: number;
       tls?: boolean;
@@ -1804,6 +2180,8 @@ async function startServer() {
       limit?: number;
       proxy?: string;
       folder?: string;
+      sinceUid?: number;
+      knownUidValidity?: number;
     };
 
     const cleanHost = String(host || '').trim();
@@ -1835,14 +2213,59 @@ async function startServer() {
       const targetBox = String(folder || 'INBOX').trim() || 'INBOX';
       const lock = await client.getMailboxLock(targetBox);
       const rawMessages: Array<{ uid: number; flags: string[]; rawBase64: string }> = [];
+      const maxSyncRawBytes = 20 * 1024 * 1024;
+      let syncedRawBytes = 0;
+      let truncated = false;
+      let isDelta = false;
+      let mailboxUidValidity = 0;
       try {
         const mailboxExists =
           client.mailbox && typeof client.mailbox === 'object' ? Number(client.mailbox.exists || 0) : 0;
+        mailboxUidValidity =
+          client.mailbox && typeof client.mailbox === 'object' ? Number(client.mailbox.uidValidity || 0) : 0;
         const fetchCount = Math.min(Math.max(1, Number(limit || 15)), 25);
-        if (mailboxExists > 0) {
+        const since = Number(sinceUid);
+        const knownValidity = Number(knownUidValidity);
+        const canDelta =
+          mailboxExists > 0 &&
+          Number.isFinite(since) &&
+          since >= 0 &&
+          Number.isFinite(knownValidity) &&
+          knownValidity > 0 &&
+          knownValidity === mailboxUidValidity;
+        if (canDelta) {
+          isDelta = true;
+          const startUid = since + 1;
+          for await (const msg of client.fetch(
+            `${startUid}:*`,
+            { source: true, flags: true, uid: true },
+            { uid: true }
+          )) {
+            if (msg.source && Number(msg.uid) >= startUid) {
+              const sourceBytes = Buffer.byteLength(msg.source);
+              if (syncedRawBytes + sourceBytes > maxSyncRawBytes) {
+                truncated = true;
+                break;
+              }
+              syncedRawBytes += sourceBytes;
+              rawMessages.push({
+                uid: Number(msg.uid),
+                flags: Array.from(msg.flags || []),
+                rawBase64: Buffer.from(msg.source).toString('base64'),
+              });
+              if (rawMessages.length >= fetchCount) break;
+            }
+          }
+        } else if (mailboxExists > 0) {
           const startSeq = Math.max(1, mailboxExists - fetchCount + 1);
           for await (const msg of client.fetch(`${startSeq}:*`, { source: true, flags: true, uid: true })) {
             if (msg.source) {
+              const sourceBytes = Buffer.byteLength(msg.source);
+              if (syncedRawBytes + sourceBytes > maxSyncRawBytes) {
+                truncated = true;
+                continue;
+              }
+              syncedRawBytes += sourceBytes;
               rawMessages.push({
                 uid: Number(msg.uid),
                 flags: Array.from(msg.flags || []),
@@ -1856,13 +2279,15 @@ async function startServer() {
       }
       const uidValidity =
         client.mailbox && typeof client.mailbox === 'object'
-          ? Number(client.mailbox.uidValidity || 0)
-          : 0;
+          ? Number(client.mailbox.uidValidity || mailboxUidValidity)
+          : mailboxUidValidity;
       res.json({
         ok: true,
         count: rawMessages.length,
         folder: targetBox,
         uidValidity,
+        delta: isDelta,
+        truncated,
         messages: rawMessages.reverse(),
       });
     } catch (err: unknown) {
@@ -2048,79 +2473,135 @@ async function startServer() {
   });
 
   // Real SMTP Send via Nodemailer
-  app.post('/api/mail/smtp/send', async (req, res) => {
-    const { host, port, secure, username, password, from, to, subject, text, html, attachments, proxy } = req.body as {
+  // IMAP APPEND: save a sent/draft message into a server folder (Sent by default).
+  app.post('/api/mail/imap/append', async (req, res) => {
+    const { host, port, tls, username, password, proxy, folder, rawBase64, raw, flags } = req.body as {
       host?: string;
       port?: number;
-      secure?: boolean;
+      tls?: boolean;
       username?: string;
       password?: string;
-      from?: string;
-      to?: string[];
-      subject?: string;
-      text?: string;
-      html?: string;
-      attachments?: Array<{ filename?: string; contentType?: string; contentBase64?: string }>;
       proxy?: string;
+      folder?: string;
+      rawBase64?: string;
+      raw?: string;
+      flags?: string[];
     };
+    try {
+      const content =
+        typeof rawBase64 === 'string' && rawBase64.length > 0
+          ? Buffer.from(rawBase64, 'base64')
+          : Buffer.from(String(raw || ''), 'utf8');
+      if (content.length === 0) {
+        res.status(400).json({ ok: false, error: 'Raw message content is required.' });
+        return;
+      }
+      if (content.length > 20 * 1024 * 1024) {
+        res.status(413).json({ ok: false, error: 'Message exceeds the 20 MB IMAP APPEND limit.' });
+        return;
+      }
+      const safeFlags = Array.isArray(flags)
+        ? flags.filter((f): f is string => typeof f === 'string' && /^\\[A-Za-z]+$/.test(f))
+        : ['\\Seen'];
+      const appendedFolder = await appendRawToImap(
+        {
+          host: String(host || ''),
+          port: Number(port || 993),
+          tls: tls !== false,
+          username: String(username || ''),
+          password: String(password || ''),
+          ...(proxy ? { proxy: String(proxy) } : {}),
+          ...(folder ? { folder: String(folder) } : {}),
+        },
+        content,
+        safeFlags.length > 0 ? safeFlags : ['\\Seen']
+      );
+      res.json({ ok: true, folder: appendedFolder });
+    } catch (err: unknown) {
+      const status = (err as { httpStatus?: number } | null)?.httpStatus || 502;
+      res.status(status).json({
+        ok: false,
+        error: status === 400 && err instanceof Error ? err.message : describeMailConnectionError(err, 'IMAP'),
+      });
+    }
+  });
 
-    const cleanHost = String(host || '').trim();
-    const numericPort = Number(port || 465);
-    const check = validateExternalMailHost(cleanHost, numericPort);
-    if (!check.valid) {
-      res.status(400).json({ ok: false, error: check.reason });
-      return;
-    }
-    if (!username || !password || !to || to.length === 0) {
-      res.status(400).json({ ok: false, error: 'Missing SMTP credentials or recipients.' });
-      return;
-    }
-    const proxyUrl = sanitizeProxyUrl(proxy);
+  app.post('/api/mail/smtp/send', async (req, res) => {
+    const { host, port, secure, username, password, from, to, cc, bcc, subject, text, html, attachments, proxy, appendToSent } =
+      req.body as {
+        host?: string;
+        port?: number;
+        secure?: boolean;
+        username?: string;
+        password?: string;
+        from?: string;
+        to?: string[];
+        cc?: string[];
+        bcc?: string[];
+        subject?: string;
+        text?: string;
+        html?: string;
+        attachments?: Array<{ filename?: string; contentType?: string; contentBase64?: string; cid?: string }>;
+        proxy?: string;
+        appendToSent?: {
+          host?: string;
+          port?: number;
+          tls?: boolean;
+          username?: string;
+          password?: string;
+          proxy?: string;
+          folder?: string;
+        };
+      };
 
     try {
-      await assertHostResolvesPublic(cleanHost, false);
-      const transporter = nodemailer.createTransport({
-        host: cleanHost,
-        port: numericPort,
-        secure: secure !== false,
-        auth: { user: String(username), pass: String(password) },
-        connectionTimeout: 10000,
-        greetingTimeout: 10000,
-        socketTimeout: 12000,
-        ...(proxyUrl ? { proxy: proxyUrl } : {}),
-      });
-      if (proxyUrl && /^socks/i.test(proxyUrl)) {
-        // Nodemailer needs the socks module registered for SOCKS proxies.
-        (transporter as unknown as { set?: (key: string, value: unknown) => void }).set?.(
-          'proxy_socks_module',
-          SocksModule
-        );
-      }
-
-      const mailAttachments = Array.isArray(attachments)
-        ? attachments
-            .filter((a) => a && typeof a.contentBase64 === 'string' && a.contentBase64.length > 0)
-            .map((a) => ({
-              filename: String(a.filename || 'attachment').slice(0, 255),
-              contentType: a.contentType || 'application/octet-stream',
-              content: Buffer.from(String(a.contentBase64), 'base64'),
-            }))
-        : [];
-
-      const info = await transporter.sendMail({
-        from: from || username,
-        to: to.join(', '),
+      const connection: OutboxConnection = {
+        host: String(host || ''),
+        port: Number(port || 465),
+        secure,
+        username: String(username || ''),
+        password: String(password || ''),
+        ...(proxy ? { proxy: String(proxy) } : {}),
+      };
+      const message: OutboxMessage = {
+        ...(from ? { from: String(from) } : {}),
+        to: Array.isArray(to) ? to.map((value) => String(value)) : [],
+        ...(Array.isArray(cc) ? { cc: cc.map((value) => String(value)) } : {}),
+        ...(Array.isArray(bcc) ? { bcc: bcc.map((value) => String(value)) } : {}),
         subject: String(subject || '(No Subject)'),
         text: String(text || ''),
         ...(html ? { html: String(html) } : {}),
-        ...(mailAttachments.length > 0 ? { attachments: mailAttachments } : {}),
-      });
+        ...(Array.isArray(attachments)
+          ? {
+              attachments: attachments.map((a) => ({
+                filename: a && a.filename ? String(a.filename).slice(0, 255) : 'attachment',
+                contentType: a && a.contentType ? String(a.contentType) : 'application/octet-stream',
+                contentBase64: a && a.contentBase64 ? String(a.contentBase64) : '',
+                ...(a && a.cid ? { cid: String(a.cid) } : {}),
+              })),
+            }
+          : {}),
+      };
+      const sentCopy: SentCopyConfig | undefined =
+        appendToSent && appendToSent.host && appendToSent.username && appendToSent.password
+          ? {
+              host: String(appendToSent.host),
+              port: Number(appendToSent.port || 993),
+              tls: appendToSent.tls !== false,
+              username: String(appendToSent.username),
+              password: String(appendToSent.password),
+              ...(appendToSent.proxy ? { proxy: String(appendToSent.proxy) } : {}),
+              ...(appendToSent.folder ? { folder: String(appendToSent.folder) } : {}),
+            }
+          : undefined;
 
-      res.json({ ok: true, messageId: info.messageId });
+      const result = await sendSmtpAndMaybeAppend(connection, message, sentCopy);
+      res.json({ ok: true, ...result });
     } catch (err: unknown) {
-      res.status(502).json({
+      const status = (err as { httpStatus?: number } | null)?.httpStatus || 502;
+      res.status(status).json({
         ok: false,
-        error: describeMailConnectionError(err, 'SMTP'),
+        error: status === 400 && err instanceof Error ? err.message : describeMailConnectionError(err, 'SMTP'),
       });
     }
   });
@@ -2158,14 +2639,10 @@ async function startServer() {
           ? bearerOrPassword
           : `Bearer ${bearerOrPassword}`;
 
-      const sessionRes = await fetchWithSafeRedirects(
-        cleanUrl,
-        {
-          headers: { Authorization: authHeader, Accept: 'application/json' },
-          signal: controller.signal,
-        },
-        (candidate) => validateCustomAiEndpointUrl(candidate, false).valid
-      );
+      const sessionRes = await safeExternalFetch(cleanUrl, {
+        headers: { Authorization: authHeader, Accept: 'application/json' },
+        signal: controller.signal,
+      });
       if (!sessionRes.ok) {
         res.status(502).json({ ok: false, error: `JMAP session failed (HTTP ${sessionRes.status}).` });
         return;
@@ -2185,13 +2662,11 @@ async function startServer() {
       const apiParsed = new URL(apiUrl);
       await assertHostResolvesPublic(apiParsed.hostname, false);
 
-      const jmapRes = await fetchWithSafeRedirects(
-        apiUrl,
-        {
-          method: 'POST',
-          headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
+      const jmapRes = await safeExternalFetch(apiUrl, {
+        method: 'POST',
+        headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
           using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
           methodCalls: [
             [
@@ -2214,9 +2689,7 @@ async function startServer() {
             ],
           ],
         }),
-        },
-        (candidate) => validateCustomAiEndpointUrl(candidate, false).valid
-      );
+      });
 
       if (!jmapRes.ok) {
         res.status(502).json({ ok: false, error: `JMAP query failed (HTTP ${jmapRes.status}).` });
@@ -2309,7 +2782,7 @@ async function startServer() {
   registerMcpRoutes(app);
   registerMailProRoutes(app, assertHostResolvesPublic);
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (useViteDevServer) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },

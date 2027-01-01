@@ -36,6 +36,7 @@ import {
   ArrowUpCircle,
   Server,
   Bell,
+  Folder,
 } from 'lucide-react';
 import { Account, CustomLabel, EmailFolder, WorkspaceMode } from '../types/mail';
 
@@ -91,6 +92,9 @@ interface SidebarProps {
   onImportMailFile: (file: File) => void;
   isMobileOpen: boolean;
   onCloseMobile: () => void;
+  imapFolders?: Array<{ path: string; name?: string; specialUse?: string | null }>;
+  selectedImapFolderPath?: string;
+  onSelectImapFolder?: (folder: { path: string; name?: string; specialUse?: string | null }) => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -130,6 +134,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onImportMailFile,
   isMobileOpen,
   onCloseMobile,
+  imapFolders,
+  selectedImapFolderPath,
+  onSelectImapFolder,
 }) => {
   const [accountMenuOpen, setAccountMenuOpen] = React.useState(false);
   const [addingLabel, setAddingLabel] = React.useState(false);
@@ -276,6 +283,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </button>
               );
             })}
+            {imapFolders && imapFolders.length > 0 && onSelectImapFolder && (
+              <div className="space-y-0.5 pt-2 mt-2 border-t border-slate-900">
+                <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-slate-500">
+                  IMAP Folders
+                </div>
+                {imapFolders.map((folder) => {
+                  const isActive = activeView === 'folder' && selectedImapFolderPath === folder.path;
+                  return (
+                    <button
+                      key={folder.path}
+                      type="button"
+                      title={folder.path}
+                      onClick={() => {
+                        onSelectView('folder');
+                        onSelectImapFolder(folder);
+                        onCloseMobile();
+                      }}
+                      className={navBtnClass(isActive)}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className={isActive ? 'text-white' : 'text-slate-400'}>
+                          <Folder className="w-4 h-4" />
+                        </span>
+                        <span className="truncate max-w-[150px]">{folder.name || folder.path}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Labels with Create / Delete */}
